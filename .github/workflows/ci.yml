@@ -38,7 +38,9 @@ jobs:
       - name: Unit tests
         run: go test -race ./...
       - name: Migrate
-        run: go tool goose -dir db/migrations postgres "$TEST_DATABASE_URL" up
+        run: DATABASE_URL="$TEST_DATABASE_URL" go run ./cmd/migrate
+      - name: Generated query code is up to date
+        run: go tool sqlc generate && git diff --exit-code internal
       - name: Integration tests
         run: go test -race -tags=integration ./...
 

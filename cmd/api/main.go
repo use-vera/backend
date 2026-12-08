@@ -12,10 +12,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/config"
 	"github.com/use-vera/backend/internal/db"
+	"github.com/use-vera/backend/internal/identity"
+	"github.com/use-vera/backend/internal/jobs"
+	"github.com/use-vera/backend/internal/ratelimit"
+	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 )
 
@@ -53,11 +59,32 @@ func run() error {
 		return fmt.Errorf("reaching Redis: %w", err)
 	}
 
+	cipher, err := secure.NewFieldCipher(cfg.FieldKey)
+	if err != nil {
+		return err
+	}
+	queue, err := jobs.NewQueue(pool, cipher)
+	if err != nil {
+		return err
+	}
+
+	tokens := auth.NewTokens(cfg.AccessTokenKey, cfg.AccessTokenTTL)
+	revocations := identity.NewRevocations(cache, cfg.AccessTokenTTL)
+	identityService, err := identity.NewService(identity.Options{
+		Pool: pool, Tokens: tokens, Cipher: cipher, FieldKey: cfg.FieldKey,
+		Emails: queue, Revocations: revocations, RefreshTTL: cfg.RefreshTokenTTL,
+	})
+	if err != nil {
+		return err
+	}
+	identityHandlers := identity.NewHandlers(identityService, tokens, revocations, ratelimit.New(cache))
+
 	httpServer := &http.Server{
 		Addr: fmt.Sprintf(":%d", cfg.Port),
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
+			Routes: []func(chi.Router){identityHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

@@ -80,6 +80,13 @@ func TestDeployedEnvironmentsRequireEncryptedConnections(t *testing.T) {
 		t.Fatalf("want sslmode and rediss errors, got %v", err)
 	}
 
+	if !strings.Contains(err.Error(), "EMAIL_PROVIDER=log is not allowed") {
+		t.Fatalf("the log mailer must be refused in production, got %v", err)
+	}
+
+	t.Setenv("EMAIL_PROVIDER", "resend")
+	t.Setenv("RESEND_API_KEY", "re_test")
+	t.Setenv("EMAIL_FROM", "Vera <hello@vera.app>")
 	t.Setenv("DATABASE_URL", "postgres://vera:vera@db.internal:5432/vera?sslmode=verify-full")
 	t.Setenv("REDIS_URL", "rediss://cache.internal:6379")
 	if _, err := Load(); err != nil {

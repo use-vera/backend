@@ -41,6 +41,8 @@ type Config struct {
 	// AccessTokenKey signs access tokens. Only the public half verifies them.
 	AccessTokenKey ed25519.PrivateKey
 	AccessTokenTTL time.Duration
+	// RefreshTokenTTL is how long a device stays signed in without being used.
+	RefreshTokenTTL time.Duration
 	// TicketKey signs ticket barcodes, so scanners can verify them offline.
 	// Separate from AccessTokenKey so either can be rotated on its own.
 	TicketKey ed25519.PrivateKey
@@ -54,8 +56,16 @@ type Config struct {
 	TrustedProxyHops int
 	MaxBodyBytes     int64
 
+	// EmailProvider is "resend", or "log" to print emails instead of sending.
+	EmailProvider string
+	ResendAPIKey  string
+	EmailFrom     string
+
 	SlowRequest time.Duration
-	MaxQueries  int
+	// MaxQueries is the budget for a read; MaxWriteQueries for a request that
+	// changes data, where a transaction adds its own round trips.
+	MaxQueries      int
+	MaxWriteQueries int
 }
 
 // Load reads the environment and reports every problem at once.
@@ -71,6 +81,11 @@ func Load() (*Config, error) {
 		StatementTimeout: durationVar("DB_STATEMENT_TIMEOUT", 2*time.Second, fail),
 		RedisURL:         os.Getenv("REDIS_URL"),
 		AccessTokenTTL:   durationVar("ACCESS_TOKEN_TTL", 15*time.Minute, fail),
+		RefreshTokenTTL:  durationVar("REFRESH_TOKEN_TTL", 30*24*time.Hour, fail),
+		EmailProvider:    getDefault("EMAIL_PROVIDER", "log"),
+		ResendAPIKey:     os.Getenv("RESEND_API_KEY"),
+		EmailFrom:        os.Getenv("EMAIL_FROM"),
+		MaxWriteQueries:  intVar("PERF_MAX_WRITE_QUERIES", 8, fail),
 		CORSOrigins:      listVar("CORS_ORIGINS"),
 		TrustedProxyHops: intVar("TRUSTED_PROXY_HOPS", 0, fail),
 		MaxBodyBytes:     int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
@@ -115,6 +130,24 @@ func Load() (*Config, error) {
 		} else if cfg.Env.Deployed() && parsed.Scheme != "https" {
 			fail("CORS_ORIGINS: %q must be https in %s", origin, cfg.Env)
 		}
+	}
+
+	switch cfg.EmailProvider {
+	case "resend":
+		if cfg.ResendAPIKey == "" {
+			fail("RESEND_API_KEY is required when EMAIL_PROVIDER=resend")
+		}
+		if cfg.EmailFrom == "" {
+			fail("EMAIL_FROM is required when EMAIL_PROVIDER=resend")
+		}
+	case "log":
+		// The log mailer prints sign-in codes; fine on a laptop, never where
+		// real accounts live.
+		if cfg.Env.Deployed() {
+			fail("EMAIL_PROVIDER=log is not allowed in %s; use resend", cfg.Env)
+		}
+	default:
+		fail("EMAIL_PROVIDER must be resend or log, not %q", cfg.EmailProvider)
 	}
 
 	if cfg.TrustedProxyHops < 0 {

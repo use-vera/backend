@@ -63,6 +63,198 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/Error" }
 
+  /v2/auth/code:
+    post:
+      summary: Email a sign-in code
+      description: |
+        Sends a 6-digit code that works once, for 10 minutes. The answer is
+        the same whether or not the email has an account. An inbox may ask
+        again after 30 seconds, up to 5 times an hour.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, format: email, maxLength: 254 }
+      responses:
+        "200":
+          description: The code was sent
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodeReceipt" }
+        "429":
+          description: OTP_COOLDOWN, OTP_SEND_LIMIT or RATE_LIMITED
+          $ref: "#/components/responses/RateLimited"
+
+  /v2/auth/code/verify:
+    post:
+      summary: Check a sign-in code
+      description: |
+        An existing account is signed in (`status: signed_in`). A new email
+        gets `status: needs_profile` and a `signupToken` (30 minutes) to
+        finish with `POST /v2/auth/signup`. Five wrong codes lock the code.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, code]
+              properties:
+                email: { type: string, format: email }
+                code: { type: string, pattern: '^\d{6}$' }
+                device: { $ref: "#/components/schemas/Device" }
+      responses:
+        "200":
+          description: Signed in, or a profile is needed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/VerifyResult" }
+        "400": { description: OTP_INVALID, OTP_EXPIRED or VALIDATION_FAILED }
+        "409": { description: ACCOUNT_DELETED }
+        "429": { description: OTP_LOCKED or RATE_LIMITED }
+
+  /v2/auth/signup:
+    post:
+      summary: Create the account for a verified email
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [signupToken, fullName]
+              properties:
+                signupToken: { type: string }
+                fullName: { type: string, minLength: 1, maxLength: 120 }
+                phoneNumber: { type: string, description: Optional. Stored encrypted. }
+                marketingOptIn: { type: boolean }
+                device: { $ref: "#/components/schemas/Device" }
+      responses:
+        "201":
+          description: Account created and signed in
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SignedIn" }
+        "401": { description: SIGNUP_TOKEN_INVALID }
+
+  /v2/auth/refresh:
+    post:
+      summary: Get a new access token
+      description: |
+        Each refresh token works once and is replaced by the one returned.
+        Store the new one. If a replaced token is used again later, the
+        session is ended.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "200":
+          description: New tokens
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  success: { type: boolean, const: true }
+                  data:
+                    type: object
+                    required: [session]
+                    properties:
+                      session: { $ref: "#/components/schemas/SessionTokens" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v2/auth/signout:
+    post:
+      summary: End this device's session
+      description: Takes effect at once, including for the access token already issued.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RefreshRequest" }
+      responses:
+        "200": { description: Signed out }
+
+  /v2/me:
+    get:
+      summary: The signed-in person's profile
+      responses:
+        "200":
+          description: The profile
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserEnvelope" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    patch:
+      summary: Change the profile
+      description: Send only the fields to change.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                fullName: { type: string, minLength: 1, maxLength: 120 }
+                handle: { type: string, description: "3 to 24 of a-z, 0-9, dot and underscore." }
+                avatarUrl: { type: string, description: Must be on Vera's image host. }
+                bio: { type: string, maxLength: 280 }
+                title: { type: string, maxLength: 80 }
+                city: { type: string, maxLength: 80 }
+      responses:
+        "200":
+          description: The updated profile
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserEnvelope" }
+        "400": { description: VALIDATION_FAILED, HANDLE_INVALID or UNKNOWN_FIELD }
+        "409": { description: HANDLE_TAKEN }
+
+  /v2/handles/{handle}:
+    get:
+      summary: Whether a handle can be taken
+      parameters:
+        - { name: handle, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Availability, with a reason when it can't be used
+
+  /v2/sessions:
+    get:
+      summary: Devices signed in to this account
+      responses:
+        "200": { description: Up to 50 sessions, most recently used first }
+
+  /v2/sessions/revoke-others:
+    post:
+      summary: Sign out every other device
+      responses:
+        "200": { description: How many sessions were ended }
+
+  /v2/sessions/{sessionId}:
+    delete:
+      summary: Sign out one device
+      parameters:
+        - { name: sessionId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Ended }
+        "404": { description: Not one of this account's sessions }
+
 components:
   securitySchemes:
     bearer:
@@ -86,6 +278,92 @@ components:
           examples: [UNAUTHORIZED, FORBIDDEN, NOT_FOUND, RATE_LIMITED, UNKNOWN_FIELD, INVALID_BODY, INTERNAL]
         details:
           description: Structured context that is safe to show, or null.
+
+    Device:
+      type: object
+      additionalProperties: false
+      description: Shown back in the session list. Trusted for nothing else.
+      properties:
+        name: { type: string, maxLength: 80 }
+        platform: { type: string, enum: [ios, android, web] }
+        appVersion: { type: string, maxLength: 32 }
+
+    SessionTokens:
+      type: object
+      required: [sessionId, accessToken, accessTokenExpiresAt, refreshToken]
+      properties:
+        sessionId: { type: string, format: uuid }
+        accessToken: { type: string, description: Send as a bearer token. Lasts 15 minutes. }
+        accessTokenExpiresAt: { type: string, format: date-time }
+        refreshToken: { type: string, description: Keep in the device's secure storage. Works once. }
+
+    User:
+      type: object
+      required: [id, email, fullName, handle, avatarUrl, bio, title, city, onboardingCompleted, createdAt]
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string, format: email }
+        fullName: { type: string }
+        handle: { type: [string, "null"] }
+        avatarUrl: { type: string }
+        bio: { type: string }
+        title: { type: string }
+        city: { type: string }
+        onboardingCompleted: { type: boolean }
+        createdAt: { type: string, format: date-time }
+
+    UserEnvelope:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          required: [user]
+          properties:
+            user: { $ref: "#/components/schemas/User" }
+
+    CodeReceipt:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          required: [email, expiresInSeconds, resendInSeconds]
+          properties:
+            email: { type: string }
+            expiresInSeconds: { type: integer }
+            resendInSeconds: { type: integer }
+
+    VerifyResult:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          required: [status]
+          properties:
+            status: { type: string, enum: [signed_in, needs_profile] }
+            session: { $ref: "#/components/schemas/SessionTokens" }
+            user: { $ref: "#/components/schemas/User" }
+            signupToken: { type: string }
+
+    SignedIn:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          required: [session, user]
+          properties:
+            session: { $ref: "#/components/schemas/SessionTokens" }
+            user: { $ref: "#/components/schemas/User" }
+
+    RefreshRequest:
+      type: object
+      additionalProperties: false
+      required: [refreshToken]
+      properties:
+        refreshToken: { type: string }
 
   responses:
     Unauthorized:

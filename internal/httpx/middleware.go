@@ -169,7 +169,9 @@ func BodyLimit(maxBytes int64) func(http.Handler) http.Handler {
 // Budget is what a request may cost before it is logged as over budget.
 type Budget struct {
 	SlowRequest time.Duration
-	MaxQueries  int
+	// MaxQueries applies to reads (GET); MaxWriteQueries to everything else.
+	MaxQueries      int
+	MaxWriteQueries int
 }
 
 // Metrics times every request and counts its database round trips. It adds a
@@ -185,7 +187,11 @@ func Metrics(budget Budget) func(http.Handler) http.Handler {
 			next.ServeHTTP(recorder, r.WithContext(ctx))
 
 			elapsed := time.Since(start)
-			if elapsed < budget.SlowRequest && stats.Queries() <= budget.MaxQueries {
+			allowed := budget.MaxWriteQueries
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				allowed = budget.MaxQueries
+			}
+			if elapsed < budget.SlowRequest && stats.Queries() <= allowed {
 				return
 			}
 			route := "unmatched"

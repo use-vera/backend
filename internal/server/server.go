@@ -22,6 +22,8 @@ type Deps struct {
 	Config *config.Config
 	// Checks are the dependencies /ready reports on, by name.
 	Checks map[string]Pinger
+	// Routes are the feature packages, each mounting itself under /v2.
+	Routes []func(chi.Router)
 }
 
 func NewRouter(deps Deps) http.Handler {
@@ -36,7 +38,7 @@ func NewRouter(deps Deps) http.Handler {
 	router.Use(httpx.SecurityHeaders(cfg.Env.Deployed()))
 	router.Use(httpx.CORS(cfg.CORSOrigins))
 	router.Use(httpx.BodyLimit(cfg.MaxBodyBytes))
-	router.Use(httpx.Metrics(httpx.Budget{SlowRequest: cfg.SlowRequest, MaxQueries: cfg.MaxQueries}))
+	router.Use(httpx.Metrics(httpx.Budget{SlowRequest: cfg.SlowRequest, MaxQueries: cfg.MaxQueries, MaxWriteQueries: cfg.MaxWriteQueries}))
 
 	router.NotFound(func(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, r, apierr.NotFound("That address doesn't exist."))
@@ -74,8 +76,11 @@ func NewRouter(deps Deps) http.Handler {
 		httpx.JSON(w, status, map[string]any{"status": "ready", "checks": checks})
 	})
 
-	// Feature routes mount here as each milestone lands, all under /v2.
-	router.Route("/v2", func(chi.Router) {})
+	router.Route("/v2", func(api chi.Router) {
+		for _, mount := range deps.Routes {
+			mount(api)
+		}
+	})
 
 	return router
 }

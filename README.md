@@ -4,7 +4,7 @@ The Go and Postgres backend for Vera. It replaces the Node.js and MongoDB
 backend on the `main` branch of this repository. The full plan is in the app
 repository at `strategy/backend-v2-plan.md`.
 
-Status: milestone 0, the foundation and security base. No feature endpoints yet.
+Status: milestone 1 in progress. Sign-in, sessions and the user's own profile are built; follows, blocks, onboarding preferences, device tokens and account deletion are next.
 
 ## Run it locally
 
@@ -33,6 +33,16 @@ make run
 The API listens on `http://localhost:8080`. `GET /health` says the process is
 up; `GET /ready` says it can reach Postgres and Redis.
 
+Emails are sent by the worker, so run it in a second terminal:
+
+```bash
+make worker
+```
+
+Locally (`EMAIL_PROVIDER=log`) the worker prints each email instead of
+sending it, including the sign-in code. To sign in, request a code and read
+it from the worker's output.
+
 Local Postgres is on port 5544 and Redis on 6380, so they don't clash with
 other projects.
 
@@ -42,7 +52,8 @@ other projects.
 | --- | --- |
 | `make up` / `make down` | Start or stop local Postgres (with PostGIS) and Redis |
 | `make keys` | Print a fresh set of secrets for one environment |
-| `make migrate` | Apply database migrations |
+| `make migrate` | Apply database migrations (Vera's, then the job queue's) |
+| `make sqlc` | Regenerate typed query code after changing `db/queries` or a migration |
 | `make run` / `make worker` | Run the API or the background worker |
 | `make test` | Unit tests, with the race detector |
 | `make test-integration` | Tests that need the local database |
@@ -52,9 +63,10 @@ other projects.
 
 | Path | Purpose |
 | --- | --- |
-| `cmd/api`, `cmd/worker`, `cmd/keygen` | The three programs |
+| `cmd/api`, `cmd/worker`, `cmd/migrate`, `cmd/keygen` | The programs |
 | `api/openapi.yaml` | The API contract, written before the code |
 | `db/migrations` | SQL migrations (goose) |
+| `db/queries` | Hand-written SQL; `sqlc` turns it into typed Go |
 | `internal/config` | Settings from the environment; refuses to start without secrets |
 | `internal/server` | The router and middleware order |
 | `internal/httpx` | Response envelope, strict JSON decoding, middleware |
@@ -63,15 +75,18 @@ other projects.
 | `internal/ratelimit` | Redis rate limits shared by every instance |
 | `internal/audit` | The append-only audit log |
 | `internal/db` | The Postgres pool, statement timeout and query counting |
+| `internal/jobs` | The background queue (River); payloads are encrypted |
+| `internal/mail` | Email sending and templates |
+| `internal/identity` | Sign-in codes, sessions, the user's own profile |
 
 Each feature gets its own `internal/<domain>` package with its SQL, handlers and tests.
 
 ## Rules every endpoint follows
 
 1. **In the contract first.** Add it to `api/openapi.yaml`, then build it.
-2. **Three queries or fewer.** Every response reports its query count in
-   `Server-Timing`; a request over budget is logged. Shape endpoints around
-   what a screen needs.
+2. **Three queries or fewer for a read; eight for a write.** Every response
+   reports its query count in `Server-Timing`; a request over budget is
+   logged, and tests assert the count. Shape endpoints around what a screen needs.
 3. **Authorization in one place, tested from the wrong side.** Every endpoint
    has a test that calls it as a user who must be refused.
 4. **Strict input.** Decode with `httpx.DecodeJSON`; unknown fields are errors.
@@ -88,6 +103,9 @@ Each feature gets its own `internal/<domain>` package with its SQL, handlers and
 
 - No default secrets: the process exits at startup if one is missing or malformed.
 - Access tokens last 15 minutes and are signed with Ed25519; only that algorithm is accepted.
+- Refresh tokens are stored hashed, work once, and are replaced on every use. A replaced token used again later ends the session.
+- Signing out, or ending a session, takes effect immediately through Redis, with no database query per request.
+- Sign-in codes are stored as keyed hashes, expire in 10 minutes, work once and lock after 5 wrong tries.
 - Postgres and Redis must use TLS in staging and production.
 - CORS is an exact allowlist; there is no wildcard and no cookies.
 - The caller's address comes from the trusted end of `X-Forwarded-For`, so it can't be spoofed to dodge rate limits.

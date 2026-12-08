@@ -1,0 +1,90 @@
+// Package jobs is the background queue. A job is inserted in the same
+// database transaction as the change that needs it, so it can't be lost if
+// the request fails, and can't run for a change that was rolled back.
+package jobs
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/use-vera/backend/internal/mail"
+	"github.com/use-vera/backend/internal/secure"
+)
+
+const sealContext = "jobs.send_email"
+
+// SendEmailArgs carries one email. The message is sealed with the field
+// cipher: job rows are kept after they finish, and an email can hold a
+// sign-in code, which must not sit readable in the database.
+type SendEmailArgs struct {
+	Sealed string `json:"sealed"`
+}
+
+func (SendEmailArgs) Kind() string { return "send_email" }
+
+type Queue struct {
+	client *river.Client[pgx.Tx]
+	cipher *secure.FieldCipher
+}
+
+// NewQueue returns a queue that can only add jobs. The API uses this.
+func NewQueue(pool *pgxpool.Pool, cipher *secure.FieldCipher) (*Queue, error) {
+	client, err := river.NewClient(riverpgxv5.New(pool), &river.Config{})
+	if err != nil {
+		return nil, fmt.Errorf("jobs: creating queue client: %w", err)
+	}
+	return &Queue{client: client, cipher: cipher}, nil
+}
+
+// EnqueueEmail queues an email inside tx.
+func (q *Queue) EnqueueEmail(ctx context.Context, tx pgx.Tx, message mail.Message) error {
+	encoded, err := json.Marshal(message)
+	if err != nil {
+		return err
+	}
+	sealed, err := q.cipher.Encrypt(string(encoded), sealContext)
+	if err != nil {
+		return err
+	}
+	if _, err := q.client.InsertTx(ctx, tx, SendEmailArgs{Sealed: sealed}, nil); err != nil {
+		return fmt.Errorf("jobs: queueing email: %w", err)
+	}
+	return nil
+}
+
+type sendEmailWorker struct {
+	river.WorkerDefaults[SendEmailArgs]
+	mailer mail.Mailer
+	cipher *secure.FieldCipher
+}
+
+func (w *sendEmailWorker) Work(ctx context.Context, job *river.Job[SendEmailArgs]) error {
+	opened, err := w.cipher.Decrypt(job.Args.Sealed, sealContext)
+	if err != nil {
+		// Retrying can't fix a payload that won't open.
+		return river.JobCancel(fmt.Errorf("jobs: opening email payload: %w", err))
+	}
+	var message mail.Message
+	if err := json.Unmarshal([]byte(opened), &message); err != nil {
+		return river.JobCancel(fmt.Errorf("jobs: decoding email payload: %w", err))
+	}
+	return w.mailer.Send(ctx, message)
+}
+
+// NewRunner returns the client that works jobs. Only the worker process
+// starts one, so scaling the API never runs a job twice.
+func NewRunner(pool *pgxpool.Pool, cipher *secure.FieldCipher, mailer mail.Mailer) (*river.Client[pgx.Tx], error) {
+	workers := river.NewWorkers()
+	if err := river.AddWorkerSafely(workers, &sendEmailWorker{mailer: mailer, cipher: cipher}); err != nil {
+		return nil, err
+	}
+	return river.NewClient(riverpgxv5.New(pool), &river.Config{
+		Queues:  map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 20}},
+		Workers: workers,
+	})
+}
