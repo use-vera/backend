@@ -1,0 +1,109 @@
+openapi: 3.1.0
+info:
+  title: Vera API
+  version: 2.0.0
+  description: |
+    The contract between the Vera backend and its clients (the mobile app and
+    the web app). It is written before the code: handlers are built to it and
+    the clients' TypeScript types are generated from it.
+
+    Conventions
+    - Every response is JSON in one envelope: `{ "success": true, "data": … }`
+      or `{ "success": false, "message": …, "code": …, "details": … }`.
+    - Requests are strict: a field the endpoint does not define is rejected
+      with `UNKNOWN_FIELD`, not ignored.
+    - Endpoints are shaped around what a screen needs, so a screen makes one
+      call where it can.
+    - Amounts are integers in the currency's smallest unit (kobo for NGN).
+    - Times are RFC 3339 with an offset; events carry their own time zone.
+    - Every response has `Server-Timing` (server and database time, query
+      count) and `X-Request-Id`.
+servers:
+  - url: https://api.vera.app
+    description: Production
+  - url: http://localhost:8080
+    description: Local
+
+security:
+  - bearer: []
+
+paths:
+  /health:
+    get:
+      summary: Liveness
+      description: The process is running. Says nothing about its dependencies.
+      security: []
+      responses:
+        "200":
+          description: Up
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success: { type: boolean, const: true }
+                  data:
+                    type: object
+                    required: [status]
+                    properties:
+                      status: { type: string, const: ok }
+
+  /ready:
+    get:
+      summary: Readiness
+      description: Whether the service can reach Postgres and Redis.
+      security: []
+      responses:
+        "200":
+          description: Ready for traffic
+        "503":
+          description: A dependency is down
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Error" }
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: A short-lived access token (15 minutes), signed with Ed25519.
+
+  schemas:
+    Error:
+      type: object
+      required: [success, message, code]
+      properties:
+        success: { type: boolean, const: false }
+        message:
+          type: string
+          description: Safe to show to a person.
+        code:
+          type: string
+          description: Stable, for the client to branch on.
+          examples: [UNAUTHORIZED, FORBIDDEN, NOT_FOUND, RATE_LIMITED, UNKNOWN_FIELD, INVALID_BODY, INTERNAL]
+        details:
+          description: Structured context that is safe to show, or null.
+
+  responses:
+    Unauthorized:
+      description: No valid session
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Forbidden:
+      description: Signed in, but not allowed
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    RateLimited:
+      description: Too many attempts
+      headers:
+        Retry-After:
+          schema: { type: integer }
+          description: Seconds to wait.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }

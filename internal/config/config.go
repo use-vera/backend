@@ -1,0 +1,226 @@
+// Package config loads the service's settings from the environment.
+//
+// There are no built-in secrets. A missing or malformed secret stops the
+// process at startup in every environment: a server that starts with an
+// empty signing key verifies anything, which is worse than not starting.
+package config
+
+import (
+	"crypto/ed25519"
+	"encoding/base64"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type Environment string
+
+const (
+	Development Environment = "development"
+	Test        Environment = "test"
+	Staging     Environment = "staging"
+	Production  Environment = "production"
+)
+
+// Deployed reports whether real users or real money can reach this instance.
+func (e Environment) Deployed() bool { return e == Staging || e == Production }
+
+type Config struct {
+	Env  Environment
+	Port int
+
+	DatabaseURL      string
+	DBMaxConns       int32
+	StatementTimeout time.Duration
+	RedisURL         string
+
+	// AccessTokenKey signs access tokens. Only the public half verifies them.
+	AccessTokenKey ed25519.PrivateKey
+	AccessTokenTTL time.Duration
+	// TicketKey signs ticket barcodes, so scanners can verify them offline.
+	// Separate from AccessTokenKey so either can be rotated on its own.
+	TicketKey ed25519.PrivateKey
+	// FieldKey encrypts sensitive columns (bank account numbers). 32 bytes.
+	FieldKey []byte
+
+	// CORSOrigins is an exact allowlist. There is no wildcard.
+	CORSOrigins []string
+	// TrustedProxyHops is how many reverse proxies sit in front of the service.
+	// It decides which X-Forwarded-For entry is the client; 0 ignores the header.
+	TrustedProxyHops int
+	MaxBodyBytes     int64
+
+	SlowRequest time.Duration
+	MaxQueries  int
+}
+
+// Load reads the environment and reports every problem at once.
+func Load() (*Config, error) {
+	var problems []string
+	fail := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+
+	cfg := &Config{
+		Env:              Environment(getDefault("APP_ENV", string(Development))),
+		Port:             intVar("PORT", 8080, fail),
+		DatabaseURL:      os.Getenv("DATABASE_URL"),
+		DBMaxConns:       poolSizeVar("DB_MAX_CONNS", 20, fail),
+		StatementTimeout: durationVar("DB_STATEMENT_TIMEOUT", 2*time.Second, fail),
+		RedisURL:         os.Getenv("REDIS_URL"),
+		AccessTokenTTL:   durationVar("ACCESS_TOKEN_TTL", 15*time.Minute, fail),
+		CORSOrigins:      listVar("CORS_ORIGINS"),
+		TrustedProxyHops: intVar("TRUSTED_PROXY_HOPS", 0, fail),
+		MaxBodyBytes:     int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
+		SlowRequest:      durationVar("PERF_SLOW_REQUEST", 200*time.Millisecond, fail),
+		MaxQueries:       intVar("PERF_MAX_QUERIES", 3, fail),
+	}
+
+	switch cfg.Env {
+	case Development, Test, Staging, Production:
+	default:
+		fail("APP_ENV must be development, test, staging or production, not %q", cfg.Env)
+	}
+
+	if cfg.DatabaseURL == "" {
+		fail("DATABASE_URL is required")
+	} else if err := checkDatabaseURL(cfg.DatabaseURL, cfg.Env); err != nil {
+		fail("DATABASE_URL: %v", err)
+	}
+
+	if cfg.RedisURL == "" {
+		fail("REDIS_URL is required")
+	} else if cfg.Env.Deployed() && !strings.HasPrefix(cfg.RedisURL, "rediss://") {
+		fail("REDIS_URL must use TLS (rediss://) in %s", cfg.Env)
+	}
+
+	cfg.AccessTokenKey = signingKeyVar("ACCESS_TOKEN_PRIVATE_KEY", fail)
+	cfg.TicketKey = signingKeyVar("TICKET_SIGNING_PRIVATE_KEY", fail)
+	if cfg.AccessTokenKey != nil && cfg.AccessTokenKey.Equal(cfg.TicketKey) {
+		fail("ACCESS_TOKEN_PRIVATE_KEY and TICKET_SIGNING_PRIVATE_KEY must be different keys")
+	}
+
+	cfg.FieldKey = bytesVar("FIELD_ENCRYPTION_KEY", 32, fail)
+
+	for _, origin := range cfg.CORSOrigins {
+		if origin == "*" {
+			fail("CORS_ORIGINS cannot contain *; list each web origin")
+			continue
+		}
+		parsed, err := url.Parse(origin)
+		if err != nil || parsed.Host == "" || (parsed.Scheme != "https" && parsed.Scheme != "http") || parsed.Path != "" {
+			fail("CORS_ORIGINS: %q is not an origin like https://vera.app", origin)
+		} else if cfg.Env.Deployed() && parsed.Scheme != "https" {
+			fail("CORS_ORIGINS: %q must be https in %s", origin, cfg.Env)
+		}
+	}
+
+	if cfg.TrustedProxyHops < 0 {
+		fail("TRUSTED_PROXY_HOPS cannot be negative")
+	}
+	if cfg.AccessTokenTTL > time.Hour {
+		fail("ACCESS_TOKEN_TTL above 1h defeats short-lived tokens")
+	}
+
+	if len(problems) > 0 {
+		return nil, errors.New("invalid configuration:\n  - " + strings.Join(problems, "\n  - "))
+	}
+	return cfg, nil
+}
+
+// Deployed environments must reach Postgres over TLS.
+func checkDatabaseURL(raw string, env Environment) error {
+	parsed, err := url.Parse(raw)
+	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
+		return errors.New("must be a postgres:// URL")
+	}
+	if !env.Deployed() {
+		return nil
+	}
+	switch mode := parsed.Query().Get("sslmode"); mode {
+	case "verify-full", "verify-ca", "require":
+		return nil
+	default:
+		return fmt.Errorf("sslmode must be require, verify-ca or verify-full in %s (got %q)", env, mode)
+	}
+}
+
+func getDefault(name, fallback string) string {
+	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
+		return value
+	}
+	return fallback
+}
+
+func intVar(name string, fallback int, fail func(string, ...any)) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil {
+		fail("%s must be a whole number", name)
+		return fallback
+	}
+	return value
+}
+
+// A pool this large would exhaust Postgres long before it helped.
+const maxPoolSize = 500
+
+func poolSizeVar(name string, fallback int32, fail func(string, ...any)) int32 {
+	value := intVar(name, int(fallback), fail)
+	if value < 1 || value > maxPoolSize {
+		fail("%s must be between 1 and %d", name, maxPoolSize)
+		return fallback
+	}
+	return int32(value)
+}
+
+func durationVar(name string, fallback time.Duration, fail func(string, ...any)) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil || value <= 0 {
+		fail("%s must be a duration like 15m or 200ms", name)
+		return fallback
+	}
+	return value
+}
+
+func listVar(name string) []string {
+	var out []string
+	for _, item := range strings.Split(os.Getenv(name), ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			out = append(out, strings.TrimSuffix(item, "/"))
+		}
+	}
+	return out
+}
+
+func bytesVar(name string, size int, fail func(string, ...any)) []byte {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		fail("%s is required (generate one with: go run ./cmd/keygen)", name)
+		return nil
+	}
+	decoded, err := base64.StdEncoding.DecodeString(raw)
+	if err != nil || len(decoded) != size {
+		fail("%s must be %d bytes, base64-encoded", name, size)
+		return nil
+	}
+	return decoded
+}
+
+// An Ed25519 private key is stored as its 32-byte seed.
+func signingKeyVar(name string, fail func(string, ...any)) ed25519.PrivateKey {
+	seed := bytesVar(name, ed25519.SeedSize, fail)
+	if seed == nil {
+		return nil
+	}
+	return ed25519.NewKeyFromSeed(seed)
+}
