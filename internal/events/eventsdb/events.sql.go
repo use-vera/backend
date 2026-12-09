@@ -790,14 +790,16 @@ LEFT JOIN LATERAL (
     WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
     ORDER BY d.starts_at LIMIT 1) nx ON true
 WHERE s.user_id = $1 AND e.status <> 'draft'
-  AND ($2::timestamptz IS NULL
-       OR (s.created_at, s.event_id) < ($2::timestamptz, $3::uuid))
+  AND (nx.id IS NOT NULL) = $2::boolean
+  AND ($3::timestamptz IS NULL
+       OR (s.created_at, s.event_id) < ($3::timestamptz, $4::uuid))
 ORDER BY s.created_at DESC, s.event_id DESC
-LIMIT $4
+LIMIT $5
 `
 
 type ListSavedParams struct {
 	UserID   string
+	Upcoming bool
 	BeforeAt *time.Time
 	BeforeID *string
 	RowLimit int32
@@ -823,9 +825,11 @@ type ListSavedRow struct {
 }
 
 // Newest saves first, a page at a time from a (saved_at, event id) cursor.
+// Upcoming: events with a date still to come; past: the rest.
 func (q *Queries) ListSaved(ctx context.Context, arg ListSavedParams) ([]ListSavedRow, error) {
 	rows, err := q.db.Query(ctx, listSaved,
 		arg.UserID,
+		arg.Upcoming,
 		arg.BeforeAt,
 		arg.BeforeID,
 		arg.RowLimit,

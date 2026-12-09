@@ -325,7 +325,16 @@ func (h *Handlers) saved(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, r, err)
 		return
 	}
-	page, err := h.service.Saved(r.Context(), p, r.URL.Query().Get("cursor"), limit)
+	var upcoming bool
+	switch r.URL.Query().Get("when") {
+	case "", "upcoming":
+		upcoming = true
+	case "past":
+	default:
+		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "when is upcoming or past."))
+		return
+	}
+	page, err := h.service.Saved(r.Context(), p, upcoming, r.URL.Query().Get("cursor"), limit)
 	if err != nil {
 		httpx.Error(w, r, err)
 		return

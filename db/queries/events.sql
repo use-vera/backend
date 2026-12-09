@@ -344,6 +344,7 @@ FROM events e WHERE e.id = sqlc.arg('event_id') AND e.status <> 'draft';
 
 -- name: ListSaved :many
 -- Newest saves first, a page at a time from a (saved_at, event id) cursor.
+-- Upcoming: events with a date still to come; past: the rest.
 SELECT e.id, e.status, e.name, e.image_url, COALESCE(nx.starts_at, e.starts_at)::timestamptz AS starts_at,
     COALESCE(nx.ends_at, e.ends_at)::timestamptz AS ends_at, COALESCE(nx.id::text, '')::text AS date_id, e.recurrence, e.timezone, e.address, e.city,
     e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name, s.created_at AS saved_at
@@ -355,6 +356,7 @@ LEFT JOIN LATERAL (
     WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
     ORDER BY d.starts_at LIMIT 1) nx ON true
 WHERE s.user_id = sqlc.arg('user_id') AND e.status <> 'draft'
+  AND (nx.id IS NOT NULL) = sqlc.arg('upcoming')::boolean
   AND (sqlc.narg('before_at')::timestamptz IS NULL
        OR (s.created_at, s.event_id) < (sqlc.narg('before_at')::timestamptz, sqlc.narg('before_id')::uuid))
 ORDER BY s.created_at DESC, s.event_id DESC

@@ -700,12 +700,12 @@ type CardPage[T any] struct {
 	NextCursor *string `json:"nextCursor"`
 }
 
-func (s *Service) Saved(ctx context.Context, viewer auth.Principal, rawCursor string, limit int32) (CardPage[Card], error) {
+func (s *Service) Saved(ctx context.Context, viewer auth.Principal, upcoming bool, rawCursor string, limit int32) (CardPage[Card], error) {
 	beforeAt, beforeID, err := cursor.Decode(rawCursor)
 	if err != nil {
 		return CardPage[Card]{}, err
 	}
-	rows, err := s.queries.ListSaved(ctx, eventsdb.ListSavedParams{UserID: viewer.UserID, BeforeAt: beforeAt, BeforeID: beforeID, RowLimit: limit + 1})
+	rows, err := s.queries.ListSaved(ctx, eventsdb.ListSavedParams{UserID: viewer.UserID, Upcoming: upcoming, BeforeAt: beforeAt, BeforeID: beforeID, RowLimit: limit + 1})
 	if err != nil {
 		return CardPage[Card]{}, err
 	}

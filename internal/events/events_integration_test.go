@@ -355,6 +355,12 @@ func TestSavingEvents(t *testing.T) {
 		t.Fatalf("saved page 2: %v", second.Data)
 	}
 
+	// Past saves are listed apart from those still to come.
+	if past := a.Call("GET", "/me/saved-events?when=past", fan.Access, nil).Expect(t, 200, "").Data["items"].([]any); len(past) != 0 {
+		t.Fatalf("past saves: %v", past)
+	}
+	a.Call("GET", "/me/saved-events?when=soon", fan.Access, nil).Expect(t, 400, "VALIDATION_FAILED")
+
 	unsaved := a.Call("DELETE", "/events/"+ids[0]+"/save", fan.Access, nil).Expect(t, 200, "")
 	if unsaved.Data["saved"] != false || unsaved.Data["savedCount"] != float64(0) {
 		t.Fatalf("unsave: %v", unsaved.Data)

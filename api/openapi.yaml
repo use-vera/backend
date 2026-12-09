@@ -697,7 +697,9 @@ paths:
   /v2/me/saved-events:
     get:
       summary: Saved events, newest save first
+      description: Upcoming are events with a date still to come; past are the rest.
       parameters:
+        - { name: when, in: query, schema: { type: string, enum: [upcoming, past], default: upcoming } }
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
       responses:
