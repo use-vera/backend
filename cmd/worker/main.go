@@ -22,6 +22,7 @@ import (
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/realtime"
+	"github.com/use-vera/backend/internal/safety"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets"
 	"github.com/use-vera/backend/internal/together"
@@ -101,7 +102,10 @@ func run() error {
 			return err
 		}}
 	}
-	runner, err := jobs.NewRunner(pool, cipher, mailer, notifyService,
+	safetyService := safety.NewService(pool, queue, notifyService, realtime.NewPublisher())
+	runner, err := jobs.NewRunner(pool, cipher, mailer, notifyService, safetyService,
+		// Scores open emergencies again as their reports age, and sends any alert the job missed.
+		every("watch_emergencies", 15*time.Second, safetyService.Tick, "sent emergency messages"),
 		every("send_reminders", time.Minute, notifyService.SendReminders, "sent event reminders"),
 		every("delete_old_notifications", time.Hour, notifyService.Cleanup, "deleted old notifications"),
 		every("delete_old_posts", time.Hour, feedService.Cleanup, "deleted feed posts past 14 days"),

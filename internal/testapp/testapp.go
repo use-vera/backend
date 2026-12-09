@@ -45,6 +45,7 @@ import (
 	"github.com/use-vera/backend/internal/people"
 	"github.com/use-vera/backend/internal/ratelimit"
 	"github.com/use-vera/backend/internal/realtime"
+	"github.com/use-vera/backend/internal/safety"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
@@ -66,6 +67,7 @@ type Outbox struct {
 	mu       sync.Mutex
 	messages map[string]mail.Message
 	pushes   []string
+	alerts   []string
 }
 
 func (o *Outbox) EnqueueEmail(_ context.Context, _ pgx.Tx, message mail.Message) error {
@@ -110,7 +112,8 @@ type App struct {
 	Feed       *feed.Service
 	Together   *together.Service
 	// Model is the assistant's scripted model.
-	Model *FakeModel
+	Model  *FakeModel
+	Safety *safety.Service
 	// Notify sends notifications; Expo catches their pushes.
 	Notify *notify.Service
 	Expo   *FakeExpo
@@ -208,17 +211,20 @@ func New(t *testing.T) *App {
 	feedHandlers := feed.NewHandlers(feedService, tokens, revocations, limiter)
 	go hub.Run(hubCtx)
 	realtimeHandlers := realtime.NewHandlers(hubCtx, hub, pool, cache, tokens, revocations, limiter, []string{"https://vera.app"})
+	safetyService := safety.NewService(pool, box, notifyService, realtime.NewPublisher())
+	safetyHandlers := safety.NewHandlers(safetyService, tokens, revocations, limiter)
+	hub.Authorize("safety", safetyService.MayFollow)
 	model := &FakeModel{}
 	assistantHandlers := assistant.NewHandlers(assistant.NewService(pool, model, nil, AssistantDailyLimit), tokens, revocations, limiter)
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
 		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService,
-		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService, Together: togetherService, Model: model,
+		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService, Together: togetherService, Model: model, Safety: safetyService,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes},
 		}),
 	}
 }

@@ -55,6 +55,8 @@ const (
 	KindTogetherJoined    Kind = "together_joined"
 	KindTogetherNudge     Kind = "together_nudge"
 	KindTogetherPaid      Kind = "together_paid"
+	KindEmergencyAlert    Kind = "emergency_alert"
+	KindEmergencyUpdate   Kind = "emergency_update"
 )
 
 var topics = map[Kind]Topic{
@@ -75,6 +77,9 @@ var topics = map[Kind]Topic{
 	KindTogetherJoined: TopicNone,
 	KindTogetherNudge:  TopicNone,
 	KindTogetherPaid:   TopicNone,
+	// Safety always pushes.
+	KindEmergencyAlert:  TopicNone,
+	KindEmergencyUpdate: TopicNone,
 }
 
 // pushOnly kinds light up the phone but stay out of the inbox: messages are

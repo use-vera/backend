@@ -90,3 +90,27 @@ func (a *App) DeliverPushes() {
 		a.t.Fatalf("delivering pushes: %v", err)
 	}
 }
+
+// EnqueueEmergencyAlert keeps the messages a real queue would hand the worker.
+func (o *Outbox) EnqueueEmergencyAlert(_ context.Context, _ pgx.Tx, broadcastID string) error {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.alerts = append(o.alerts, broadcastID)
+	return nil
+}
+
+// SendAlerts runs what the worker would for every queued emergency message
+// and returns how many there were.
+func (a *App) SendAlerts() int {
+	a.t.Helper()
+	a.Outbox.mu.Lock()
+	ids := a.Outbox.alerts
+	a.Outbox.alerts = nil
+	a.Outbox.mu.Unlock()
+	for _, id := range ids {
+		if err := a.Safety.SendAlert(context.Background(), id); err != nil {
+			a.t.Fatalf("sending emergency message: %v", err)
+		}
+	}
+	return len(ids)
+}

@@ -147,6 +147,51 @@ type EmailCode struct {
 	SendsInWindow   int32
 }
 
+type Emergency struct {
+	ID             string
+	EventID        string
+	DateID         string
+	Category       string
+	Status         string
+	Confidence     int16
+	ReportCount    int32
+	ReportsPerMin  float32
+	CentroidLat    *float64
+	CentroidLng    *float64
+	DetectedAt     *time.Time
+	AlertedAt      *time.Time
+	ResolvedAt     *time.Time
+	ResolvedBy     *string
+	FalseAlarm     bool
+	ResolutionNote string
+	CreatedAt      time.Time
+	UpdatedAt      time.Time
+}
+
+type EmergencyBroadcast struct {
+	ID             string
+	EmergencyID    string
+	Kind           string
+	Body           string
+	SentBy         *string
+	CreatedAt      time.Time
+	SentAt         *time.Time
+	RecipientCount *int32
+}
+
+type EmergencyReport struct {
+	EmergencyID string
+	UserID      string
+	TicketID    string
+	Category    string
+	Description string
+	Latitude    float64
+	Longitude   float64
+	AccuracyM   float32
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
 type Event struct {
 	ID                    string
 	OrganizerID           string
@@ -194,6 +239,9 @@ type Event struct {
 	ResaleAllowBids       bool
 	ResaleMaxMarkupPct    int32
 	ResaleBidWindowHours  int32
+	EmergencyReports      bool
+	EmergencyAutoAlerts   bool
+	EmergencyThreshold    int16
 }
 
 type EventCategory struct {

@@ -33,6 +33,7 @@ import (
 	"github.com/use-vera/backend/internal/people"
 	"github.com/use-vera/backend/internal/ratelimit"
 	"github.com/use-vera/backend/internal/realtime"
+	"github.com/use-vera/backend/internal/safety"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
@@ -155,6 +156,9 @@ func run() error {
 	}
 	assistantService := assistant.NewService(pool, model, assistant.NewWeather(cfg.WeatherBaseURL), cfg.AssistantDailyLimit)
 	assistantHandlers := assistant.NewHandlers(assistantService, tokens, revocations, limiter)
+	safetyService := safety.NewService(pool, queue, notifyService, publisher)
+	safetyHandlers := safety.NewHandlers(safetyService, tokens, revocations, limiter)
+	hub.Authorize("safety", safetyService.MayFollow)
 	go hub.Run(ctx)
 	realtimeHandlers := realtime.NewHandlers(ctx, hub, pool, cache, tokens, revocations, limiter, cfg.CORSOrigins)
 
@@ -163,7 +167,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

@@ -4,15 +4,15 @@ The Go and Postgres backend for Vera. It replaces the Node.js and MongoDB
 backend on the `main` branch of this repository. The full plan is in the app
 repository at `strategy/backend-v2-plan.md`.
 
-Status: milestones 1 to 6 are built: identity; events and discovery;
+Status: milestones 1 to 7 are built: identity; events and discovery;
 tickets and payments; the door; money (a double-entry wallet,
 settlement, payout accounts, withdrawals, resale with offers, featured
-days, sales, insights and exports); and social and realtime (the
+days, sales, insights and exports); social and realtime (the
 notification inbox and push, the realtime socket, direct messages, event
-chat, uploads, the event feed and Together groups). Milestone 7 (the
-assistant and safety) is under way: waitlists hear about resale tickets,
-and Vera's assistant answers (Ollama locally, Claude in production).
-Emergency reports are next.
+chat, uploads, the event feed and Together groups); and the assistant and
+safety (waitlists that hear about resale tickets, Vera's assistant on
+Ollama locally and Claude in production, and emergency reports that alert
+everyone at the event).
 
 To try the API, import `api/postman/vera-v2.postman_collection.json` into
 Postman, set `email`, and run "1. Sign in" (the code is in `make worker`'s output).

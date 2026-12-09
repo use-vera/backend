@@ -1706,7 +1706,7 @@ paths:
     get:
       summary: My notifications, newest first
       description: >
-        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid_accepted, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid. Two queries at most.
+        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid_accepted, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid, emergency_alert, emergency_update. Two queries at most.
       parameters:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
@@ -2355,6 +2355,128 @@ paths:
       summary: Clear the conversation
       responses:
         "200": { description: "cleared" }
+
+
+  /v2/events/{eventId}/emergency-reports:
+    post:
+      summary: Report an emergency
+      description: >
+        For someone whose ticket was scanned at a date that's on now (doors open to the end), standing inside the venue's geofence with a location accurate to 100 m. Reporting again updates your report. Reports on a date join its open emergency (or start one) and are scored at once: at half the event's threshold the host and door staff see it; at the threshold, unless the host turned automatic alerts off, everyone checked in, the host and the door staff are alerted by push and in the inbox (emergency_alert; safety always pushes, across blocks too). Nobody else is shown anything before that. 10 a minute; at most eight queries.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [category, latitude, longitude, accuracyM]
+              properties:
+                category: { type: string, enum: [fire, medical, security_threat, structural_collapse, crowd_crush, violence, weather, other] }
+                description: { type: string, maxLength: 500 }
+                latitude: { type: number, minimum: -90, maximum: 90 }
+                longitude: { type: number, minimum: -180, maximum: 180 }
+                accuracyM: { type: number, exclusiveMinimum: 0 }
+      responses:
+        "201": { description: "received, emergencyId" }
+        "400": { description: "VALIDATION_FAILED, LOCATION_TOO_VAGUE" }
+        "409": { description: "NOT_CHECKED_IN, REPORTING_OFF, OUTSIDE_VENUE" }
+
+  /v2/events/{eventId}/emergency:
+    get:
+      summary: The alert at an event, for people there
+      description: >
+        For ticket holders of the date, the host and door staff: the emergency the crowd was alerted to and the latest word on it (emergencyId, dateId, category, label, title, body, alertedAt, saidAt), or alert null. Open apps also hear emergency.alert and emergency.update on the event:{eventId} socket topic. One query.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "alert (or null)" }
+
+  /v2/events/{eventId}/safety:
+    get:
+      summary: An event's safety page (host and door staff)
+      description: >
+        Settings (reportsEnabled, autoAlerts, threshold 40 to 100), the geofence, whether you're the host, and the event's emergencies, newest first (id, dateId, category, status monitoring/detected/alerted/resolved, confidence, reportCount, reportsPerMinute, detectedAt, alertedAt, resolvedAt, falseAlarm). Live changes come on the safety:{eventId} socket topic (emergency.changed, emergency.broadcast). One query.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "eventId, eventName, isHost, settings, geofence, emergencies" }
+        "404": { description: "EVENT_NOT_FOUND: no such event, or you don't run it" }
+    patch:
+      summary: Change how emergencies are raised (host only)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reportsEnabled: { type: boolean }
+                autoAlerts: { type: boolean }
+                threshold: { type: integer, minimum: 40, maximum: 100 }
+      responses:
+        "200": { description: "settings" }
+        "403": { description: "HOST_ONLY: door staff can't change these" }
+
+  /v2/events/{eventId}/emergencies/{emergencyId}:
+    get:
+      summary: One emergency (host and door staff)
+      description: >
+        Its score and state, every report (who, category, description, where, accuracy, when) and every message to the crowd (kind alert or update, body, sentAt, recipientCount). One query.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: emergencyId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "the emergency, reports, broadcasts, geofence" }
+        "404": { description: "EMERGENCY_NOT_FOUND" }
+
+  /v2/events/{eventId}/emergencies/{emergencyId}/broadcasts:
+    post:
+      summary: Tell everyone at the date (host and door staff)
+      description: >
+        Sent straight away by push and inbox to everyone checked in, the host and the door staff. On an emergency the crowd hasn't been alerted to yet, this message is the alert (emergency_alert); after that it's an update (emergency_update). 30 an hour.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: emergencyId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [message]
+              properties:
+                message: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "201": { description: "id" }
+        "404": { description: "EMERGENCY_NOT_FOUND" }
+
+  /v2/events/{eventId}/emergencies/{emergencyId}/resolve:
+    post:
+      summary: Close an emergency (host and door staff)
+      description: >
+        Recorded in the audit log, with whether it was a false alarm. The crowd stops seeing it. Emergencies still open when their date ends are closed by the worker.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: emergencyId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                falseAlarm: { type: boolean }
+                note: { type: string, maxLength: 500 }
+      responses:
+        "200": { description: "status" }
+        "404": { description: "EMERGENCY_NOT_FOUND: not open, or you don't run the event" }
 
 components:
   securitySchemes:

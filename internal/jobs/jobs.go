@@ -139,6 +139,45 @@ func (w *sendPushWorker) Work(ctx context.Context, job *river.Job[SendPushArgs])
 	return w.pusher.Deliver(ctx, job.Args.NotificationIDs)
 }
 
+// EmergencyAlertArgs names a message to everyone at an event: an
+// emergency alert or an update on one. It has its own queue, so nothing
+// else the worker is doing can hold it up.
+type EmergencyAlertArgs struct {
+	BroadcastID string `json:"broadcastId"`
+}
+
+func (EmergencyAlertArgs) Kind() string { return "emergency_alert" }
+
+const safetyQueue = "safety"
+
+// InsertOpts keeps trying for a while; the worker's sweep catches anything
+// that still hasn't gone.
+func (EmergencyAlertArgs) InsertOpts() river.InsertOpts {
+	return river.InsertOpts{Queue: safetyQueue, MaxAttempts: 10}
+}
+
+// EnqueueEmergencyAlert queues a message written in tx, to go once tx commits.
+func (q *Queue) EnqueueEmergencyAlert(ctx context.Context, tx pgx.Tx, broadcastID string) error {
+	if _, err := q.client.InsertTx(ctx, tx, EmergencyAlertArgs{BroadcastID: broadcastID}, nil); err != nil {
+		return fmt.Errorf("jobs: queueing emergency alert: %w", err)
+	}
+	return nil
+}
+
+// Alerter sends a message to everyone at an event.
+type Alerter interface {
+	SendAlert(ctx context.Context, broadcastID string) error
+}
+
+type emergencyAlertWorker struct {
+	river.WorkerDefaults[EmergencyAlertArgs]
+	alerter Alerter
+}
+
+func (w *emergencyAlertWorker) Work(ctx context.Context, job *river.Job[EmergencyAlertArgs]) error {
+	return w.alerter.SendAlert(ctx, job.Args.BroadcastID)
+}
+
 // Periodic is housekeeping that runs on a timer, such as storing the next
 // dates of repeating events.
 type Periodic struct {
@@ -170,12 +209,15 @@ func (w *periodicWorker) Work(ctx context.Context, job *river.Job[PeriodicArgs])
 
 // NewRunner returns the client that works jobs. Only the worker process
 // starts one, so scaling the API never runs a job twice.
-func NewRunner(pool *pgxpool.Pool, cipher *secure.FieldCipher, mailer mail.Mailer, pusher Pusher, periodic ...Periodic) (*river.Client[pgx.Tx], error) {
+func NewRunner(pool *pgxpool.Pool, cipher *secure.FieldCipher, mailer mail.Mailer, pusher Pusher, alerter Alerter, periodic ...Periodic) (*river.Client[pgx.Tx], error) {
 	workers := river.NewWorkers()
 	if err := river.AddWorkerSafely(workers, &sendEmailWorker{mailer: mailer, cipher: cipher}); err != nil {
 		return nil, err
 	}
 	if err := river.AddWorkerSafely(workers, &sendPushWorker{pusher: pusher}); err != nil {
+		return nil, err
+	}
+	if err := river.AddWorkerSafely(workers, &emergencyAlertWorker{alerter: alerter}); err != nil {
 		return nil, err
 	}
 	tasks := map[string]Periodic{}
@@ -197,7 +239,7 @@ func NewRunner(pool *pgxpool.Pool, cipher *secure.FieldCipher, mailer mail.Maile
 		return nil, err
 	}
 	return river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Queues:       map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 20}},
+		Queues:       map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 20}, safetyQueue: {MaxWorkers: 5}},
 		Workers:      workers,
 		PeriodicJobs: schedule,
 	})
