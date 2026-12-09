@@ -8,6 +8,7 @@ package cursor
 import (
 	"encoding/base64"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,4 +42,34 @@ func Decode(raw string) (*time.Time, *string, error) {
 		return nil, nil, ErrInvalid
 	}
 	return &at, &id, nil
+}
+
+// EncodeRanked adds a leading number to the position, for lists sorted by
+// something before time (cheapest first).
+func EncodeRanked(rank int64, at time.Time, id string) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.FormatInt(rank, 10) + "|" + at.UTC().Format(time.RFC3339Nano) + "|" + id))
+}
+
+// DecodeRanked reads a cursor from EncodeRanked. An empty one is the first page.
+func DecodeRanked(raw string) (int64, *time.Time, *string, error) {
+	if raw == "" {
+		return 0, nil, nil, nil
+	}
+	if len(raw) > 200 {
+		return 0, nil, nil, ErrInvalid
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return 0, nil, nil, ErrInvalid
+	}
+	rankText, rest, found := strings.Cut(string(decoded), "|")
+	if !found {
+		return 0, nil, nil, ErrInvalid
+	}
+	rank, err := strconv.ParseInt(rankText, 10, 64)
+	if err != nil {
+		return 0, nil, nil, ErrInvalid
+	}
+	at, id, err := Decode(base64.RawURLEncoding.EncodeToString([]byte(rest)))
+	return rank, at, id, err
 }

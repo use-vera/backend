@@ -702,6 +702,89 @@ paths:
       responses:
         "200": { description: "items: EventCard plus role (organizer or staff), nextCursor" }
 
+  /v2/home:
+    get:
+      summary: Everything the Home screen shows
+      description: >
+        For you (ranked by the person's scenes and the hosts they follow, with
+        the reasons), this weekend day by day, Start here for someone Vera
+        knows little about, and scene chips. In the person's city when they
+        have one. "Friends going" and "trending" are added once tickets exist.
+      parameters:
+        - { name: tz, in: query, schema: { type: string, default: Africa/Lagos } }
+      responses:
+        "200": { description: "city, forYou[], weekend[{date, items[]}], startHere[], scenes[]" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /v2/discover:
+    get:
+      summary: The Discover list
+      description: >
+        Works signed out. Each event once, at its first date in the window
+        (the card's dateId), soonest or cheapest first.
+      security: [{}, { bearer: [] }]
+      parameters:
+        - { name: tz, in: query, schema: { type: string, default: Africa/Lagos }, description: "The viewer's zone; decides tonight, the weekend and days." }
+        - { name: when, in: query, schema: { type: string, enum: [tonight, now, weekend, week, all], default: all } }
+        - { name: "on", in: query, schema: { type: string, format: date }, description: One day; overrides when. }
+        - { name: category, in: query, schema: { type: string }, description: A category slug. }
+        - { name: city, in: query, schema: { type: string, maxLength: 80 } }
+        - { name: free, in: query, schema: { type: boolean } }
+        - { name: priceMax, in: query, schema: { type: integer, minimum: 0 }, description: In kobo. }
+        - { name: lat, in: query, schema: { type: number } }
+        - { name: lng, in: query, schema: { type: number } }
+        - { name: radiusKm, in: query, schema: { type: number, minimum: 0.5, maximum: 100, default: 15 } }
+        - { name: sort, in: query, schema: { type: string, enum: [soonest, cheapest], default: soonest } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200": { description: "items: EventCard plus saved, nextCursor" }
+        "400": { description: VALIDATION_FAILED or CURSOR_INVALID }
+
+  /v2/discover/map:
+    get:
+      summary: Map pins around a point
+      description: Each event once, at its first date in the window, with liveNow and soldOut. lat and lng are required.
+      security: [{}, { bearer: [] }]
+      parameters:
+        - { name: tz, in: query, schema: { type: string, default: Africa/Lagos }, description: "The viewer's zone; decides tonight, the weekend and days." }
+        - { name: when, in: query, schema: { type: string, enum: [tonight, now, weekend, week, all], default: all } }
+        - { name: "on", in: query, schema: { type: string, format: date }, description: One day; overrides when. }
+        - { name: category, in: query, schema: { type: string }, description: A category slug. }
+        - { name: city, in: query, schema: { type: string, maxLength: 80 } }
+        - { name: free, in: query, schema: { type: boolean } }
+        - { name: priceMax, in: query, schema: { type: integer, minimum: 0 }, description: In kobo. }
+        - { name: lat, in: query, schema: { type: number } }
+        - { name: lng, in: query, schema: { type: number } }
+        - { name: radiusKm, in: query, schema: { type: number, minimum: 0.5, maximum: 100, default: 15 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 80, default: 40 } }
+      responses:
+        "200": { description: "pins: eventId, dateId, name, imageUrl, latitude, longitude, startsAt, endsAt, venueName, isPaid, priceFromKobo, liveNow, soldOut" }
+
+  /v2/discover/calendar:
+    get:
+      summary: Events per day for a month
+      security: [{}, { bearer: [] }]
+      parameters:
+        - { name: month, in: query, required: true, schema: { type: string, pattern: "^\\d{4}-\\d{2}$" } }
+        - { name: tz, in: query, schema: { type: string, default: Africa/Lagos } }
+        - { name: category, in: query, schema: { type: string } }
+        - { name: city, in: query, schema: { type: string } }
+        - { name: free, in: query, schema: { type: boolean } }
+      responses:
+        "200": { description: "month, days[{date, events}]: how many events start each day" }
+
+  /v2/search:
+    get:
+      summary: Search events, people and places at once
+      description: People are only searched for someone signed in. Fewer than 2 characters returns nothing.
+      security: [{}, { bearer: [] }]
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 60 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 20, default: 8 } }
+      responses:
+        "200": { description: "events[] (at their next date), people[], venues[{id, name, verified, upcomingEvents}]" }
+
 components:
   securitySchemes:
     bearer:

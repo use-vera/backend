@@ -18,6 +18,7 @@ import (
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/config"
 	"github.com/use-vera/backend/internal/db"
+	"github.com/use-vera/backend/internal/discovery"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/jobs"
@@ -83,15 +84,17 @@ func run() error {
 	}
 	limiter := ratelimit.New(cache)
 	identityHandlers := identity.NewHandlers(identityService, tokens, revocations, limiter)
-	peopleHandlers := people.NewHandlers(people.NewService(pool), tokens, revocations, limiter)
+	peopleService := people.NewService(pool)
+	peopleHandlers := people.NewHandlers(peopleService, tokens, revocations, limiter)
 	eventsHandlers := events.NewHandlers(eventsService, tokens, revocations, limiter)
+	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	httpServer := &http.Server{
 		Addr: fmt.Sprintf(":%d", cfg.Port),
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

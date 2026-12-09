@@ -5,11 +5,12 @@ backend on the `main` branch of this repository. The full plan is in the app
 repository at `strategy/backend-v2-plan.md`.
 
 Status: milestone 1 (identity) is built. Milestone 2 (events and discovery)
-is under way: categories, venues, creating, editing and publishing events,
-ticket tiers, recurring events (every date stored, tickets per date), door staff,
-the event page and saved events are built;
-discovery (Home, Discover, map, calendar, search), custom pages,
-ratings and reminders are next.
+is mostly built: events with tiers, recurring dates, door staff, the event
+page and saved events; and discovery (Home, Discover, the map, the calendar
+and search). Custom pages, ratings and reminders are next.
+
+To try the API, import `api/postman/vera-v2.postman_collection.json` into
+Postman, set `email`, and run "1. Sign in" (the code is in `make worker`'s output).
 
 There are no passwords. The app and the web both sign in with a code sent to
 the person's email.
@@ -88,6 +89,7 @@ other projects.
 | `internal/identity` | Sign-in codes, sessions, the user's own account, settings, email change, deletion, push tokens |
 | `internal/people` | Public profiles, following, blocking, people search |
 | `internal/events` | Categories, venues, events and their tiers, door staff, the event page, saved events |
+| `internal/discovery` | Home, Discover, the map, the calendar and search |
 | `internal/geo` | Which country a point is in |
 | `internal/cursor` | Page cursors for lists |
 | `internal/testapp` | The whole API against the local database, for integration tests |

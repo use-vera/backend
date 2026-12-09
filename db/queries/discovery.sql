@@ -1,0 +1,165 @@
+-- Discovery reads dates, not events: a weekly night shows up on the Friday
+-- you're looking at, with that Friday's id, so the page and the ticket that
+-- follow are for that date. Lists show each event once, at its first date
+-- inside the window asked for. Organizers who have blocked the viewer, or
+-- whom the viewer blocked, are left out everywhere.
+
+-- name: HomeViewer :one
+-- What Home needs to know about the person: their city, their scenes, and
+-- the scene chips to show (their picks, else the first few categories).
+SELECT u.city, u.preferred_categories,
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('slug', c.slug, 'name', c.name, 'iconKey', c.icon_key) ORDER BY c.sort_order)
+        FROM (SELECT c.slug, c.name, c.icon_key, c.sort_order FROM categories c
+              WHERE c.is_active AND (cardinality(u.preferred_categories) = 0 OR c.slug = ANY(u.preferred_categories))
+              ORDER BY c.sort_order LIMIT 6) c), '[]')::jsonb AS scenes
+FROM users u WHERE u.id = $1 AND u.deleted_at IS NULL;
+
+-- name: HomeCandidates :many
+-- Dates in the next three weeks (in the person's city when they have one),
+-- with what ranking needs: categories, whether they follow the host, and
+-- how many people saved the event this week.
+SELECT o.id AS date_id, o.starts_at, o.ends_at,
+    e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
+    e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
+    ARRAY(SELECT c.slug FROM event_categories ec JOIN categories c ON c.id = ec.category_id WHERE ec.event_id = e.id)::text[] AS categories,
+    EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = sqlc.arg('viewer_id')::uuid AND f.following_id = e.organizer_id) AS host_followed,
+    EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.arg('viewer_id')::uuid AND s.event_id = e.id) AS saved,
+    (SELECT count(*) FROM saved_events s WHERE s.event_id = e.id AND s.created_at > now() - interval '7 days')::integer AS saves_this_week
+FROM event_occurrences o
+JOIN events e ON e.id = o.event_id
+LEFT JOIN venues v ON v.id = e.venue_id
+WHERE o.status = 'scheduled' AND e.status = 'published'
+  AND o.ends_at > now() AND o.starts_at < sqlc.arg('until')::timestamptz
+  AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
+  AND NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)
+         OR (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = e.organizer_id))
+ORDER BY o.starts_at
+LIMIT 300;
+
+-- name: Discover :many
+-- The Discover list. Each event once, at its first date in the window,
+-- soonest first or cheapest first, a page at a time from a keyset cursor.
+WITH matching AS (
+    SELECT DISTINCT ON (o.event_id) o.id AS date_id, o.event_id, o.starts_at, o.ends_at
+    FROM event_occurrences o
+    JOIN events e ON e.id = o.event_id
+    WHERE o.status = 'scheduled' AND e.status = 'published'
+      AND o.ends_at > sqlc.arg('window_from')::timestamptz AND o.starts_at < sqlc.arg('window_to')::timestamptz
+      AND (NOT sqlc.arg('live_only')::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
+      AND (NOT sqlc.arg('free_only')::boolean OR NOT e.is_paid)
+      AND (sqlc.narg('price_max')::bigint IS NULL OR e.price_from_kobo <= sqlc.narg('price_max')::bigint)
+      AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
+      AND (sqlc.narg('category')::text IS NULL OR EXISTS (
+          SELECT 1 FROM event_categories ec JOIN categories c ON c.id = ec.category_id
+          WHERE ec.event_id = e.id AND c.slug = sqlc.narg('category')::text))
+      AND (sqlc.narg('near_lat')::float8 IS NULL OR ST_DWithin(e.location,
+          ST_SetSRID(ST_MakePoint(sqlc.narg('near_lng')::float8, sqlc.narg('near_lat')::float8), 4326)::geography,
+          sqlc.arg('radius_m')::float8))
+      AND (sqlc.narg('viewer_id')::uuid IS NULL OR NOT EXISTS (
+          SELECT 1 FROM blocks b
+          WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
+             OR (b.blocker_id = sqlc.narg('viewer_id')::uuid AND b.blocked_id = e.organizer_id)))
+    ORDER BY o.event_id, o.starts_at
+)
+SELECT m.date_id, m.starts_at, m.ends_at,
+    e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
+    e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
+    EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.narg('viewer_id')::uuid AND s.event_id = e.id) AS saved
+FROM matching m
+JOIN events e ON e.id = m.event_id
+LEFT JOIN venues v ON v.id = e.venue_id
+WHERE sqlc.narg('after_at')::timestamptz IS NULL
+   OR (NOT sqlc.arg('cheapest')::boolean
+       AND (m.starts_at, m.date_id) > (sqlc.narg('after_at')::timestamptz, sqlc.narg('after_id')::uuid))
+   OR (sqlc.arg('cheapest')::boolean
+       AND (e.price_from_kobo, m.starts_at, m.date_id)
+           > (sqlc.arg('after_price')::bigint, sqlc.narg('after_at')::timestamptz, sqlc.narg('after_id')::uuid))
+ORDER BY CASE WHEN sqlc.arg('cheapest')::boolean THEN e.price_from_kobo END ASC, m.starts_at, m.date_id
+LIMIT sqlc.arg('row_limit');
+
+-- name: MapPins :many
+-- Events around a point, each at its first date in the window, with
+-- whether that date is happening now or sold out.
+WITH matching AS (
+    SELECT DISTINCT ON (o.event_id) o.id AS date_id, o.event_id, o.starts_at, o.ends_at
+    FROM event_occurrences o
+    JOIN events e ON e.id = o.event_id
+    WHERE o.status = 'scheduled' AND e.status = 'published'
+      AND o.ends_at > sqlc.arg('window_from')::timestamptz AND o.starts_at < sqlc.arg('window_to')::timestamptz
+      AND (NOT sqlc.arg('live_only')::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
+      AND (NOT sqlc.arg('free_only')::boolean OR NOT e.is_paid)
+      AND (sqlc.narg('price_max')::bigint IS NULL OR e.price_from_kobo <= sqlc.narg('price_max')::bigint)
+      AND (sqlc.narg('category')::text IS NULL OR EXISTS (
+          SELECT 1 FROM event_categories ec JOIN categories c ON c.id = ec.category_id
+          WHERE ec.event_id = e.id AND c.slug = sqlc.narg('category')::text))
+      AND ST_DWithin(e.location,
+          ST_SetSRID(ST_MakePoint(sqlc.arg('lng')::float8, sqlc.arg('lat')::float8), 4326)::geography,
+          sqlc.arg('radius_m')::float8)
+      AND (sqlc.narg('viewer_id')::uuid IS NULL OR NOT EXISTS (
+          SELECT 1 FROM blocks b
+          WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
+             OR (b.blocker_id = sqlc.narg('viewer_id')::uuid AND b.blocked_id = e.organizer_id)))
+    ORDER BY o.event_id, o.starts_at
+)
+SELECT m.date_id, m.starts_at, m.ends_at, e.id, e.name, e.image_url, e.latitude, e.longitude,
+    e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
+    (m.starts_at <= now() AND m.ends_at > now()) AS live_now,
+    (e.capacity > 0 AND COALESCE((SELECT sum(ts.sold) FROM tier_sales ts WHERE ts.occurrence_id = m.date_id), 0) >= e.capacity) AS sold_out
+FROM matching m
+JOIN events e ON e.id = m.event_id
+LEFT JOIN venues v ON v.id = e.venue_id
+ORDER BY m.starts_at, m.date_id
+LIMIT sqlc.arg('row_limit');
+
+-- name: CalendarMonth :many
+-- How many events start on each day of a month, in the viewer's zone.
+SELECT to_char(o.starts_at AT TIME ZONE sqlc.arg('zone')::text, 'YYYY-MM-DD')::text AS day,
+    count(DISTINCT o.event_id)::integer AS events
+FROM event_occurrences o
+JOIN events e ON e.id = o.event_id
+WHERE o.status = 'scheduled' AND e.status = 'published'
+  AND o.starts_at >= sqlc.arg('month_from')::timestamptz AND o.starts_at < sqlc.arg('month_to')::timestamptz
+  AND (NOT sqlc.arg('free_only')::boolean OR NOT e.is_paid)
+  AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
+  AND (sqlc.narg('category')::text IS NULL OR EXISTS (
+      SELECT 1 FROM event_categories ec JOIN categories c ON c.id = ec.category_id
+      WHERE ec.event_id = e.id AND c.slug = sqlc.narg('category')::text))
+  AND (sqlc.narg('viewer_id')::uuid IS NULL OR NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
+         OR (b.blocker_id = sqlc.narg('viewer_id')::uuid AND b.blocked_id = e.organizer_id)))
+GROUP BY 1
+ORDER BY 1;
+
+-- name: SearchEvents :many
+-- Events still to come whose name matches, at their next date.
+SELECT nx.id AS date_id, nx.starts_at, nx.ends_at,
+    e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
+    e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
+    EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.narg('viewer_id')::uuid AND s.event_id = e.id) AS saved
+FROM events e
+JOIN LATERAL (
+    SELECT d.id, d.starts_at, d.ends_at FROM event_occurrences d
+    WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
+    ORDER BY d.starts_at LIMIT 1) nx ON true
+LEFT JOIN venues v ON v.id = e.venue_id
+WHERE e.status = 'published' AND e.series_ends_at > now()
+  AND e.name ILIKE sqlc.arg('pattern')::text
+  AND (sqlc.narg('viewer_id')::uuid IS NULL OR NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
+         OR (b.blocker_id = sqlc.narg('viewer_id')::uuid AND b.blocked_id = e.organizer_id)))
+ORDER BY (e.name ILIKE sqlc.arg('prefix')::text) DESC, similarity(e.name, sqlc.arg('term')::text) DESC, nx.starts_at
+LIMIT sqlc.arg('row_limit');
+
+-- name: SearchVenues :many
+-- Places whose name matches, busiest first.
+SELECT v.id, v.name, v.verified,
+    (SELECT count(*) FROM events e WHERE e.venue_id = v.id AND e.status = 'published' AND e.series_ends_at > now())::integer AS upcoming_events
+FROM venues v
+WHERE v.normalized_name ILIKE sqlc.arg('pattern')::text
+ORDER BY upcoming_events DESC, similarity(v.normalized_name, sqlc.arg('term')::text) DESC, v.name
+LIMIT sqlc.arg('row_limit');

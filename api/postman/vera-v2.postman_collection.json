@@ -1,0 +1,3173 @@
+{
+  "info": {
+    "_postman_id": "3299efe5-7061-43bb-a482-6b2d49e697bb",
+    "name": "Vera API v2",
+    "description": "The Go backend on the `v2` branch. Start the API (`make run`) and the worker (`make worker`), set `email` in the collection variables, then run **1. Sign in**.\n\nEvery response is `{ success, data }` or `{ success: false, code, message, details }`. The console shows each request's `Server-Timing`: server time and how many database queries it took.\n\nThe full contract is `api/openapi.yaml`.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{accessToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "item": [
+    {
+      "name": "0. Health",
+      "description": "",
+      "item": [
+        {
+          "name": "Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{host}}/health",
+              "host": [
+                "{{host}}"
+              ],
+              "path": [
+                "health"
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        },
+        {
+          "name": "Ready (Postgres and Redis)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{host}}/ready",
+              "host": [
+                "{{host}}"
+              ],
+              "path": [
+                "ready"
+              ]
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. Sign in",
+      "description": "Sign in with an emailed code. Run these in order.\n\nLocally the worker doesn't send email: it prints each one, sign-in code included. Run `make worker` and read the code from its output, then paste it into the `code` variable (or the body).\n\nA new email gets `status: needs_profile` and a sign-up token; run **Finish sign-up** next. An existing one gets `signed_in` and tokens straight away. Tokens are saved for every other request automatically.",
+      "item": [
+        {
+          "name": "Request a code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/code",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "code"
+              ]
+            },
+            "description": "Emails a 6-digit code. Answers the same whether or not the account exists. 30 s between requests, 5 an hour per inbox.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{email}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Verify the code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/code/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "code",
+                "verify"
+              ]
+            },
+            "description": "Signs in an existing account, or returns a sign-up token for a new email.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"{{email}}\",\n  \"code\": \"{{code}}\",\n  \"device\": {\n    \"name\": \"Postman\",\n    \"platform\": \"web\",\n    \"appVersion\": \"postman\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const d = body.data || {};",
+                  "if (d.session) {",
+                  "  pm.collectionVariables.set('accessToken', d.session.accessToken);",
+                  "  pm.collectionVariables.set('refreshToken', d.session.refreshToken);",
+                  "  pm.collectionVariables.set('sessionId', d.session.sessionId);",
+                  "}",
+                  "if (d.user && d.user.id) pm.collectionVariables.set('myUserId', d.user.id);",
+                  "if (d.signupToken) pm.collectionVariables.set('signupToken', d.signupToken);",
+                  "if (d.status) console.log('Sign-in status:', d.status);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Finish sign-up (new email only)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/signup",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "signup"
+              ]
+            },
+            "description": "Creates the account and signs it in.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"signupToken\": \"{{signupToken}}\",\n  \"fullName\": \"Ada Obi\",\n  \"phoneNumber\": \"+234 801 234 5678\",\n  \"marketingOptIn\": false,\n  \"device\": {\n    \"name\": \"Postman\",\n    \"platform\": \"web\",\n    \"appVersion\": \"postman\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const d = body.data || {};",
+                  "if (d.session) {",
+                  "  pm.collectionVariables.set('accessToken', d.session.accessToken);",
+                  "  pm.collectionVariables.set('refreshToken', d.session.refreshToken);",
+                  "  pm.collectionVariables.set('sessionId', d.session.sessionId);",
+                  "}",
+                  "if (d.user && d.user.id) pm.collectionVariables.set('myUserId', d.user.id);",
+                  "if (d.signupToken) pm.collectionVariables.set('signupToken', d.signupToken);",
+                  "if (d.status) console.log('Sign-in status:', d.status);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Refresh tokens",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/refresh",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "refresh"
+              ]
+            },
+            "description": "Access tokens last 15 minutes. Each refresh token works once and is replaced; using an old one later ends the session.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const body = pm.response.json();",
+                  "const d = body.data || {};",
+                  "if (d.session) {",
+                  "  pm.collectionVariables.set('accessToken', d.session.accessToken);",
+                  "  pm.collectionVariables.set('refreshToken', d.session.refreshToken);",
+                  "  pm.collectionVariables.set('sessionId', d.session.sessionId);",
+                  "}",
+                  "if (d.user && d.user.id) pm.collectionVariables.set('myUserId', d.user.id);",
+                  "if (d.signupToken) pm.collectionVariables.set('signupToken', d.signupToken);",
+                  "if (d.status) console.log('Sign-in status:', d.status);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sign out",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/auth/signout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "auth",
+                "signout"
+              ]
+            },
+            "description": "Ends this session at once, including its access token.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"refreshToken\": \"{{refreshToken}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "2. My account",
+      "description": "The signed-in person's own account, settings and devices.",
+      "item": [
+        {
+          "name": "Me",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me"
+              ]
+            },
+            "description": "Profile, settings, phone and counts in one call.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {}; if (d.user) pm.collectionVariables.set('myUserId', d.user.id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update profile",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me"
+              ]
+            },
+            "description": "Send only what changes. Unknown fields are refused. avatarUrl must be on res.cloudinary.com.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"bio\": \"Lagos nights\",\n  \"city\": \"Lagos\",\n  \"title\": \"Host\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check a handle",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/handles/{{handle}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "handles",
+                "{{handle}}"
+              ]
+            },
+            "description": "Whether a handle can be taken, and why not.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Set my handle",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"handle\": \"{{handle}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Update settings",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/me/preferences",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "preferences"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"theme\": \"dark\",\n  \"shareActivity\": true,\n  \"preferredCategories\": [\n    \"music\",\n    \"nightlife\"\n  ],\n  \"push\": {\n    \"eventChat\": false\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Finish onboarding",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/onboarding/complete",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "onboarding",
+                "complete"
+              ]
+            },
+            "description": "Needs a handle. Sends the welcome email once.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Start email change",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/me/email/change",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "email",
+                "change"
+              ]
+            },
+            "description": "Sends a code to the new address.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"new-{{email}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Confirm email change",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/me/email/confirm",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "email",
+                "confirm"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"new-{{email}}\",\n  \"code\": \"{{code}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Cancel email change",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/email/change",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "email",
+                "change"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sessions",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/sessions",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "sessions"
+              ]
+            },
+            "description": "Every signed-in device.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sign out other devices",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/sessions/revoke-others",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "sessions",
+                "revoke-others"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sign out one device",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/sessions/{{otherSessionId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "sessions",
+                "{{otherSessionId}}"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Register push token",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/sessions/current/push-token",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "sessions",
+                "current",
+                "push-token"
+              ]
+            },
+            "description": "Belongs to this session; signing out removes it.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"token\": \"ExponentPushToken[postmanTest1234567890]\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Remove push token",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/sessions/current/push-token",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "sessions",
+                "current",
+                "push-token"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Can I delete my account?",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/deletion",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "deletion"
+              ]
+            },
+            "description": "Lists what has to be settled first (for example, upcoming events you host).",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Email the deletion code",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/deletion/code",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "deletion",
+                "code"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delete my account",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/me/deletion",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "deletion"
+              ]
+            },
+            "description": "Irreversible. Wipes the profile and signs out everywhere.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"{{code}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "3. People",
+      "description": "Profiles, following, blocking and search. Run **Search people** first: it saves the first result as `userId`.",
+      "item": [
+        {
+          "name": "Search people",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/search?q=ada&limit=10",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "ada",
+                  "disabled": false
+                },
+                {
+                  "key": "limit",
+                  "value": "10",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "By name or handle (2+ characters), never email.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const items = (pm.response.json().data || {}).items || [];",
+                  "if (items[0]) { pm.collectionVariables.set('userId', items[0].id); console.log('userId set to', items[0].fullName); }",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Profile by handle",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/@{{handle}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "@{{handle}}"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Profile by id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/{{userId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "{{userId}}"
+              ]
+            },
+            "description": "Relationship, counts and mutuals in one query.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Follow",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/{{userId}}/follow",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "{{userId}}",
+                "follow"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unfollow",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/{{userId}}/follow",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "{{userId}}",
+                "follow"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Followers",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/{{userId}}/followers?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "{{userId}}",
+                "followers"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20",
+                  "disabled": false
+                },
+                {
+                  "key": "q",
+                  "value": "",
+                  "disabled": true
+                },
+                {
+                  "key": "cursor",
+                  "value": "{{cursor}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Enable `cursor` to fetch the next page.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "pm.collectionVariables.set('cursor', d.nextCursor || '');",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Following",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/{{userId}}/following?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "{{userId}}",
+                "following"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20",
+                  "disabled": false
+                },
+                {
+                  "key": "cursor",
+                  "value": "{{cursor}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "pm.collectionVariables.set('cursor', d.nextCursor || '');",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Block",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/{{userId}}/block",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "{{userId}}",
+                "block"
+              ]
+            },
+            "description": "Ends following both ways. They aren't told.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unblock",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/people/{{userId}}/block",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "people",
+                "{{userId}}",
+                "block"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "My blocks",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/blocks",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "blocks"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "4. Events",
+      "description": "Creating and running events. Create requests save `eventId`, `dateId` (the next date) and `tierId`.\n\nMoney is in kobo (₦5,000 = 500000) and whole naira. Times are RFC 3339; a series repeats at the same local times in its `timezone`.\n\nEvery date of a series has its own id. Tiers' quantities are per date, and a ticket will belong to one date and expire 8 hours after that date ends (`ticketsValidUntil`).",
+      "item": [
+        {
+          "name": "Categories",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/categories",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "categories"
+              ]
+            },
+            "description": "Public.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create a one-off event",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events"
+              ]
+            },
+            "description": "Set `publish` false to save a draft. The fee is set by the server.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Lagos Jazz Night\",\n  \"description\": \"Live jazz, small plates, late finish.\",\n  \"venueName\": \"Terra Kulture\",\n  \"address\": \"1376 Tiamiyu Savage St, Victoria Island, Lagos\",\n  \"city\": \"Lagos\",\n  \"latitude\": 6.4281,\n  \"longitude\": 3.4219,\n  \"startsAt\": \"{{oneOffStart}}\",\n  \"endsAt\": \"{{oneOffEnd}}\",\n  \"timezone\": \"Africa/Lagos\",\n  \"categories\": [\n    \"music\",\n    \"nightlife\"\n  ],\n  \"tiers\": [\n    {\n      \"name\": \"Early bird\",\n      \"priceKobo\": 300000,\n      \"quantity\": 50,\n      \"availableUntil\": \"{{earlyBirdEnds}}\"\n    },\n    {\n      \"name\": \"Regular\",\n      \"priceKobo\": 500000,\n      \"quantity\": 200\n    },\n    {\n      \"name\": \"VIP\",\n      \"priceKobo\": 2000000,\n      \"quantity\": 20,\n      \"description\": \"Front tables\"\n    }\n  ],\n  \"publish\": true\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Fills in dates relative to now, so the examples are always in the future.",
+                  "const d = (days, hours) => new Date(Date.now() + days*864e5 + (hours||0)*36e5).toISOString().replace(/\\.\\d+Z$/, 'Z');",
+                  "pm.collectionVariables.set('oneOffStart', d(14));",
+                  "pm.collectionVariables.set('oneOffEnd', d(14, 5));",
+                  "pm.collectionVariables.set('earlyBirdEnds', d(7));",
+                  "// Next Friday 21:00 Lagos (20:00 UTC), at least a week away.",
+                  "const f = new Date(Date.now() + 7*864e5); while (f.getUTCDay() !== 5) f.setUTCDate(f.getUTCDate()+1);",
+                  "f.setUTCHours(20,0,0,0);",
+                  "pm.collectionVariables.set('seriesStart', f.toISOString().replace(/\\.\\d+Z$/, 'Z'));",
+                  "pm.collectionVariables.set('seriesEnd', new Date(f.getTime()+5*36e5).toISOString().replace(/\\.\\d+Z$/, 'Z'));",
+                  "pm.collectionVariables.set('seriesUntil', new Date(f.getTime()+56*864e5).toISOString().slice(0,10));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "if (d.event) pm.collectionVariables.set('eventId', d.event.id);",
+                  "if (d.date) pm.collectionVariables.set('dateId', d.date.id);",
+                  "if (d.upcomingDates && d.upcomingDates[1]) pm.collectionVariables.set('secondDateId', d.upcomingDates[1].id);",
+                  "if (d.tiers && d.tiers[0]) pm.collectionVariables.set('tierId', d.tiers[0].id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create a weekly series",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events"
+              ]
+            },
+            "description": "Every Friday 9pm to 2am Lagos time for eight weeks. Leave `until` out to run on.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Friday Rooftop Sessions\",\n  \"description\": \"Live jazz, small plates, late finish.\",\n  \"venueName\": \"Terra Kulture\",\n  \"address\": \"1376 Tiamiyu Savage St, Victoria Island, Lagos\",\n  \"city\": \"Lagos\",\n  \"latitude\": 6.4281,\n  \"longitude\": 3.4219,\n  \"startsAt\": \"{{seriesStart}}\",\n  \"endsAt\": \"{{seriesEnd}}\",\n  \"timezone\": \"Africa/Lagos\",\n  \"categories\": [\n    \"music\",\n    \"nightlife\"\n  ],\n  \"tiers\": [\n    {\n      \"name\": \"Entry\",\n      \"priceKobo\": 500000,\n      \"quantity\": 150\n    }\n  ],\n  \"publish\": true,\n  \"recurrence\": {\n    \"kind\": \"weekly\",\n    \"interval\": 1,\n    \"days\": [\n      5\n    ],\n    \"until\": \"{{seriesUntil}}\"\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Fills in dates relative to now, so the examples are always in the future.",
+                  "const d = (days, hours) => new Date(Date.now() + days*864e5 + (hours||0)*36e5).toISOString().replace(/\\.\\d+Z$/, 'Z');",
+                  "pm.collectionVariables.set('oneOffStart', d(14));",
+                  "pm.collectionVariables.set('oneOffEnd', d(14, 5));",
+                  "pm.collectionVariables.set('earlyBirdEnds', d(7));",
+                  "// Next Friday 21:00 Lagos (20:00 UTC), at least a week away.",
+                  "const f = new Date(Date.now() + 7*864e5); while (f.getUTCDay() !== 5) f.setUTCDate(f.getUTCDate()+1);",
+                  "f.setUTCHours(20,0,0,0);",
+                  "pm.collectionVariables.set('seriesStart', f.toISOString().replace(/\\.\\d+Z$/, 'Z'));",
+                  "pm.collectionVariables.set('seriesEnd', new Date(f.getTime()+5*36e5).toISOString().replace(/\\.\\d+Z$/, 'Z'));",
+                  "pm.collectionVariables.set('seriesUntil', new Date(f.getTime()+56*864e5).toISOString().slice(0,10));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "if (d.event) pm.collectionVariables.set('eventId', d.event.id);",
+                  "if (d.date) pm.collectionVariables.set('dateId', d.date.id);",
+                  "if (d.upcomingDates && d.upcomingDates[1]) pm.collectionVariables.set('secondDateId', d.upcomingDates[1].id);",
+                  "if (d.tiers && d.tiers[0]) pm.collectionVariables.set('tierId', d.tiers[0].id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create a monthly series",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events"
+              ]
+            },
+            "description": "The last Saturday of every month, open-ended. A daily worker job keeps a year of dates stored.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Last Saturday Book Club\",\n  \"description\": \"Live jazz, small plates, late finish.\",\n  \"venueName\": \"Terra Kulture\",\n  \"address\": \"1376 Tiamiyu Savage St, Victoria Island, Lagos\",\n  \"city\": \"Lagos\",\n  \"latitude\": 6.4281,\n  \"longitude\": 3.4219,\n  \"startsAt\": \"{{seriesStart}}\",\n  \"endsAt\": \"{{seriesEnd}}\",\n  \"timezone\": \"Africa/Lagos\",\n  \"categories\": [\n    \"community\"\n  ],\n  \"tiers\": [\n    {\n      \"name\": \"Free\",\n      \"priceKobo\": 0,\n      \"quantity\": 40\n    }\n  ],\n  \"publish\": true,\n  \"recurrence\": {\n    \"kind\": \"monthly_weekday\",\n    \"weekday\": 6,\n    \"weekOfMonth\": -1\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// Fills in dates relative to now, so the examples are always in the future.",
+                  "const d = (days, hours) => new Date(Date.now() + days*864e5 + (hours||0)*36e5).toISOString().replace(/\\.\\d+Z$/, 'Z');",
+                  "pm.collectionVariables.set('oneOffStart', d(14));",
+                  "pm.collectionVariables.set('oneOffEnd', d(14, 5));",
+                  "pm.collectionVariables.set('earlyBirdEnds', d(7));",
+                  "// Next Friday 21:00 Lagos (20:00 UTC), at least a week away.",
+                  "const f = new Date(Date.now() + 7*864e5); while (f.getUTCDay() !== 5) f.setUTCDate(f.getUTCDate()+1);",
+                  "f.setUTCHours(20,0,0,0);",
+                  "pm.collectionVariables.set('seriesStart', f.toISOString().replace(/\\.\\d+Z$/, 'Z'));",
+                  "pm.collectionVariables.set('seriesEnd', new Date(f.getTime()+5*36e5).toISOString().replace(/\\.\\d+Z$/, 'Z'));",
+                  "pm.collectionVariables.set('seriesUntil', new Date(f.getTime()+56*864e5).toISOString().slice(0,10));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "if (d.event) pm.collectionVariables.set('eventId', d.event.id);",
+                  "if (d.date) pm.collectionVariables.set('dateId', d.date.id);",
+                  "if (d.upcomingDates && d.upcomingDates[1]) pm.collectionVariables.set('secondDateId', d.upcomingDates[1].id);",
+                  "if (d.tiers && d.tiers[0]) pm.collectionVariables.set('tierId', d.tiers[0].id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Event page (signed out)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}"
+              ]
+            },
+            "description": "What the public web shows. One query.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Event page",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}"
+              ]
+            },
+            "description": "As the signed-in person: role (organizer, staff or guest), saved, and the organizer's extras.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Event page for another date",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}?date={{secondDateId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}"
+              ],
+              "query": [
+                {
+                  "key": "date",
+                  "value": "{{secondDateId}}",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "Tiers show what's left for that date.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Edit event",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}"
+              ]
+            },
+            "description": "Send only what changes.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"description\": \"Doors at 8. Bring friends.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Edit tiers",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}"
+              ]
+            },
+            "description": "The list becomes the event's tiers. Keep a tier by sending its id; leave one out to remove it.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tiers\": [\n    {\n      \"id\": \"{{tierId}}\",\n      \"name\": \"Regular\",\n      \"priceKobo\": 450000,\n      \"quantity\": 250\n    },\n    {\n      \"name\": \"Table for 4\",\n      \"priceKobo\": 8000000,\n      \"quantity\": 10\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Move an hour later",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}"
+              ]
+            },
+            "description": "Changing times re-plans the dates: each date keeps its id (and its tickets) at the new time. Run after creating the weekly series.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"startsAt\": \"{{laterStart}}\",\n  \"endsAt\": \"{{laterEnd}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const shift = (v) => new Date(new Date(pm.collectionVariables.get(v)).getTime() + 36e5).toISOString().replace(/\\.\\d+Z$/, 'Z');",
+                  "pm.collectionVariables.set('laterStart', shift('seriesStart'));",
+                  "pm.collectionVariables.set('laterEnd', shift('seriesEnd'));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Change the repeat pattern",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}"
+              ]
+            },
+            "description": "Fridays and Saturdays. A date people hold tickets for can't be dropped (DATE_HAS_SALES).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"recurrence\": {\n    \"kind\": \"weekly\",\n    \"days\": [\n      5,\n      6\n    ]\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Publish",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/publish",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "publish"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Call off one date",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{secondDateId}}/cancel",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{secondDateId}}",
+                "cancel"
+              ]
+            },
+            "description": "Refused while anyone holds a ticket for it (refunds come with the door milestone).",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Delete event",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}"
+              ]
+            },
+            "description": "Only while nobody holds a ticket.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Door staff",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/staff",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "staff"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Add door staff",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/staff",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "staff"
+              ]
+            },
+            "description": "Run People > Search people first to set userId.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"userId\": \"{{userId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Remove door staff",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/staff/{{userId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "staff",
+                "{{userId}}"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Save",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/save",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "save"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unsave",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/save",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "save"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "My saved events",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/saved-events?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "saved-events"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20",
+                  "disabled": false
+                },
+                {
+                  "key": "cursor",
+                  "value": "{{cursor}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "pm.collectionVariables.set('cursor', d.nextCursor || '');",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Events I run",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/hosting?when=upcoming",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "hosting"
+              ],
+              "query": [
+                {
+                  "key": "when",
+                  "value": "upcoming",
+                  "disabled": false
+                },
+                {
+                  "key": "cursor",
+                  "value": "{{cursor}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Ones you organize and ones you work the door at. when = upcoming or past.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "pm.collectionVariables.set('cursor', d.nextCursor || '');",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "5. Discovery",
+      "description": "How people find events. Lists read dates, not events: a weekly night shows once, at its first date in the window, and the card's `dateId` opens the event page on that date. Everything but Home works signed out. `tz` (default Africa/Lagos) decides what tonight and the weekend mean.",
+      "item": [
+        {
+          "name": "Home",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/home?tz=Africa/Lagos",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "home"
+              ],
+              "query": [
+                {
+                  "key": "tz",
+                  "value": "Africa/Lagos",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "For you (with reasons), this weekend by day, Start here and scene chips, in one call. Set your city and scenes in My account first.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Discover",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/discover?when=all&sort=soonest&limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "discover"
+              ],
+              "query": [
+                {
+                  "key": "when",
+                  "value": "all",
+                  "disabled": false
+                },
+                {
+                  "key": "sort",
+                  "value": "soonest",
+                  "disabled": false
+                },
+                {
+                  "key": "limit",
+                  "value": "20",
+                  "disabled": false
+                },
+                {
+                  "key": "city",
+                  "value": "Lagos",
+                  "disabled": true
+                },
+                {
+                  "key": "category",
+                  "value": "music",
+                  "disabled": true
+                },
+                {
+                  "key": "free",
+                  "value": "true",
+                  "disabled": true
+                },
+                {
+                  "key": "priceMax",
+                  "value": "500000",
+                  "disabled": true
+                },
+                {
+                  "key": "on",
+                  "value": "2027-01-15",
+                  "disabled": true
+                },
+                {
+                  "key": "lat",
+                  "value": "6.4281",
+                  "disabled": true
+                },
+                {
+                  "key": "lng",
+                  "value": "3.4219",
+                  "disabled": true
+                },
+                {
+                  "key": "radiusKm",
+                  "value": "15",
+                  "disabled": true
+                },
+                {
+                  "key": "cursor",
+                  "value": "{{cursor}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "when = tonight, now, weekend, week or all; or `on` one day. Enable filters as you like. sort = soonest or cheapest.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "pm.collectionVariables.set('cursor', d.nextCursor || '');",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Tonight near me",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/discover?when=tonight&lat=6.4281&lng=3.4219&radiusKm=10",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "discover"
+              ],
+              "query": [
+                {
+                  "key": "when",
+                  "value": "tonight",
+                  "disabled": false
+                },
+                {
+                  "key": "lat",
+                  "value": "6.4281",
+                  "disabled": false
+                },
+                {
+                  "key": "lng",
+                  "value": "3.4219",
+                  "disabled": false
+                },
+                {
+                  "key": "radiusKm",
+                  "value": "10",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Map pins",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/discover/map?lat=6.4281&lng=3.4219&radiusKm=15&when=week",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "discover",
+                "map"
+              ],
+              "query": [
+                {
+                  "key": "lat",
+                  "value": "6.4281",
+                  "disabled": false
+                },
+                {
+                  "key": "lng",
+                  "value": "3.4219",
+                  "disabled": false
+                },
+                {
+                  "key": "radiusKm",
+                  "value": "15",
+                  "disabled": false
+                },
+                {
+                  "key": "when",
+                  "value": "week",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "Pins say whether the date is on right now and whether it's sold out.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Calendar month",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/discover/calendar?month={{month}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "discover",
+                "calendar"
+              ],
+              "query": [
+                {
+                  "key": "month",
+                  "value": "{{month}}",
+                  "disabled": false
+                },
+                {
+                  "key": "city",
+                  "value": "Lagos",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "How many events start each day.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.collectionVariables.set('month', new Date().toISOString().slice(0, 7));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Search",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/search?q=jazz",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "search"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "jazz",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "Events, people (signed in only) and places in one call.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "variable": [
+    {
+      "key": "host",
+      "value": "http://localhost:8080"
+    },
+    {
+      "key": "baseUrl",
+      "value": "{{host}}/v2"
+    },
+    {
+      "key": "email",
+      "value": "you@example.com"
+    },
+    {
+      "key": "code",
+      "value": ""
+    },
+    {
+      "key": "handle",
+      "value": "ada_obi"
+    },
+    {
+      "key": "accessToken",
+      "value": ""
+    },
+    {
+      "key": "refreshToken",
+      "value": ""
+    },
+    {
+      "key": "signupToken",
+      "value": ""
+    },
+    {
+      "key": "sessionId",
+      "value": ""
+    },
+    {
+      "key": "otherSessionId",
+      "value": ""
+    },
+    {
+      "key": "myUserId",
+      "value": ""
+    },
+    {
+      "key": "userId",
+      "value": ""
+    },
+    {
+      "key": "eventId",
+      "value": ""
+    },
+    {
+      "key": "dateId",
+      "value": ""
+    },
+    {
+      "key": "secondDateId",
+      "value": ""
+    },
+    {
+      "key": "tierId",
+      "value": ""
+    },
+    {
+      "key": "cursor",
+      "value": ""
+    },
+    {
+      "key": "oneOffStart",
+      "value": ""
+    },
+    {
+      "key": "oneOffEnd",
+      "value": ""
+    },
+    {
+      "key": "earlyBirdEnds",
+      "value": ""
+    },
+    {
+      "key": "seriesStart",
+      "value": ""
+    },
+    {
+      "key": "seriesEnd",
+      "value": ""
+    },
+    {
+      "key": "seriesUntil",
+      "value": ""
+    },
+    {
+      "key": "laterStart",
+      "value": ""
+    },
+    {
+      "key": "laterEnd",
+      "value": ""
+    },
+    {
+      "key": "month",
+      "value": ""
+    }
+  ]
+}

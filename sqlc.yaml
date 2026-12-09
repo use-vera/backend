@@ -58,3 +58,12 @@ sql:
         out: internal/events/eventsdb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/discovery.sql
+    gen:
+      go:
+        package: discoverydb
+        out: internal/discovery/discoverydb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true

@@ -29,6 +29,7 @@ import (
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/config"
 	"github.com/use-vera/backend/internal/db"
+	"github.com/use-vera/backend/internal/discovery"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/mail"
@@ -108,14 +109,16 @@ func New(t *testing.T) *App {
 	}
 	limiter := ratelimit.New(cache)
 	handlers := identity.NewHandlers(service, tokens, revocations, limiter)
-	peopleHandlers := people.NewHandlers(people.NewService(pool), tokens, revocations, limiter)
+	peopleService := people.NewService(pool)
+	peopleHandlers := people.NewHandlers(peopleService, tokens, revocations, limiter)
 	eventsHandlers := events.NewHandlers(eventsService, tokens, revocations, limiter)
+	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
 		t: t, Pool: pool, Outbox: box, Tokens: tokens,
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes},
 		}),
 	}
 }
