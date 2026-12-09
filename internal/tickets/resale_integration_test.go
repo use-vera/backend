@@ -240,3 +240,55 @@ func TestCancellingRefundsResalesToo(t *testing.T) {
 		t.Fatalf("organizer pending %v", pending)
 	}
 }
+
+// kindsIn lists the kinds in someone's inbox, newest first.
+func kindsIn(t *testing.T, a *testapp.App, who testapp.SignedIn) []string {
+	t.Helper()
+	var kinds []string
+	for _, item := range a.Call("GET", "/me/notifications", who.Access, nil).Expect(t, 200, "").Data["items"].([]any) {
+		kinds = append(kinds, item.(map[string]any)["kind"].(string))
+	}
+	return kinds
+}
+
+func TestTheWaitlistHearsAboutResales(t *testing.T) {
+	a := testapp.New(t)
+	ctx := context.Background()
+	host := a.SignUp("Host")
+	seller := a.SignUp("Seller")
+	waiter := a.SignUp("Waiter")
+	blocker := a.SignUp("Blocker")
+	e := newEvent(t, a, host, []map[string]any{{"name": "Only", "priceKobo": 1000000, "quantity": 1}}, nil)
+	_, tickets := buyPaid(t, a, seller, e, 0, 1)
+	for _, who := range []testapp.SignedIn{waiter, blocker, seller} {
+		a.Call("POST", "/events/"+e.id+"/dates/"+e.dateID+"/waitlist", who.Access, nil).Expect(t, 200, "")
+	}
+	a.Call("POST", "/people/"+seller.UserID+"/block", blocker.Access, nil).Expect(t, 200, "")
+
+	// Nothing for sale, nothing to say.
+	if told, err := a.Tickets.NotifyWaitlistResales(ctx); err != nil || told != 0 {
+		t.Fatalf("told %d before any listing (%v)", told, err)
+	}
+
+	a.Call("PUT", "/tickets/"+tickets[0]+"/resale", seller.Access, map[string]any{"priceKobo": 1100000}).Expect(t, 200, "")
+	// Only the waiter hears: not the seller about their own ticket, nor someone who blocked them.
+	if told, err := a.Tickets.NotifyWaitlistResales(ctx); err != nil || told != 1 {
+		t.Fatalf("told %d (%v)", told, err)
+	}
+	if kinds := kindsIn(t, a, waiter); len(kinds) == 0 || kinds[0] != "waitlist_resale" {
+		t.Fatalf("waiter's inbox: %v", kinds)
+	}
+	for _, who := range []testapp.SignedIn{seller, blocker} {
+		for _, kind := range kindsIn(t, a, who) {
+			if kind == "waitlist_resale" {
+				t.Fatal("the seller or the blocker was told")
+			}
+		}
+	}
+
+	// Once is enough for one listing; a reprice isn't a new one.
+	a.Call("PUT", "/tickets/"+tickets[0]+"/resale", seller.Access, map[string]any{"priceKobo": 1050000}).Expect(t, 200, "")
+	if told, _ := a.Tickets.NotifyWaitlistResales(ctx); told != 0 {
+		t.Fatalf("told %d again", told)
+	}
+}

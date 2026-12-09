@@ -99,6 +99,41 @@ func (s *Service) NotifyWaitlists(ctx context.Context) (int, error) {
 	return len(rows), tx.Commit(ctx)
 }
 
+// NotifyWaitlistResales tells people waiting on a sold-out date that resale
+// tickets for it just went up. Everyone waiting hears, not just the front of
+// the queue: a listing goes to whoever buys it first. In the inbox and by
+// push only; email is kept for seats coming back.
+func (s *Service) NotifyWaitlistResales(ctx context.Context) (int, error) {
+	if s.notifier == nil {
+		return 0, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := s.queries.WithTx(tx).WaitlistResaleToNotify(ctx)
+	if err != nil {
+		return 0, err
+	}
+	notifications := make([]notify.Notification, 0, len(rows))
+	for _, row := range rows {
+		what := "A resale ticket is up"
+		if row.Fresh > 1 {
+			what = fmt.Sprintf("%d resale tickets are up", row.Fresh)
+		}
+		notifications = append(notifications, notify.Notification{
+			UserID: row.UserID, EventID: row.EventID, Kind: notify.KindWaitlistResale,
+			Title: row.EventName, Body: what + " for " + localTime(row.StartsAt, row.Timezone) + ". The first to pay gets it.",
+			Data: map[string]string{"eventId": row.EventID, "dateId": row.DateID},
+		})
+	}
+	if err := s.notify(ctx, tx, notifications...); err != nil {
+		return 0, err
+	}
+	return len(rows), tx.Commit(ctx)
+}
+
 // ---- receipts ----
 
 // SendReceipts emails a receipt for every newly paid order. Checkout never

@@ -465,6 +465,33 @@ WHERE w.date_id = r.date_id AND w.user_id = r.user_id AND r.running - r.quantity
   AND u.id = w.user_id AND u.deleted_at IS NULL AND d.id = w.date_id AND e.id = d.event_id
 RETURNING u.id AS user_id, u.email, u.full_name, e.id AS event_id, e.name AS event_name, d.id AS date_id, d.starts_at, e.timezone;
 
+-- name: WaitlistResaleToNotify :many
+-- People waiting on a date to tell that resale tickets for it went up since
+-- they last heard (or joined), at most once an hour each. Their own
+-- listings, and those of anyone either side has blocked, don't count;
+-- nor does anyone who has since got a ticket for the date. Marked as told
+-- in the same statement, so nobody hears about a listing twice.
+WITH due AS (
+    SELECT w.date_id, w.user_id,
+        (SELECT count(*) FROM resale_listings l
+         WHERE l.date_id = w.date_id AND l.status = 'listed' AND l.seller_id <> w.user_id
+           AND l.created_at > COALESCE(w.resale_told_at, w.created_at)
+           AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = l.seller_id AND b.blocked_id = w.user_id)
+                                                     OR (b.blocker_id = w.user_id AND b.blocked_id = l.seller_id))) AS fresh
+    FROM waitlist_entries w
+    JOIN event_occurrences d ON d.id = w.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+    JOIN events e ON e.id = d.event_id AND e.status = 'published' AND e.resale_enabled
+    WHERE (w.resale_told_at IS NULL OR w.resale_told_at < now() - interval '1 hour')
+      AND EXISTS (SELECT 1 FROM resale_listings l WHERE l.date_id = w.date_id AND l.status = 'listed'
+                  AND l.created_at > COALESCE(w.resale_told_at, w.created_at))
+      AND NOT EXISTS (SELECT 1 FROM tickets k WHERE k.date_id = w.date_id AND k.holder_id = w.user_id AND k.status = 'valid')
+)
+UPDATE waitlist_entries w SET resale_told_at = now()
+FROM due, users u, event_occurrences d, events e
+WHERE w.date_id = due.date_id AND w.user_id = due.user_id AND due.fresh > 0
+  AND u.id = w.user_id AND u.deleted_at IS NULL AND d.id = w.date_id AND e.id = d.event_id
+RETURNING u.id AS user_id, e.id AS event_id, e.name AS event_name, d.id AS date_id, d.starts_at, e.timezone, due.fresh::integer AS fresh;
+
 -- name: ReceiptsDue :many
 -- Paid orders still owed a receipt, marked as sent in the same statement.
 UPDATE orders o SET receipt_sent_at = now()

@@ -679,12 +679,13 @@ type Venue struct {
 }
 
 type WaitlistEntry struct {
-	DateID     string
-	EventID    string
-	UserID     string
-	Quantity   int16
-	CreatedAt  time.Time
-	NotifiedAt *time.Time
+	DateID       string
+	EventID      string
+	UserID       string
+	Quantity     int16
+	CreatedAt    time.Time
+	NotifiedAt   *time.Time
+	ResaleToldAt *time.Time
 }
 
 type Withdrawal struct {

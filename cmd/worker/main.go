@@ -109,6 +109,7 @@ func run() error {
 		every("together_refunds", 5*time.Minute, togetherService.SendRefunds, "refunded Together paybacks"),
 		every("send_receipts", time.Minute, ticketsService.SendReceipts, "sent receipts"),
 		every("notify_waitlists", time.Minute, ticketsService.NotifyWaitlists, "told waitlists seats are back"),
+		every("notify_waitlist_resales", time.Minute, ticketsService.NotifyWaitlistResales, "told waitlists about resale tickets"),
 		every("send_refunds", time.Minute, ticketsService.SendRefunds, "sent refunds to Paystack"),
 		every("send_event_updates", time.Minute, ticketsService.SendEventUpdates, "emailed event updates"),
 		every("settle_wallets", 5*time.Minute, walletService.Settle, "made money from finished dates available"),

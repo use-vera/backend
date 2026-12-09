@@ -1154,7 +1154,7 @@ paths:
     post:
       summary: Wait for a sold-out date
       description: >
-        Only when every tier is sold out. People are emailed, earliest first, when seats come back.
+        Only when every tier is sold out. Waiting also watches resale. When seats come back, people are emailed, earliest first, as many as there are seats. When someone lists a ticket for the date, everyone waiting hears it in their inbox and by push (waitlist_resale), at most once an hour each.
       parameters:
         - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -1706,7 +1706,7 @@ paths:
     get:
       summary: My notifications, newest first
       description: >
-        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, door_staff_added, event_reminder, event_update, waitlist_open, resale_bid_accepted, ticket_received. Two queries at most.
+        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid_accepted, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid. Two queries at most.
       parameters:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
