@@ -60,6 +60,12 @@ const env = {
   ),
   mongoConnectTimeoutMs: toNumber(process.env.MONGO_CONNECT_TIMEOUT_MS, 12000),
   mongoSocketTimeoutMs: toNumber(process.env.MONGO_SOCKET_TIMEOUT_MS, 45000),
+  /* Performance budgets (strategy/performance-plan.md): a request at or over
+     either one is logged as a slow_request line. Off in tests, where timing
+     depends on the machine and would only add noise. */
+  perfSlowRequestMs: toNumber(process.env.PERF_SLOW_REQUEST_MS, 200),
+  perfMaxQueriesPerRequest: toNumber(process.env.PERF_MAX_QUERIES_PER_REQUEST, 8),
+  perfLogSlowRequests: toBoolean(process.env.PERF_LOG_SLOW_REQUESTS, nodeEnv !== "test"),
   jwtSecret: process.env.JWT_SECRET || "vera_dev_secret_change_me",
   jwtExpiresIn: process.env.JWT_EXPIRES_IN || "7d",
   jwtRefreshSecret:

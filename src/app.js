@@ -13,8 +13,12 @@ const {
   errorMiddleware,
 } = require("./middlewares/error.middleware");
 const env = require("./config/env");
+const requestMetrics = require("./middlewares/request-metrics.middleware");
 
 const app = express();
+
+/* First, so every route is timed, including those mounted before the body parsers. */
+app.use(requestMetrics);
 
 // So req.ip reflects the real client address (used by the Developer
 // Platform's API request audit log) rather than a reverse proxy's address,

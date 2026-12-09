@@ -1151,7 +1151,7 @@ const listChatThreads = async ({
         participants: (conversation.participants || []).map(toUserPreview).filter(Boolean),
         event: null,
         lastMessageText: conversation.lastMessageText || "",
-        lastMessageAt: conversation.lastMessageAt || conversation.updatedAt,
+        lastMessageAt: conversation.lastMessageAt || null,
         lastMessageSender: toUserPreview(conversation.lastMessageSenderUser),
         unreadCount: Math.max(0, Number(conversation.unreadCount || 0)),
       };
@@ -1169,7 +1169,7 @@ const listChatThreads = async ({
       participants: (conversation.participants || []).map(toUserPreview).filter(Boolean),
       event: null,
       lastMessageText: conversation.lastMessageText || "",
-      lastMessageAt: conversation.lastMessageAt || conversation.updatedAt,
+      lastMessageAt: conversation.lastMessageAt || null,
       lastMessageSender: toUserPreview(conversation.lastMessageSenderUser),
       unreadCount: Math.max(0, Number(conversation.unreadCount || 0)),
     };
@@ -1199,7 +1199,9 @@ const listChatThreads = async ({
         organizerUserId: toUserPreview(event.organizerUserId),
       },
       lastMessageText: latestMessage?.message || "No messages yet",
-      lastMessageAt: latestMessage?.createdAt || event.startsAt,
+      /* Only a real message counts: an event's date is often in the future and
+         would rank a silent chat above every live conversation. */
+      lastMessageAt: latestMessage?.createdAt || null,
       lastMessageSender: toUserPreview(lastSender),
       unreadCount: 0,
     };

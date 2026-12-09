@@ -8,7 +8,8 @@
     "start": "node src/server.js",
     "check": "node --check src/server.js",
     "seed:events": "node scripts/seed-events.js",
-    "test": "jest --runInBand"
+    "test": "jest --runInBand",
+    "ward-dev": "ward run -- npm run dev"
   },
   "keywords": [],
   "author": "",

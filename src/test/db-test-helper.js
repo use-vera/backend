@@ -14,7 +14,8 @@ const startTestDb = async () => {
   });
 
   const uri = replSet.getUri();
-  await mongoose.connect(uri);
+  /* Same as production, so request metrics can be tested. */
+  await mongoose.connect(uri, { monitorCommands: true });
 };
 
 const stopTestDb = async () => {

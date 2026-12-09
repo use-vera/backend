@@ -64,6 +64,9 @@ const buildMongoOptions = () => ({
   serverSelectionTimeoutMS: env.mongoServerSelectionTimeoutMs,
   connectTimeoutMS: env.mongoConnectTimeoutMs,
   socketTimeoutMS: env.mongoSocketTimeoutMs,
+  /* Lets config/db-metrics.js count each request's round trips; the driver
+     only emits these events when this is set at connect time. */
+  monitorCommands: true,
   ...(env.mongoForceIpv4 ? { family: 4 } : {}),
 });
 
