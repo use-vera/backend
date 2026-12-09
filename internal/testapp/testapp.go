@@ -29,6 +29,7 @@ import (
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/config"
 	"github.com/use-vera/backend/internal/db"
+	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/people"
@@ -96,9 +97,11 @@ func New(t *testing.T) *App {
 	revocations := identity.NewRevocations(cache, 15*time.Minute)
 	box := &Outbox{messages: map[string]mail.Message{}}
 
+	eventsService := events.NewService(pool, 500)
 	service, err := identity.NewService(identity.Options{
 		Pool: pool, Tokens: tokens, Cipher: cipher, FieldKey: fieldKey,
 		Emails: box, Revocations: revocations, RefreshTTL: 30 * 24 * time.Hour,
+		DeletionBlockers: []identity.DeletionBlockers{eventsService.HostingBlocker},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -106,12 +109,13 @@ func New(t *testing.T) *App {
 	limiter := ratelimit.New(cache)
 	handlers := identity.NewHandlers(service, tokens, revocations, limiter)
 	peopleHandlers := people.NewHandlers(people.NewService(pool), tokens, revocations, limiter)
+	eventsHandlers := events.NewHandlers(eventsService, tokens, revocations, limiter)
 
 	return &App{
 		t: t, Pool: pool, Outbox: box, Tokens: tokens,
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes},
 		}),
 	}
 }

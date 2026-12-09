@@ -4,10 +4,12 @@ The Go and Postgres backend for Vera. It replaces the Node.js and MongoDB
 backend on the `main` branch of this repository. The full plan is in the app
 repository at `strategy/backend-v2-plan.md`.
 
-Status: milestone 1 (identity) is built: sign-in by emailed code, sessions,
-the user's own profile and settings, onboarding, email change, account
-deletion, push tokens, public profiles, following, blocking and people search.
-Milestone 2 (events and discovery) is next.
+Status: milestone 1 (identity) is built. Milestone 2 (events and discovery)
+is under way: categories, venues, creating, editing and publishing events,
+ticket tiers, recurring events (every date stored, tickets per date), door staff,
+the event page and saved events are built;
+discovery (Home, Discover, map, calendar, search), custom pages,
+ratings and reminders are next.
 
 There are no passwords. The app and the web both sign in with a code sent to
 the person's email.
@@ -85,6 +87,9 @@ other projects.
 | `internal/mail` | Email sending and templates |
 | `internal/identity` | Sign-in codes, sessions, the user's own account, settings, email change, deletion, push tokens |
 | `internal/people` | Public profiles, following, blocking, people search |
+| `internal/events` | Categories, venues, events and their tiers, door staff, the event page, saved events |
+| `internal/geo` | Which country a point is in |
+| `internal/cursor` | Page cursors for lists |
 | `internal/testapp` | The whole API against the local database, for integration tests |
 
 Each feature gets its own `internal/<domain>` package with its SQL, handlers and tests.

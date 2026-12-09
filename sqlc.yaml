@@ -25,6 +25,11 @@ overrides:
         go_type: { import: net/netip, type: Addr, pointer: true }
       - db_type: pg_catalog.interval
         go_type: time.Duration
+      - db_type: date
+        go_type: time.Time
+      - db_type: date
+        nullable: true
+        go_type: { import: time, type: Time, pointer: true }
 sql:
   - engine: postgresql
     schema: db/migrations
@@ -42,5 +47,14 @@ sql:
       go:
         package: peopledb
         out: internal/people/peopledb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/events.sql
+    gen:
+      go:
+        package: eventsdb
+        out: internal/events/eventsdb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true

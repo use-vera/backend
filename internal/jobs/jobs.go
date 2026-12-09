@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivertype"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/secure"
 )
@@ -76,15 +78,63 @@ func (w *sendEmailWorker) Work(ctx context.Context, job *river.Job[SendEmailArgs
 	return w.mailer.Send(ctx, message)
 }
 
+// Periodic is housekeeping that runs on a timer, such as storing the next
+// dates of repeating events.
+type Periodic struct {
+	Name  string
+	Every time.Duration
+	Run   func(ctx context.Context) error
+}
+
+// PeriodicArgs names which Periodic to run. Unique per name while waiting,
+// so a slow run never piles up copies of itself.
+type PeriodicArgs struct {
+	Name string `json:"name"`
+}
+
+func (PeriodicArgs) Kind() string { return "periodic" }
+
+type periodicWorker struct {
+	river.WorkerDefaults[PeriodicArgs]
+	tasks map[string]Periodic
+}
+
+func (w *periodicWorker) Work(ctx context.Context, job *river.Job[PeriodicArgs]) error {
+	task, ok := w.tasks[job.Args.Name]
+	if !ok {
+		return river.JobCancel(fmt.Errorf("jobs: no periodic task called %q", job.Args.Name))
+	}
+	return task.Run(ctx)
+}
+
 // NewRunner returns the client that works jobs. Only the worker process
 // starts one, so scaling the API never runs a job twice.
-func NewRunner(pool *pgxpool.Pool, cipher *secure.FieldCipher, mailer mail.Mailer) (*river.Client[pgx.Tx], error) {
+func NewRunner(pool *pgxpool.Pool, cipher *secure.FieldCipher, mailer mail.Mailer, periodic ...Periodic) (*river.Client[pgx.Tx], error) {
 	workers := river.NewWorkers()
 	if err := river.AddWorkerSafely(workers, &sendEmailWorker{mailer: mailer, cipher: cipher}); err != nil {
 		return nil, err
 	}
+	tasks := map[string]Periodic{}
+	var schedule []*river.PeriodicJob
+	for _, task := range periodic {
+		tasks[task.Name] = task
+		name := task.Name
+		schedule = append(schedule, river.NewPeriodicJob(
+			river.PeriodicInterval(task.Every),
+			func() (river.JobArgs, *river.InsertOpts) {
+				return PeriodicArgs{Name: name}, &river.InsertOpts{UniqueOpts: river.UniqueOpts{ByArgs: true, ByState: []rivertype.JobState{
+					rivertype.JobStateAvailable, rivertype.JobStatePending, rivertype.JobStateRunning, rivertype.JobStateRetryable, rivertype.JobStateScheduled,
+				}}}
+			},
+			&river.PeriodicJobOpts{RunOnStart: true},
+		))
+	}
+	if err := river.AddWorkerSafely(workers, &periodicWorker{tasks: tasks}); err != nil {
+		return nil, err
+	}
 	return river.NewClient(riverpgxv5.New(pool), &river.Config{
-		Queues:  map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 20}},
-		Workers: workers,
+		Queues:       map[string]river.QueueConfig{river.QueueDefault: {MaxWorkers: 20}},
+		Workers:      workers,
+		PeriodicJobs: schedule,
 	})
 }

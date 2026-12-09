@@ -531,6 +531,177 @@ paths:
       responses:
         "200": { description: Unblocked }
 
+  /v2/categories:
+    get:
+      summary: Discovery categories
+      security: []
+      responses:
+        "200": { description: "items: slug, name, iconKey, description" }
+
+  /v2/events:
+    post:
+      summary: Create an event
+      description: >
+        Saved as a draft unless publish is true. Vera's fee is set by the
+        server and fixed onto the event; it can't be sent. Returns the
+        organizer's view of the event page.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventInput" }
+      responses:
+        "201":
+          description: The event page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+        "400": { description: VALIDATION_FAILED, EVENT_IN_PAST or UNKNOWN_FIELD }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /v2/events/{eventId}:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: The event page
+      description: >
+        Works signed out. A draft exists only for its organizer and door
+        staff; everyone else gets EVENT_NOT_FOUND. A token that is sent must
+        be valid.
+      security: [{}, { bearer: [] }]
+      parameters:
+        - { name: date, in: query, schema: { type: string, format: uuid }, description: "Which date the page is about. Defaults to the next (or current) one." }
+      responses:
+        "200":
+          description: Everything the event screen shows
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+        "404": { description: EVENT_NOT_FOUND or DATE_NOT_FOUND }
+    patch:
+      summary: Edit an event (organizer only)
+      description: >
+        Send only what changes. tiers, when sent, become exactly that list:
+        include a tier's id to keep it. A tier that has sold tickets can't be
+        removed or cut below its sales, and an event with sales can't switch
+        between free and paid. Changing startsAt, endsAt, timezone or
+        recurrence re-plans the dates: a date that stays (same local day) keeps
+        its id and its tickets at the new time, a postponed one-off keeps its
+        tickets, and a date people hold tickets for can't be dropped.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/EventInput" }
+      responses:
+        "200":
+          description: The event page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { description: TIER_HAS_SALES, TICKETS_SOLD, DATE_HAS_SALES or EVENT_CANCELLED }
+    delete:
+      summary: Delete an event nobody holds a ticket for (organizer only)
+      responses:
+        "200": { description: Deleted }
+        "409": { description: "TICKETS_SOLD: cancel it instead, so buyers are refunded" }
+
+  /v2/events/{eventId}/publish:
+    post:
+      summary: Put a draft live (organizer only)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The event page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+        "400": { description: EVENT_IN_PAST or TIERS_REQUIRED }
+
+  /v2/events/{eventId}/dates/{dateId}/cancel:
+    post:
+      summary: Call off one date of an event (organizer only)
+      description: Refused while anyone holds a ticket for that date; refunds arrive with the door milestone.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The event page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/EventPage" }
+        "404": { description: DATE_NOT_FOUND }
+        "409": { description: DATE_HAS_SALES }
+
+  /v2/events/{eventId}/staff:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Door staff (organizer only)
+      responses:
+        "200": { description: "items: id, fullName, handle, avatarUrl, role, addedAt" }
+    post:
+      summary: Add someone to the door (organizer only)
+      description: Up to 50. Never the organizer, and never someone either side has blocked.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userId]
+              properties:
+                userId: { type: string, format: uuid }
+      responses:
+        "200": { description: The staff list }
+        "404": { description: USER_NOT_FOUND }
+        "409": { description: STAFF_LIMIT }
+
+  /v2/events/{eventId}/staff/{userId}:
+    delete:
+      summary: Remove someone from the door (organizer only)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: The staff list }
+
+  /v2/events/{eventId}/save:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Save an event
+      responses:
+        "200": { description: "saved, savedCount" }
+        "404": { description: EVENT_NOT_FOUND }
+    delete:
+      summary: Unsave an event
+      responses:
+        "200": { description: "saved, savedCount" }
+
+  /v2/me/saved-events:
+    get:
+      summary: Saved events, newest save first
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200": { description: "items: EventCard[], nextCursor" }
+
+  /v2/me/hosting:
+    get:
+      summary: Events the caller organizes or works the door at
+      parameters:
+        - { name: when, in: query, schema: { type: string, enum: [upcoming, past], default: upcoming } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200": { description: "items: EventCard plus role (organizer or staff), nextCursor" }
+
 components:
   securitySchemes:
     bearer:
@@ -683,6 +854,127 @@ components:
             isFollowing: { type: boolean }
             followersCount: { type: integer }
             followingCount: { type: integer }
+
+    EventInput:
+      type: object
+      additionalProperties: false
+      description: On create, name, address, latitude, longitude, startsAt, endsAt and tiers are required.
+      properties:
+        name: { type: string, minLength: 2, maxLength: 140 }
+        description: { type: string, maxLength: 1200 }
+        imageUrl: { type: string, description: Must be on Vera's image host. }
+        venueName: { type: string, maxLength: 300 }
+        address: { type: string, minLength: 2, maxLength: 300 }
+        city: { type: string, maxLength: 80 }
+        latitude: { type: number, minimum: -90, maximum: 90 }
+        longitude: { type: number, minimum: -180, maximum: 180 }
+        geofenceRadiusM: { type: integer, minimum: 20, maximum: 10000, default: 150 }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time, description: After startsAt, and at most 31 days later. }
+        timezone: { type: string, default: Africa/Lagos, description: An IANA zone name. }
+        feeMode: { type: string, enum: [absorbed, passed_on], default: absorbed }
+        recurrence:
+          type: object
+          additionalProperties: false
+          description: >
+            Makes the event a series. startsAt and endsAt are the first date; every
+            date runs at the same local times in the event's time zone. Each date is
+            stored with its own id, sells its own tickets (each tier's quantity is per
+            date) and a ticket only works on its date. Leave fields out to take them
+            from the first date.
+          properties:
+            kind: { type: string, enum: [none, weekly, monthly_day, monthly_weekday] }
+            interval: { type: integer, minimum: 1, maximum: 12, default: 1, description: Every n weeks or months. }
+            days: { type: array, items: { type: integer, minimum: 0, maximum: 6 }, description: "weekly: 0 = Sunday." }
+            dayOfMonth: { type: integer, minimum: 1, maximum: 31, description: "monthly_day: clamped in short months." }
+            weekOfMonth: { type: integer, enum: [1, 2, 3, 4, -1], description: "monthly_weekday: -1 is the last." }
+            weekday: { type: integer, minimum: 0, maximum: 6, description: "monthly_weekday." }
+            until: { type: string, format: date, description: "Last day a date can fall on, at most two years on. Leave out to run on." }
+        categories: { type: array, maxItems: 10, items: { type: string } }
+        tiers:
+          type: array
+          minItems: 1
+          maxItems: 12
+          description: All free or all paid. Up to 200,000 tickets in all.
+          items:
+            type: object
+            additionalProperties: false
+            required: [name, priceKobo, quantity]
+            properties:
+              id: { type: string, format: uuid, description: Set to keep an existing tier when editing. }
+              name: { type: string, minLength: 1, maxLength: 60 }
+              description: { type: string, maxLength: 180 }
+              priceKobo: { type: integer, minimum: 0, maximum: 1000000000, description: Whole naira (a multiple of 100). }
+              quantity: { type: integer, minimum: 1, maximum: 200000 }
+              availableFrom: { type: string, format: date-time }
+              availableUntil: { type: string, format: date-time }
+        publish: { type: boolean, description: Create only. Put the event live at once. }
+
+    EventPage:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          properties:
+            event:
+              type: object
+              description: >
+                Includes status (draft, published, cancelled), phase (upcoming,
+                live, ended), isPaid, priceFromKobo, currency, feeMode, savedCount
+                and the place and times.
+            date: { $ref: "#/components/schemas/EventDate" }
+            upcomingDates: { type: array, maxItems: 30, items: { $ref: "#/components/schemas/EventDate" } }
+            recurrence:
+              type: [object, "null"]
+              description: Null for a one-off.
+            organizer: { $ref: "#/components/schemas/PersonCard" }
+            venue:
+              type: [object, "null"]
+              properties:
+                id: { type: string, format: uuid }
+                name: { type: string }
+                verified: { type: boolean }
+            categories: { type: array, items: { type: object } }
+            tiers:
+              type: array
+              items:
+                type: object
+                properties:
+                  id: { type: string, format: uuid }
+                  name: { type: string }
+                  description: { type: string }
+                  priceKobo: { type: integer }
+                  remaining: { type: integer }
+                  availableFrom: { type: [string, "null"], format: date-time }
+                  availableUntil: { type: [string, "null"], format: date-time }
+                  state: { type: string, enum: [on_sale, not_yet, sale_ended, sold_out, closed] }
+                  quantity: { type: integer, description: Organizer only. }
+                  sold: { type: integer, description: Organizer only. }
+            viewer:
+              type: object
+              properties:
+                signedIn: { type: boolean }
+                role: { type: string, enum: [organizer, staff, guest] }
+                saved: { type: boolean }
+            manage:
+              type: object
+              description: Organizer only.
+              properties:
+                platformFeeBps: { type: integer }
+                capacity: { type: integer }
+                publishedAt: { type: [string, "null"], format: date-time }
+
+    EventDate:
+      type: object
+      description: One date of an event. A ticket is for one date and only works within its validity window.
+      properties:
+        id: { type: string, format: uuid }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        status: { type: string, enum: [scheduled, cancelled] }
+        ticketsValidFrom: { type: string, format: date-time }
+        ticketsValidUntil: { type: string, format: date-time, description: "The date's end plus 8 hours; after this its tickets have expired." }
 
     DeletionCheck:
       type: object

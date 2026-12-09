@@ -102,9 +102,25 @@ type principalKey struct{}
 
 // Require lets a request through only with a valid token for a live session.
 func Require(tokens *Tokens, sessions SessionChecker) func(http.Handler) http.Handler {
+	return guard(tokens, sessions, false)
+}
+
+// Optional serves signed-out callers too, for public pages such as an event.
+// A token that is sent must still be valid: a bad one is refused rather than
+// quietly treated as signed out, so a client never mistakes the two.
+func Optional(tokens *Tokens, sessions SessionChecker) func(http.Handler) http.Handler {
+	return guard(tokens, sessions, true)
+}
+
+func guard(tokens *Tokens, sessions SessionChecker, optional bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			scheme, raw, found := strings.Cut(r.Header.Get("Authorization"), " ")
+			header := r.Header.Get("Authorization")
+			if optional && header == "" {
+				next.ServeHTTP(w, r)
+				return
+			}
+			scheme, raw, found := strings.Cut(header, " ")
 			if !found || !strings.EqualFold(scheme, "Bearer") || raw == "" {
 				httpx.Error(w, r, apierr.Unauthorized("Sign in to continue."))
 				return

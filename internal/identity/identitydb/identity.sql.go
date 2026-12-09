@@ -236,6 +236,10 @@ WITH code AS (
         push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
     FROM wiped WHERE s.user_id = wiped.id AND s.revoked_at IS NULL
     RETURNING s.id
+), unsaved AS (
+    DELETE FROM saved_events se USING wiped WHERE se.user_id = wiped.id
+), unstaffed AS (
+    DELETE FROM event_staff es USING wiped WHERE es.user_id = wiped.id
 ), other_codes AS (
     DELETE FROM email_codes e USING wiped WHERE e.email = $1::citext AND e.purpose <> 'account_delete'
 )
@@ -258,8 +262,9 @@ type DeleteAccountRow struct {
 //
 //	the profile is wiped and the email freed, so the person can sign up
 //	again (the row stays, anonymised, for receipts the law asks us to keep);
-//	follows and blocks go (follows through their trigger, so everyone
-//	else's counts stay right); every session ends and loses its push token;
+//	follows, blocks, saved events and door-staff places go (follows and
+//	saves through their triggers, so everyone else's counts stay right);
+//	every session ends and loses its push token;
 //	any other codes for the address are dropped.
 func (q *Queries) DeleteAccount(ctx context.Context, arg DeleteAccountParams) (DeleteAccountRow, error) {
 	row := q.db.QueryRow(ctx, deleteAccount, arg.Email, arg.CodeHash, arg.ID)

@@ -66,6 +66,10 @@ type Config struct {
 	// changes data, where a transaction adds its own round trips.
 	MaxQueries      int
 	MaxWriteQueries int
+	// PlatformFeeBps is Vera's cut of a ticket, in basis points (500 = 5%).
+	// It is copied onto each event when it is created, so changing it never
+	// changes the price of an event already on sale.
+	PlatformFeeBps int
 }
 
 // Load reads the environment and reports every problem at once.
@@ -86,6 +90,7 @@ func Load() (*Config, error) {
 		ResendAPIKey:     os.Getenv("RESEND_API_KEY"),
 		EmailFrom:        os.Getenv("EMAIL_FROM"),
 		MaxWriteQueries:  intVar("PERF_MAX_WRITE_QUERIES", 8, fail),
+		PlatformFeeBps:   intVar("PLATFORM_FEE_BPS", 500, fail),
 		CORSOrigins:      listVar("CORS_ORIGINS"),
 		TrustedProxyHops: intVar("TRUSTED_PROXY_HOPS", 0, fail),
 		MaxBodyBytes:     int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
@@ -150,6 +155,9 @@ func Load() (*Config, error) {
 		fail("EMAIL_PROVIDER must be resend or log, not %q", cfg.EmailProvider)
 	}
 
+	if cfg.PlatformFeeBps < 0 || cfg.PlatformFeeBps > 3000 {
+		fail("PLATFORM_FEE_BPS must be between 0 and 3000 (30%%)")
+	}
 	if cfg.TrustedProxyHops < 0 {
 		fail("TRUSTED_PROXY_HOPS cannot be negative")
 	}

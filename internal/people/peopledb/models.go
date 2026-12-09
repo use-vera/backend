@@ -27,6 +27,18 @@ type Block struct {
 	CreatedAt time.Time
 }
 
+type Category struct {
+	ID          string
+	Slug        string
+	Name        string
+	IconKey     string
+	Description string
+	SortOrder   int32
+	IsActive    bool
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
 type EmailCode struct {
 	Email           string
 	Purpose         string
@@ -38,10 +50,80 @@ type EmailCode struct {
 	SendsInWindow   int32
 }
 
+type Event struct {
+	ID                    string
+	OrganizerID           string
+	VenueID               *string
+	Status                string
+	Name                  string
+	Description           string
+	ImageUrl              string
+	Address               string
+	City                  string
+	Country               string
+	Latitude              float64
+	Longitude             float64
+	Location              interface{}
+	GeofenceRadiusM       int32
+	StartsAt              time.Time
+	EndsAt                time.Time
+	Recurrence            string
+	RecurrenceInterval    int16
+	RecurrenceDays        []int16
+	RecurrenceDayOfMonth  *int16
+	RecurrenceWeekOfMonth *int16
+	RecurrenceWeekday     *int16
+	RecurrenceUntil       *time.Time
+	OccurrencesThrough    *time.Time
+	SeriesEndsAt          time.Time
+	Timezone              string
+	Currency              string
+	IsPaid                bool
+	PriceFromKobo         int64
+	Capacity              int32
+	PlatformFeeBps        int32
+	FeeMode               string
+	PublishedAt           *time.Time
+	CancelledAt           *time.Time
+	CancellationReason    string
+	SavedCount            int32
+	CreatedAt             time.Time
+	UpdatedAt             time.Time
+}
+
+type EventCategory struct {
+	EventID    string
+	CategoryID string
+}
+
+type EventOccurrence struct {
+	ID          string
+	EventID     string
+	StartsAt    time.Time
+	EndsAt      time.Time
+	Status      string
+	CancelledAt *time.Time
+	CreatedAt   time.Time
+}
+
+type EventStaff struct {
+	EventID   string
+	UserID    string
+	Role      string
+	AddedBy   string
+	CreatedAt time.Time
+}
+
 type Follow struct {
 	FollowerID  string
 	FollowingID string
 	CreatedAt   time.Time
+}
+
+type SavedEvent struct {
+	UserID    string
+	EventID   string
+	CreatedAt time.Time
 }
 
 type Session struct {
@@ -63,6 +145,26 @@ type Session struct {
 	PushTokenEncrypted  *string
 	PushTokenHash       *string
 	PushRegisteredAt    *time.Time
+}
+
+type TicketTier struct {
+	ID             string
+	EventID        string
+	Name           string
+	Description    string
+	PriceKobo      int64
+	Quantity       int32
+	AvailableFrom  *time.Time
+	AvailableUntil *time.Time
+	SortOrder      int32
+	NameKey        *string
+	CreatedAt      time.Time
+}
+
+type TierSale struct {
+	OccurrenceID string
+	TierID       string
+	Sold         int32
 }
 
 type User struct {
@@ -96,4 +198,15 @@ type User struct {
 	PendingEmail          *string
 	FollowersCount        int32
 	FollowingCount        int32
+}
+
+type Venue struct {
+	ID             string
+	Name           string
+	NormalizedName string
+	Latitude       float64
+	Longitude      float64
+	Location       interface{}
+	Verified       bool
+	CreatedAt      time.Time
 }

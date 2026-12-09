@@ -4,7 +4,6 @@ package people
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"strings"
 	"time"
@@ -14,6 +13,7 @@ import (
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/audit"
 	"github.com/use-vera/backend/internal/auth"
+	"github.com/use-vera/backend/internal/cursor"
 	"github.com/use-vera/backend/internal/people/peopledb"
 )
 
@@ -213,30 +213,6 @@ type ConnectionQuery struct {
 	Limit  int32
 }
 
-var errBadCursor = apierr.BadRequest("CURSOR_INVALID", "That page link has expired. Start from the top.")
-
-// A cursor is the last row's follow time and person, so pages stay right
-// while people follow and unfollow between requests.
-func encodeCursor(at time.Time, id string) string {
-	return base64.RawURLEncoding.EncodeToString([]byte(at.UTC().Format(time.RFC3339Nano) + "|" + id))
-}
-
-func decodeCursor(cursor string) (*time.Time, *string, error) {
-	if cursor == "" {
-		return nil, nil, nil
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(cursor)
-	if err != nil {
-		return nil, nil, errBadCursor
-	}
-	stamp, id, found := strings.Cut(string(raw), "|")
-	at, parseErr := time.Parse(time.RFC3339Nano, stamp)
-	if !found || parseErr != nil || !uuidLike.MatchString(id) {
-		return nil, nil, errBadCursor
-	}
-	return &at, &id, nil
-}
-
 // escapeLike makes LIKE's wildcards in a search term match literally.
 func escapeLike(term string) string {
 	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(term)
@@ -253,7 +229,7 @@ func (s *Service) Following(ctx context.Context, viewer auth.Principal, query Co
 }
 
 func (s *Service) connections(ctx context.Context, viewer auth.Principal, query ConnectionQuery, followers bool) (ConnectionPage, error) {
-	beforeAt, beforeID, err := decodeCursor(query.Cursor)
+	beforeAt, beforeID, err := cursor.Decode(query.Cursor)
 	if err != nil {
 		return ConnectionPage{}, err
 	}
@@ -306,7 +282,7 @@ func (s *Service) connections(ctx context.Context, viewer auth.Principal, query 
 	page := ConnectionPage{Items: cards}
 	if len(cards) > int(query.Limit) {
 		page.Items = cards[:query.Limit]
-		next := encodeCursor(lastAt, page.Items[len(page.Items)-1].ID)
+		next := cursor.Encode(lastAt, page.Items[len(page.Items)-1].ID)
 		page.NextCursor = &next
 	}
 	if page.Items == nil {

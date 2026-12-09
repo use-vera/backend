@@ -1,0 +1,286 @@
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/use-vera/backend/internal/apierr"
+	"github.com/use-vera/backend/internal/events/eventsdb"
+)
+
+// Page is everything the event screen shows, in one response. Ticket
+// holdings, ratings, the feed and resale join it as their milestones land.
+type Page struct {
+	Event EventDetail `json:"event"`
+	// Date is the date the page is about: the one asked for, else the next
+	// (or current) one, else the last. Tiers show what's left for this date.
+	Date *Date `json:"date"`
+	// UpcomingDates lists up to 30 dates still to come, for the date picker.
+	UpcomingDates []Date      `json:"upcomingDates"`
+	Recurrence    *Recurrence `json:"recurrence"`
+	Organizer     Person      `json:"organizer"`
+	Venue         *Venue      `json:"venue"`
+	Categories    []Category  `json:"categories"`
+	Tiers         []Tier      `json:"tiers"`
+	Viewer        Viewer      `json:"viewer"`
+	// Manage is only sent to the organizer.
+	Manage *Manage `json:"manage,omitempty"`
+}
+
+type EventDetail struct {
+	ID                 string     `json:"id"`
+	Status             string     `json:"status"`
+	Name               string     `json:"name"`
+	Description        string     `json:"description"`
+	ImageURL           string     `json:"imageUrl"`
+	Address            string     `json:"address"`
+	City               string     `json:"city"`
+	Country            string     `json:"country"`
+	Latitude           float64    `json:"latitude"`
+	Longitude          float64    `json:"longitude"`
+	GeofenceRadiusM    int32      `json:"geofenceRadiusM"`
+	StartsAt           time.Time  `json:"startsAt"`
+	EndsAt             time.Time  `json:"endsAt"`
+	Timezone           string     `json:"timezone"`
+	Currency           string     `json:"currency"`
+	IsPaid             bool       `json:"isPaid"`
+	PriceFromKobo      int64      `json:"priceFromKobo"`
+	FeeMode            string     `json:"feeMode"`
+	SavedCount         int32      `json:"savedCount"`
+	CancelledAt        *time.Time `json:"cancelledAt"`
+	CancellationReason string     `json:"cancellationReason,omitempty"`
+	// SeriesEndsAt is when the last date ends; the same as endsAt for a one-off.
+	SeriesEndsAt time.Time `json:"seriesEndsAt"`
+	// Phase is "upcoming", "live" or "ended" for the page's date, worked out on the server.
+	Phase string `json:"phase"`
+}
+
+// Date is one date of an event. A ticket is for one date, and only works at
+// the door from TicketsValidFrom until TicketsValidUntil.
+type Date struct {
+	ID                string    `json:"id"`
+	StartsAt          time.Time `json:"startsAt"`
+	EndsAt            time.Time `json:"endsAt"`
+	Status            string    `json:"status,omitempty"`
+	TicketsValidFrom  time.Time `json:"ticketsValidFrom"`
+	TicketsValidUntil time.Time `json:"ticketsValidUntil"`
+}
+
+// Recurrence describes a series, for display and for the edit screen.
+type Recurrence struct {
+	Kind        string  `json:"kind"`
+	Interval    int     `json:"interval"`
+	Days        []int   `json:"days,omitempty"`
+	DayOfMonth  int     `json:"dayOfMonth,omitempty"`
+	WeekOfMonth int     `json:"weekOfMonth,omitempty"`
+	Weekday     *int    `json:"weekday,omitempty"`
+	Until       *string `json:"until"`
+}
+
+type rawDate struct {
+	ID       string    `json:"id"`
+	StartsAt time.Time `json:"startsAt"`
+	EndsAt   time.Time `json:"endsAt"`
+	Status   string    `json:"status"`
+}
+
+func presentDate(d rawDate) Date {
+	from, until := TicketValidity(Window{StartsAt: d.StartsAt, EndsAt: d.EndsAt})
+	return Date{ID: d.ID, StartsAt: d.StartsAt, EndsAt: d.EndsAt, Status: d.Status, TicketsValidFrom: from, TicketsValidUntil: until}
+}
+
+type Person struct {
+	ID        string  `json:"id"`
+	FullName  string  `json:"fullName"`
+	Handle    *string `json:"handle"`
+	AvatarURL string  `json:"avatarUrl"`
+}
+
+type Venue struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Verified bool   `json:"verified"`
+}
+
+// Tier is a kind of ticket and whether it can be bought right now.
+type Tier struct {
+	ID             string     `json:"id"`
+	Name           string     `json:"name"`
+	Description    string     `json:"description"`
+	PriceKobo      int64      `json:"priceKobo"`
+	Remaining      int32      `json:"remaining"`
+	AvailableFrom  *time.Time `json:"availableFrom"`
+	AvailableUntil *time.Time `json:"availableUntil"`
+	// State is "on_sale", "not_yet", "sale_ended", "sold_out" or "closed"
+	// (the event has ended or was cancelled).
+	State string `json:"state"`
+	// Quantity and Sold are only sent to the organizer.
+	Quantity *int32 `json:"quantity,omitempty"`
+	Sold     *int32 `json:"sold,omitempty"`
+}
+
+type Viewer struct {
+	SignedIn bool `json:"signedIn"`
+	// Role is "organizer", "staff" or "guest".
+	Role  string `json:"role"`
+	Saved bool   `json:"saved"`
+}
+
+type Manage struct {
+	PlatformFeeBps int32      `json:"platformFeeBps"`
+	Capacity       int32      `json:"capacity"`
+	PublishedAt    *time.Time `json:"publishedAt"`
+}
+
+type storedTier struct {
+	ID             string     `json:"id"`
+	Name           string     `json:"name"`
+	Description    string     `json:"description"`
+	PriceKobo      int64      `json:"priceKobo"`
+	Quantity       int32      `json:"quantity"`
+	Sold           int32      `json:"sold"`
+	AvailableFrom  *time.Time `json:"availableFrom"`
+	AvailableUntil *time.Time `json:"availableUntil"`
+}
+
+func phaseOf(now, startsAt, endsAt time.Time) string {
+	switch {
+	case now.Before(startsAt):
+		return "upcoming"
+	case now.Before(endsAt):
+		return "live"
+	default:
+		return "ended"
+	}
+}
+
+func tierState(now time.Time, status string, date *rawDate, tier storedTier) string {
+	switch {
+	case status != "published" || date == nil || date.Status != "scheduled" || !now.Before(date.EndsAt):
+		return "closed"
+	case tier.Sold >= tier.Quantity:
+		return "sold_out"
+	case tier.AvailableFrom != nil && now.Before(*tier.AvailableFrom):
+		return "not_yet"
+	case tier.AvailableUntil != nil && !now.Before(*tier.AvailableUntil):
+		return "sale_ended"
+	default:
+		return "on_sale"
+	}
+}
+
+var errDateNotFound = apierr.New(404, "DATE_NOT_FOUND", "That date isn't part of this event.")
+
+// Page loads an event for a viewer, who may be signed out (viewerID ""),
+// about one of its dates (dateID "" for the next one). A draft only exists
+// for its organizer and staff.
+func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (Page, error) {
+	params := eventsdb.GetEventPageParams{ID: eventID}
+	if viewerID != "" {
+		params.ViewerID = &viewerID
+	}
+	if dateID != "" {
+		params.DateID = &dateID
+	}
+	row, err := s.queries.GetEventPage(ctx, params)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Page{}, errNotFound
+	}
+	if err != nil {
+		return Page{}, err
+	}
+
+	role := "guest"
+	switch {
+	case viewerID != "" && row.OrganizerID == viewerID:
+		role = "organizer"
+	case row.IsStaff:
+		role = "staff"
+	}
+	if row.Status == "draft" && role == "guest" {
+		return Page{}, errNotFound
+	}
+
+	var stored []storedTier
+	if err := json.Unmarshal(row.Tiers, &stored); err != nil {
+		return Page{}, fmt.Errorf("events: reading tiers: %w", err)
+	}
+	var categories []Category
+	if err := json.Unmarshal(row.Categories, &categories); err != nil {
+		return Page{}, fmt.Errorf("events: reading categories: %w", err)
+	}
+	var chosen *rawDate
+	if len(row.Date) > 0 && string(row.Date) != "null" {
+		chosen = &rawDate{}
+		if err := json.Unmarshal(row.Date, chosen); err != nil {
+			return Page{}, fmt.Errorf("events: reading date: %w", err)
+		}
+	}
+	if dateID != "" && (chosen == nil || chosen.ID != dateID) {
+		return Page{}, errDateNotFound
+	}
+	var upcoming []rawDate
+	if err := json.Unmarshal(row.UpcomingDates, &upcoming); err != nil {
+		return Page{}, fmt.Errorf("events: reading dates: %w", err)
+	}
+
+	now := s.now()
+	page := Page{
+		Event: EventDetail{
+			ID: row.ID, Status: row.Status, Name: row.Name, Description: row.Description, ImageURL: row.ImageUrl,
+			Address: row.Address, City: row.City, Country: row.Country, Latitude: row.Latitude, Longitude: row.Longitude,
+			GeofenceRadiusM: row.GeofenceRadiusM, StartsAt: row.StartsAt, EndsAt: row.EndsAt, Timezone: row.Timezone,
+			Currency: row.Currency, IsPaid: row.IsPaid, PriceFromKobo: row.PriceFromKobo, FeeMode: row.FeeMode,
+			SavedCount: row.SavedCount, CancelledAt: row.CancelledAt, CancellationReason: row.CancellationReason,
+			SeriesEndsAt: row.SeriesEndsAt, Phase: phaseOf(now, row.StartsAt, row.EndsAt),
+		},
+		UpcomingDates: make([]Date, 0, len(upcoming)),
+		Organizer:     Person{ID: row.OrganizerID, FullName: row.OrganizerName, Handle: row.OrganizerHandle, AvatarURL: row.OrganizerAvatarUrl},
+		Categories:    categories,
+		Tiers:         make([]Tier, 0, len(stored)),
+		Viewer:        Viewer{SignedIn: viewerID != "", Role: role, Saved: row.Saved},
+	}
+	if chosen != nil {
+		date := presentDate(*chosen)
+		page.Date = &date
+		page.Event.Phase = phaseOf(now, chosen.StartsAt, chosen.EndsAt)
+	}
+	for _, d := range upcoming {
+		page.UpcomingDates = append(page.UpcomingDates, presentDate(d))
+	}
+	if row.Recurrence != "none" {
+		rule := ruleFromStored(row.Recurrence, row.RecurrenceInterval, row.RecurrenceDays,
+			row.RecurrenceDayOfMonth, row.RecurrenceWeekOfMonth, row.RecurrenceWeekday, row.RecurrenceUntil)
+		recurrence := &Recurrence{Kind: rule.Kind, Interval: rule.Interval, Days: rule.Days, DayOfMonth: rule.DayOfMonth, WeekOfMonth: rule.WeekOfMonth}
+		if rule.Kind == "monthly_weekday" {
+			recurrence.Weekday = &rule.Weekday
+		}
+		if rule.Until != nil {
+			until := rule.Until.Format(time.DateOnly)
+			recurrence.Until = &until
+		}
+		page.Recurrence = recurrence
+	}
+	if row.VenueID != nil && row.VenueName != nil {
+		page.Venue = &Venue{ID: *row.VenueID, Name: *row.VenueName, Verified: row.VenueVerified != nil && *row.VenueVerified}
+	}
+	for _, tier := range stored {
+		presented := Tier{
+			ID: tier.ID, Name: tier.Name, Description: tier.Description, PriceKobo: tier.PriceKobo,
+			Remaining: max(tier.Quantity-tier.Sold, 0), AvailableFrom: tier.AvailableFrom, AvailableUntil: tier.AvailableUntil,
+			State: tierState(now, row.Status, chosen, tier),
+		}
+		if role == "organizer" {
+			presented.Quantity, presented.Sold = &tier.Quantity, &tier.Sold
+		}
+		page.Tiers = append(page.Tiers, presented)
+	}
+	if role == "organizer" {
+		page.Manage = &Manage{PlatformFeeBps: row.PlatformFeeBps, Capacity: row.Capacity, PublishedAt: row.PublishedAt}
+	}
+	return page, nil
+}

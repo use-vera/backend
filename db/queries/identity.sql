@@ -70,8 +70,9 @@ RETURNING *;
 -- only if the confirmation code is still there to be used up:
 --   the profile is wiped and the email freed, so the person can sign up
 --   again (the row stays, anonymised, for receipts the law asks us to keep);
---   follows and blocks go (follows through their trigger, so everyone
---   else's counts stay right); every session ends and loses its push token;
+--   follows, blocks, saved events and door-staff places go (follows and
+--   saves through their triggers, so everyone else's counts stay right);
+--   every session ends and loses its push token;
 --   any other codes for the address are dropped.
 WITH code AS (
     DELETE FROM email_codes c
@@ -96,6 +97,10 @@ WITH code AS (
         push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
     FROM wiped WHERE s.user_id = wiped.id AND s.revoked_at IS NULL
     RETURNING s.id
+), unsaved AS (
+    DELETE FROM saved_events se USING wiped WHERE se.user_id = wiped.id
+), unstaffed AS (
+    DELETE FROM event_staff es USING wiped WHERE es.user_id = wiped.id
 ), other_codes AS (
     DELETE FROM email_codes e USING wiped WHERE e.email = sqlc.arg('email')::citext AND e.purpose <> 'account_delete'
 )

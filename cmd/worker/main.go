@@ -14,6 +14,7 @@ import (
 
 	"github.com/use-vera/backend/internal/config"
 	"github.com/use-vera/backend/internal/db"
+	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/jobs"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/secure"
@@ -54,7 +55,15 @@ func run() error {
 		mailer = mail.NewResendMailer(cfg.ResendAPIKey, cfg.EmailFrom)
 	}
 
-	runner, err := jobs.NewRunner(pool, cipher, mailer)
+	eventsService := events.NewService(pool, cfg.PlatformFeeBps)
+	runner, err := jobs.NewRunner(pool, cipher, mailer, jobs.Periodic{
+		Name: "extend_series", Every: 24 * time.Hour,
+		Run: func(ctx context.Context) error {
+			extended, err := eventsService.ExtendSeries(ctx)
+			slog.Info("stored more dates for repeating events", "events", extended)
+			return err
+		},
+	})
 	if err != nil {
 		return err
 	}
