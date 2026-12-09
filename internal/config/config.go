@@ -70,6 +70,16 @@ type Config struct {
 	// It is copied onto each event when it is created, so changing it never
 	// changes the price of an event already on sale.
 	PlatformFeeBps int
+	// PlatformFeeFlatKobo is the fixed part of Vera's fee on each ticket
+	// sold (10000 = ₦100), on top of PlatformFeeBps. Frozen per event too.
+	PlatformFeeFlatKobo int64
+	// PayoutFeeMultiple is Vera's withdrawal fee as a multiple of
+	// Paystack's transfer charge (3: a ₦100 charge means a ₦300 fee).
+	PayoutFeeMultiple int
+	// SettleAfter is how long after a date ends its money can be withdrawn.
+	SettleAfter time.Duration
+	// PayoutHold pauses withdrawals after a payout account changes.
+	PayoutHold time.Duration
 	// PaystackSecretKey turns paid checkout on. Locally it may be empty
 	// (free tickets still work); deployed it is required.
 	PaystackSecretKey string
@@ -88,27 +98,31 @@ func Load() (*Config, error) {
 	fail := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
 	cfg := &Config{
-		Env:                Environment(getDefault("APP_ENV", string(Development))),
-		Port:               intVar("PORT", 8080, fail),
-		DatabaseURL:        os.Getenv("DATABASE_URL"),
-		DBMaxConns:         poolSizeVar("DB_MAX_CONNS", 20, fail),
-		StatementTimeout:   durationVar("DB_STATEMENT_TIMEOUT", 2*time.Second, fail),
-		RedisURL:           os.Getenv("REDIS_URL"),
-		AccessTokenTTL:     durationVar("ACCESS_TOKEN_TTL", 15*time.Minute, fail),
-		RefreshTokenTTL:    durationVar("REFRESH_TOKEN_TTL", 30*24*time.Hour, fail),
-		EmailProvider:      getDefault("EMAIL_PROVIDER", "log"),
-		ResendAPIKey:       os.Getenv("RESEND_API_KEY"),
-		EmailFrom:          os.Getenv("EMAIL_FROM"),
-		MaxWriteQueries:    intVar("PERF_MAX_WRITE_QUERIES", 8, fail),
-		PlatformFeeBps:     intVar("PLATFORM_FEE_BPS", 500, fail),
-		PaystackSecretKey:  os.Getenv("PAYSTACK_SECRET_KEY"),
-		PaystackBaseURL:    getDefault("PAYSTACK_BASE_URL", "https://api.paystack.co"),
-		CheckoutReturnURLs: listVar("CHECKOUT_RETURN_URLS"),
-		CORSOrigins:        listVar("CORS_ORIGINS"),
-		TrustedProxyHops:   intVar("TRUSTED_PROXY_HOPS", 0, fail),
-		MaxBodyBytes:       int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
-		SlowRequest:        durationVar("PERF_SLOW_REQUEST", 200*time.Millisecond, fail),
-		MaxQueries:         intVar("PERF_MAX_QUERIES", 3, fail),
+		Env:                 Environment(getDefault("APP_ENV", string(Development))),
+		Port:                intVar("PORT", 8080, fail),
+		DatabaseURL:         os.Getenv("DATABASE_URL"),
+		DBMaxConns:          poolSizeVar("DB_MAX_CONNS", 20, fail),
+		StatementTimeout:    durationVar("DB_STATEMENT_TIMEOUT", 2*time.Second, fail),
+		RedisURL:            os.Getenv("REDIS_URL"),
+		AccessTokenTTL:      durationVar("ACCESS_TOKEN_TTL", 15*time.Minute, fail),
+		RefreshTokenTTL:     durationVar("REFRESH_TOKEN_TTL", 30*24*time.Hour, fail),
+		EmailProvider:       getDefault("EMAIL_PROVIDER", "log"),
+		ResendAPIKey:        os.Getenv("RESEND_API_KEY"),
+		EmailFrom:           os.Getenv("EMAIL_FROM"),
+		MaxWriteQueries:     intVar("PERF_MAX_WRITE_QUERIES", 8, fail),
+		PlatformFeeBps:      intVar("PLATFORM_FEE_BPS", 500, fail),
+		PlatformFeeFlatKobo: int64(intVar("PLATFORM_FEE_FLAT_KOBO", 10000, fail)),
+		PayoutFeeMultiple:   intVar("PAYOUT_FEE_MULTIPLE", 3, fail),
+		SettleAfter:         durationVar("SETTLE_AFTER", 24*time.Hour, fail),
+		PayoutHold:          durationVar("PAYOUT_HOLD", 24*time.Hour, fail),
+		PaystackSecretKey:   os.Getenv("PAYSTACK_SECRET_KEY"),
+		PaystackBaseURL:     getDefault("PAYSTACK_BASE_URL", "https://api.paystack.co"),
+		CheckoutReturnURLs:  listVar("CHECKOUT_RETURN_URLS"),
+		CORSOrigins:         listVar("CORS_ORIGINS"),
+		TrustedProxyHops:    intVar("TRUSTED_PROXY_HOPS", 0, fail),
+		MaxBodyBytes:        int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
+		SlowRequest:         durationVar("PERF_SLOW_REQUEST", 200*time.Millisecond, fail),
+		MaxQueries:          intVar("PERF_MAX_QUERIES", 3, fail),
 	}
 
 	switch cfg.Env {
@@ -187,6 +201,15 @@ func Load() (*Config, error) {
 	}
 	if cfg.PlatformFeeBps < 0 || cfg.PlatformFeeBps > 3000 {
 		fail("PLATFORM_FEE_BPS must be between 0 and 3000 (30%%)")
+	}
+	if cfg.PayoutFeeMultiple < 1 || cfg.PayoutFeeMultiple > 10 {
+		fail("PAYOUT_FEE_MULTIPLE must be between 1 and 10")
+	}
+	if cfg.SettleAfter < 0 || cfg.PayoutHold < 0 {
+		fail("SETTLE_AFTER and PAYOUT_HOLD can't be negative")
+	}
+	if cfg.PlatformFeeFlatKobo < 0 || cfg.PlatformFeeFlatKobo > 1000000 {
+		fail("PLATFORM_FEE_FLAT_KOBO must be between 0 and 1000000 (₦10,000)")
 	}
 	if cfg.TrustedProxyHops < 0 {
 		fail("TRUSTED_PROXY_HOPS cannot be negative")

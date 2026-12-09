@@ -452,7 +452,7 @@ func (s *Service) CheckPromo(ctx context.Context, buyer auth.Principal, eventID,
 	}
 	check := PromoCheck{Code: code, AppliesTo: p.AppliesTo, DiscountType: p.DiscountType, DiscountValue: p.DiscountValue}
 	if p.AppliesTo == "ticket" && p.TierPriceKobo >= 0 {
-		price := priceItem(p.TierPriceKobo, p.PlatformFeeBps, p.FeeMode, &promo{kind: p.DiscountType, value: p.DiscountValue})
+		price := priceItem(p.TierPriceKobo, ticketFee(p.PlatformFeeBps, p.PlatformFeeFlatKobo), p.FeeMode, &promo{kind: p.DiscountType, value: p.DiscountValue})
 		check.UnitPrice = &price
 	}
 	return check, nil

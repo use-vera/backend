@@ -32,6 +32,7 @@ const (
 	purposeSignIn        = "sign_in"
 	purposeEmailChange   = "email_change"
 	purposeAccountDelete = "account_delete"
+	purposePayoutAccount = "payout_account"
 
 	// Two refreshes can race on a flaky connection. For this long after a
 	// rotation, the replaced token is treated as that race, not as theft.

@@ -260,7 +260,7 @@ func TestOpenSeriesAreToppedUp(t *testing.T) {
 	a.Pool.Exec(context.Background(), `
 		UPDATE events SET occurrences_through = (SELECT max(starts_at) + interval '1 second' FROM event_occurrences WHERE event_id = $1)
 		WHERE id = $1`, id)
-	if _, err := events.NewService(a.Pool, 500).ExtendSeries(context.Background()); err != nil {
+	if _, err := events.NewService(a.Pool, events.Fees{Bps: 500, FlatKobo: 10000}).ExtendSeries(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	// The job stores a year from today, so it lands within a couple of

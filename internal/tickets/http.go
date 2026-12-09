@@ -39,6 +39,7 @@ func NewHandlers(service *Service, tokens *auth.Tokens, sessions auth.SessionChe
 func (h *Handlers) Routes(router chi.Router) {
 	// Paystack calls this; its signature is the authentication.
 	router.With(h.limiter.ByIP(limitWebhook)).Post("/webhooks/paystack", h.webhook)
+	h.resaleRoutes(router)
 
 	router.Group(func(r chi.Router) {
 		r.Use(auth.Require(h.tokens, h.sessions))
@@ -58,6 +59,8 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Post("/transfers/{transferID}/cancel", h.withdraw)
 		r.Post("/events/{eventID}/cancel", h.cancelEvent)
 		r.Post("/events/{eventID}/dates/{dateID}/cancel", h.cancelDate)
+		r.Get("/events/{eventID}/cancel/preview", h.previewCancelEvent)
+		r.Get("/events/{eventID}/dates/{dateID}/cancel/preview", h.previewCancelDate)
 		r.Post("/events/{eventID}/announcements", h.announce)
 		r.Put("/events/{eventID}/add-ons", h.setAddOns)
 		r.Get("/events/{eventID}/promo-codes", h.promoCodes)
@@ -66,6 +69,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Delete("/events/{eventID}/promo-codes/{promoID}", h.deletePromo)
 		r.With(h.limiter.Middleware(limitPromoCheck, principalKey)).Post("/events/{eventID}/promo-codes/check", h.checkPromo)
 		r.With(h.limiter.Middleware(limitCheckout, principalKey)).Post("/tickets/{ticketID}/upgrade", h.upgrade)
+		h.insightRoutes(r)
 	})
 }
 
@@ -533,6 +537,32 @@ func (h *Handlers) respond(w http.ResponseWriter, r *http.Request, status string
 
 func (h *Handlers) cancelEvent(w http.ResponseWriter, r *http.Request) { h.callOff(w, r, false) }
 func (h *Handlers) cancelDate(w http.ResponseWriter, r *http.Request)  { h.callOff(w, r, true) }
+
+func (h *Handlers) previewCancelEvent(w http.ResponseWriter, r *http.Request) {
+	h.previewCallOff(w, r, false)
+}
+func (h *Handlers) previewCancelDate(w http.ResponseWriter, r *http.Request) {
+	h.previewCallOff(w, r, true)
+}
+
+func (h *Handlers) previewCallOff(w http.ResponseWriter, r *http.Request, oneDate bool) {
+	p, id, ok := eventFromPath(w, r)
+	if !ok {
+		return
+	}
+	dateID := ""
+	if oneDate {
+		if dateID, ok = pathID(w, r, "dateID", errEventNotFound); !ok {
+			return
+		}
+	}
+	result, err := h.service.PreviewCancellation(r.Context(), p, id, dateID)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, result)
+}
 
 func (h *Handlers) callOff(w http.ResponseWriter, r *http.Request, oneDate bool) {
 	p, id, ok := eventFromPath(w, r)

@@ -74,6 +74,24 @@ func AccountDeletionStarted(to string, eraseWithinDays int) Message {
 		body+"\n\n"+footnote)
 }
 
+// PayoutAccountCode confirms it's the account holder changing where their
+// money is paid out.
+func PayoutAccountCode(to, code string, minutes int) Message {
+	footnote := fmt.Sprintf("It works for %d minutes. If you didn't ask for it, someone may be in your account: sign out your other devices in Settings and reply to this email.", minutes)
+	return render(to, fmt.Sprintf("%s is your code to change your payout account", code),
+		layoutData{Heading: "your payout account.", Body: "Enter this code in Vera to set the bank account your money is paid into.", Code: code, Footnote: footnote},
+		fmt.Sprintf("Your code to change your Vera payout account is %s.\n\n%s", code, footnote))
+}
+
+// PayoutAccountChanged tells the account holder their payout account changed.
+func PayoutAccountChanged(to, bankName, last4 string, holdHours int) Message {
+	body := fmt.Sprintf("Your money will now be paid into your %s account ending %s. Withdrawals open again in %d hours.", bankName, last4, holdHours)
+	footnote := "If this wasn't you, reply to this email straight away and we'll freeze your wallet."
+	return render(to, "Your Vera payout account changed",
+		layoutData{Heading: "payout account changed.", Body: body, Footnote: footnote},
+		body+"\n\n"+footnote)
+}
+
 // Welcome is sent once, when onboarding is finished.
 func Welcome(to, firstName string) Message {
 	heading := "welcome to vera."
@@ -123,6 +141,15 @@ func Receipt(to, eventName, when, where string, lines []ReceiptLine, totalKobo i
 	return render(to, "Your tickets for "+eventName,
 		layoutData{Heading: "you're going.", Body: body + "\n\n" + text.String(), Footnote: "Your tickets are in the Vera app, under Tickets. Keep this email as your receipt."},
 		"You're going to "+body+"\n\n"+text.String()+"\nYour tickets are in the Vera app, under Tickets.")
+}
+
+// BidAccepted tells a bidder the seller took their offer and how long
+// they have to pay.
+func BidAccepted(to, eventName, amount, until string) Message {
+	body := fmt.Sprintf("The seller accepted your %s offer for %s. Pay in Vera before %s and the ticket is yours; after that it goes back on sale.", amount, eventName, until)
+	return render(to, "Your offer for "+eventName+" was accepted",
+		layoutData{Heading: "your offer was accepted.", Body: body, Footnote: "You're getting this because you made an offer on a resale ticket."},
+		body)
 }
 
 // WaitlistOpen tells someone on a waitlist that seats came back.

@@ -1,0 +1,117 @@
+package featured
+
+import (
+	"net/http"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/use-vera/backend/internal/apierr"
+	"github.com/use-vera/backend/internal/auth"
+	"github.com/use-vera/backend/internal/httpx"
+	"github.com/use-vera/backend/internal/ratelimit"
+)
+
+var (
+	limitBook = ratelimit.Rule{Name: "featured_book", Max: 30, Per: time.Hour}
+	uuidLike  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+)
+
+type Handlers struct {
+	service  *Service
+	tokens   *auth.Tokens
+	sessions auth.SessionChecker
+	limiter  *ratelimit.Limiter
+}
+
+func NewHandlers(service *Service, tokens *auth.Tokens, sessions auth.SessionChecker, limiter *ratelimit.Limiter) *Handlers {
+	return &Handlers{service: service, tokens: tokens, sessions: sessions, limiter: limiter}
+}
+
+func (h *Handlers) Routes(router chi.Router) {
+	router.Group(func(r chi.Router) {
+		r.Use(auth.Require(h.tokens, h.sessions))
+		r.Get("/featured/availability", h.availability)
+		r.With(h.limiter.Middleware(limitBook, principalKey)).Post("/events/{eventID}/featured", h.book)
+		r.Get("/events/{eventID}/featured", h.bookings)
+		r.Post("/featured/{bookingID}/verify", h.verify)
+	})
+}
+
+func principalKey(r *http.Request) string {
+	principal, _ := auth.From(r.Context())
+	return principal.UserID
+}
+
+func caller(w http.ResponseWriter, r *http.Request, name string, notFound error) (auth.Principal, string, bool) {
+	p, ok := auth.From(r.Context())
+	if !ok {
+		httpx.Error(w, r, apierr.Unauthorized("Sign in to continue."))
+		return p, "", false
+	}
+	id := strings.ToLower(chi.URLParam(r, name))
+	if !uuidLike.MatchString(id) {
+		httpx.Error(w, r, notFound)
+		return p, "", false
+	}
+	return p, id, true
+}
+
+func (h *Handlers) availability(w http.ResponseWriter, r *http.Request) {
+	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	if days == 0 {
+		days = 30
+	}
+	out, err := h.service.Availability(r.Context(), r.URL.Query().Get("from"), days)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, out)
+}
+
+func (h *Handlers) book(w http.ResponseWriter, r *http.Request) {
+	p, id, ok := caller(w, r, "eventID", errEventNotFound)
+	if !ok {
+		return
+	}
+	var body BookInput
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	booking, err := h.service.Book(r.Context(), p, id, body)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusCreated, map[string]any{"booking": booking})
+}
+
+func (h *Handlers) bookings(w http.ResponseWriter, r *http.Request) {
+	p, id, ok := caller(w, r, "eventID", errEventNotFound)
+	if !ok {
+		return
+	}
+	items, err := h.service.Bookings(r.Context(), p, id)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handlers) verify(w http.ResponseWriter, r *http.Request) {
+	p, id, ok := caller(w, r, "bookingID", errBookingNotFound)
+	if !ok {
+		return
+	}
+	booking, err := h.service.Verify(r.Context(), p, id)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"booking": booking})
+}

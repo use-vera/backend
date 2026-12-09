@@ -43,8 +43,26 @@ type promo struct {
 // out of the organizer's share, and never past it (the organizer can't end
 // up owing on a sale). The fee is added on top when the organizer passes
 // it on, and comes out of their share when they absorb it.
-func priceItem(baseKobo int64, feeBps int32, feeMode string, discount *promo) Price {
-	fee := (baseKobo*int64(feeBps) + 5000) / 10000
+// feeRule is Vera's cut of one item: a percentage plus a fixed amount.
+// Tickets carry the fixed part; extras sold with them don't.
+type feeRule struct {
+	bps  int32
+	flat int64
+}
+
+func ticketFee(bps int32, flat int64) feeRule { return feeRule{bps: bps, flat: flat} }
+func addOnFee(bps int32) feeRule              { return feeRule{bps: bps} }
+
+func priceItem(baseKobo int64, rule feeRule, feeMode string, discount *promo) Price {
+	var fee int64
+	if baseKobo > 0 {
+		fee = (baseKobo*int64(rule.bps)+5000)/10000 + rule.flat
+		// When the organizer absorbs the fee it can't be more than the
+		// price: a very cheap ticket earns them nothing rather than less.
+		if feeMode != "passed_on" {
+			fee = min(fee, baseKobo)
+		}
+	}
 	var off int64
 	if discount != nil {
 		if discount.kind == "percent" {
@@ -272,7 +290,7 @@ func (s *Service) Checkout(ctx context.Context, buyer auth.Principal, eventID st
 	if appliesTo == "addons" {
 		ticketDiscount, addOnDiscount = nil, discount
 	}
-	price := priceItem(c.PriceKobo, c.PlatformFeeBps, c.FeeMode, ticketDiscount)
+	price := priceItem(c.PriceKobo, ticketFee(c.PlatformFeeBps, c.PlatformFeeFlatKobo), c.FeeMode, ticketDiscount)
 
 	var known []checkoutAddOn
 	if err := json.Unmarshal(c.AddOns, &known); err != nil {
@@ -281,6 +299,7 @@ func (s *Service) Checkout(ctx context.Context, buyer auth.Principal, eventID st
 	lines := make([]addOnLine, 0, len(in.AddOns))
 	perAddOn := map[string]int{}
 	var addOnsKobo int64
+	veraFee := price.FeeKobo * int64(in.Quantity)
 	for _, choice := range in.AddOns {
 		i := slices.IndexFunc(known, func(k checkoutAddOn) bool { return k.VariantID == choice.VariantID })
 		if i < 0 {
@@ -291,13 +310,14 @@ func (s *Service) Checkout(ctx context.Context, buyer auth.Principal, eventID st
 		if perAddOn[k.AddOnID] > k.MaxPerTicket*in.Quantity {
 			return Order{}, invalid("addOns", fmt.Sprintf("Up to %d %s per ticket.", k.MaxPerTicket, k.Name))
 		}
-		unit := priceItem(k.PriceKobo, c.PlatformFeeBps, c.FeeMode, addOnDiscount)
+		unit := priceItem(k.PriceKobo, addOnFee(c.PlatformFeeBps), c.FeeMode, addOnDiscount)
 		lines = append(lines, addOnLine{
 			VariantID: k.VariantID, AddOnID: k.AddOnID, Quantity: choice.Quantity,
 			UnitBase: unit.BaseKobo, UnitFee: unit.FeeKobo, UnitDiscount: unit.DiscountKobo, UnitTotal: unit.TotalKobo,
 			name: k.Name, variant: k.Variant,
 		})
 		addOnsKobo += unit.TotalKobo * int64(choice.Quantity)
+		veraFee += unit.FeeKobo * int64(choice.Quantity)
 	}
 	encodedLines, _ := json.Marshal(lines) // plain structs; can't fail
 
@@ -305,7 +325,7 @@ func (s *Service) Checkout(ctx context.Context, buyer auth.Principal, eventID st
 	params := ticketsdb.PlaceOrderParams{
 		BuyerID: buyer.UserID, EventID: c.EventID, DateID: c.DateID, TierID: c.TierID, Quantity: int32(in.Quantity), // #nosec G115 -- 1..10
 		Kind: "purchase", UnitBaseKobo: price.BaseKobo, UnitFeeKobo: price.FeeKobo, UnitDiscountKobo: price.DiscountKobo,
-		UnitTotalKobo: price.TotalKobo, AddOnsKobo: addOnsKobo, TotalKobo: total, FeeMode: c.FeeMode, PlatformFeeBps: c.PlatformFeeBps,
+		UnitTotalKobo: price.TotalKobo, AddOnsKobo: addOnsKobo, TotalKobo: total, VeraFeeKobo: veraFee, FeeMode: c.FeeMode, PlatformFeeBps: c.PlatformFeeBps,
 		Currency: c.Currency, AttendeeName: in.AttendeeName, IdempotencyKey: key, PromoCodeID: promoID,
 		AddOns: encodedLines, Sell: total == 0, ExpiresAt: now, Codes: []string{},
 	}
@@ -477,19 +497,23 @@ func (s *Service) Upgrade(ctx context.Context, holder auth.Principal, ticketID, 
 	if t.TicketStatus != "valid" {
 		return Order{}, apierr.Conflict("TICKET_NOT_UPGRADABLE", "Only a ticket that hasn't been used can be upgraded.")
 	}
+	if t.Listed {
+		return Order{}, apierr.Conflict("TICKET_LISTED", "Take the ticket off resale before upgrading it.")
+	}
 	if t.NewTierID == t.CurrentTierID {
 		return Order{}, invalid("tierId", "That's already your ticket's tier.")
 	}
 	c := ticketsdb.CheckoutContextRow{
 		EventID: t.EventID, EventStatus: t.EventStatus, EventName: t.EventName, FeeMode: t.FeeMode, PlatformFeeBps: t.PlatformFeeBps,
-		Currency: t.Currency, DateID: t.DateID, StartsAt: t.StartsAt, EndsAt: t.EndsAt, DateStatus: t.DateStatus,
+		PlatformFeeFlatKobo: t.PlatformFeeFlatKobo,
+		Currency:            t.Currency, DateID: t.DateID, StartsAt: t.StartsAt, EndsAt: t.EndsAt, DateStatus: t.DateStatus,
 		TierID: t.NewTierID, TierName: t.NewTierName, PriceKobo: t.NewPriceKobo, AvailableFrom: t.AvailableFrom,
 		AvailableUntil: t.AvailableUntil, BuyerEmail: t.BuyerEmail,
 	}
 	if err := saleOpen(c, now); err != nil {
 		return Order{}, err
 	}
-	price := priceItem(t.NewPriceKobo, t.PlatformFeeBps, t.FeeMode, nil)
+	price := priceItem(t.NewPriceKobo, ticketFee(t.PlatformFeeBps, t.PlatformFeeFlatKobo), t.FeeMode, nil)
 	difference := price.TotalKobo - t.PaidKobo
 	if difference <= 0 {
 		return Order{}, apierr.Conflict("NOT_AN_UPGRADE", "That tier doesn't cost more than what you paid.")
@@ -497,7 +521,8 @@ func (s *Service) Upgrade(ctx context.Context, holder auth.Principal, ticketID, 
 	params := ticketsdb.PlaceOrderParams{
 		BuyerID: holder.UserID, EventID: t.EventID, DateID: t.DateID, TierID: t.NewTierID, Quantity: 1, Kind: "upgrade",
 		UpgradeTicketID: &ticketID, UnitBaseKobo: price.BaseKobo, UnitFeeKobo: price.FeeKobo, UnitTotalKobo: price.TotalKobo,
-		TotalKobo: difference, FeeMode: t.FeeMode, PlatformFeeBps: t.PlatformFeeBps, Currency: t.Currency,
+		// Vera's cut of an upgrade is what its fee grows by.
+		TotalKobo: difference, VeraFeeKobo: max(price.FeeKobo-t.PaidFeeKobo, 0), FeeMode: t.FeeMode, PlatformFeeBps: t.PlatformFeeBps, Currency: t.Currency,
 		AddOns: []byte("[]"), ExpiresAt: now, Codes: []string{},
 	}
 	order := Order{

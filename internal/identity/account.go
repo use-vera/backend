@@ -337,3 +337,53 @@ func (s *Service) RegisterPushToken(ctx context.Context, principal auth.Principa
 func (s *Service) RemovePushToken(ctx context.Context, principal auth.Principal) error {
 	return s.queries.ClearPushToken(ctx, identitydb.ClearPushTokenParams{SessionID: principal.SessionID, UserID: principal.UserID})
 }
+
+// ---- codes for other parts of the app ----
+
+// RequestPayoutCode emails the account holder a code that lets them change
+// where their money is paid out.
+func (s *Service) RequestPayoutCode(ctx context.Context, principal auth.Principal) (CodeReceipt, error) {
+	user, err := s.queries.GetUser(ctx, principal.UserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CodeReceipt{}, errSession
+	}
+	if err != nil {
+		return CodeReceipt{}, err
+	}
+	return s.issueCode(ctx, user.Email, purposePayoutAccount, ownedSubject(user.Email, user.ID), mail.PayoutAccountCode)
+}
+
+// PayoutCode is a checked payout-account code. Use spends it inside the
+// caller's transaction, so it is only used up if the change is saved.
+type PayoutCode struct {
+	Email string
+	use   func(ctx context.Context, tx pgx.Tx) error
+}
+
+func (c PayoutCode) Use(ctx context.Context, tx pgx.Tx) error { return c.use(ctx, tx) }
+
+// CheckPayoutCode checks a payout-account code (counting a wrong one
+// against the limit) without spending it yet.
+func (s *Service) CheckPayoutCode(ctx context.Context, principal auth.Principal, code string) (PayoutCode, error) {
+	user, err := s.queries.GetUser(ctx, principal.UserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PayoutCode{}, errSession
+	}
+	if err != nil {
+		return PayoutCode{}, err
+	}
+	storedHash, err := s.checkCode(ctx, user.Email, purposePayoutAccount, ownedSubject(user.Email, user.ID), code)
+	if err != nil {
+		return PayoutCode{}, err
+	}
+	return PayoutCode{Email: user.Email, use: func(ctx context.Context, tx pgx.Tx) error {
+		used, err := s.queries.WithTx(tx).DeleteEmailCode(ctx, identitydb.DeleteEmailCodeParams{Email: user.Email, Purpose: purposePayoutAccount, CodeHash: storedHash})
+		if err != nil {
+			return err
+		}
+		if used == 0 {
+			return errCodeExpired
+		}
+		return nil
+	}}, nil
+}

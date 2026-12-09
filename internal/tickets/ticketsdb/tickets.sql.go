@@ -11,6 +11,61 @@ import (
 	"time"
 )
 
+const acceptBid = `-- name: AcceptBid :one
+WITH listing AS (
+    SELECT l.id, e.resale_bid_window_hours FROM resale_listings l JOIN events e ON e.id = l.event_id
+    WHERE l.id = $1::uuid AND l.seller_id = $2::uuid AND l.status = 'listed'
+      AND (l.held_until IS NULL OR l.held_until < now()) AND (l.reserved_until IS NULL OR l.reserved_until < now())
+    FOR UPDATE OF l
+), lapsed AS (
+    UPDATE resale_bids b SET status = 'lapsed', updated_at = now()
+    FROM resale_listings l, listing
+    WHERE l.id = listing.id AND b.id = l.reserved_bid_id AND b.status = 'accepted'
+), accepted AS (
+    UPDATE resale_bids b SET status = 'accepted', updated_at = now()
+    FROM listing WHERE b.id = $3::uuid AND b.listing_id = listing.id AND b.status = 'open'
+    RETURNING b.id, b.bidder_id, b.amount_kobo
+), reserved AS (
+    UPDATE resale_listings l SET reserved_bid_id = a.id, updated_at = now(),
+        reserved_until = now() + make_interval(hours => listing.resale_bid_window_hours)
+    FROM accepted a, listing WHERE l.id = listing.id
+    RETURNING l.reserved_until
+)
+SELECT a.bidder_id, a.amount_kobo, r.reserved_until, u.email AS bidder_email, e.name AS event_name
+FROM accepted a, reserved r, users u, resale_listings l JOIN events e ON e.id = l.event_id
+WHERE u.id = a.bidder_id AND l.id = $1::uuid
+`
+
+type AcceptBidParams struct {
+	ListingID string
+	SellerID  string
+	BidID     string
+}
+
+type AcceptBidRow struct {
+	BidderID      string
+	AmountKobo    int64
+	ReservedUntil *time.Time
+	BidderEmail   string
+	EventName     string
+}
+
+// The seller takes a bid: the ticket is set aside for that bidder, at their
+// price, for the event's bid window. Not while another accepted bid is
+// still waiting, or someone is paying.
+func (q *Queries) AcceptBid(ctx context.Context, arg AcceptBidParams) (AcceptBidRow, error) {
+	row := q.db.QueryRow(ctx, acceptBid, arg.ListingID, arg.SellerID, arg.BidID)
+	var i AcceptBidRow
+	err := row.Scan(
+		&i.BidderID,
+		&i.AmountKobo,
+		&i.ReservedUntil,
+		&i.BidderEmail,
+		&i.EventName,
+	)
+	return i, err
+}
+
 const acceptTransfer = `-- name: AcceptTransfer :one
 WITH moved AS (
     UPDATE tickets k SET holder_id = tr.to_user_id, barcode_version = k.barcode_version + 1, code = $2::text,
@@ -175,14 +230,16 @@ WITH target_dates AS (
     FROM orders o JOIN target_dates d ON d.id = o.date_id
     WHERE o.status = 'paid' AND o.total_kobo > 0
     ON CONFLICT (order_id) DO NOTHING
-    RETURNING amount_kobo
+    RETURNING order_id, amount_kobo
 ), told AS (
     INSERT INTO event_updates (event_id, date_id, kind, message, author_id)
     SELECT $1::uuid, $2::uuid, 'cancelled', $4::text, $5::uuid
     WHERE EXISTS (SELECT 1 FROM target_dates)
 )
 SELECT (SELECT count(*) FROM target_dates)::integer AS dates, (SELECT count(*) FROM tickets_off)::integer AS tickets,
-    (SELECT count(*) FROM refunds_owed)::integer AS refunds, COALESCE((SELECT sum(amount_kobo) FROM refunds_owed), 0)::bigint AS refund_kobo
+    (SELECT count(*) FROM refunds_owed)::integer AS refunds, COALESCE((SELECT sum(amount_kobo) FROM refunds_owed), 0)::bigint AS refund_kobo,
+    -- Paystack keeps its fee on a refunded payment; the organizer bears it.
+    COALESCE((SELECT sum(o.processor_fee_kobo) FROM refunds_owed r JOIN orders o ON o.id = r.order_id), 0)::bigint AS cost_kobo
 `
 
 type CancelDatesParams struct {
@@ -198,6 +255,7 @@ type CancelDatesRow struct {
 	Tickets    int32
 	Refunds    int32
 	RefundKobo int64
+	CostKobo   int64
 }
 
 // Calls off dates (one, or every one still to come when the whole event is
@@ -218,6 +276,7 @@ func (q *Queries) CancelDates(ctx context.Context, arg CancelDatesParams) (Cance
 		&i.Tickets,
 		&i.Refunds,
 		&i.RefundKobo,
+		&i.CostKobo,
 	)
 	return i, err
 }
@@ -244,8 +303,44 @@ func (q *Queries) CancelOrder(ctx context.Context, arg CancelOrderParams) (int32
 	return cancelled, err
 }
 
+const cancellationPreview = `-- name: CancellationPreview :one
+SELECT count(o.id)::integer AS orders, COALESCE(sum(o.total_kobo), 0)::bigint AS refund_kobo,
+    COALESCE(sum(o.processor_fee_kobo), 0)::bigint AS cost_kobo,
+    (SELECT count(*) FROM tickets k JOIN event_occurrences d2 ON d2.id = k.date_id
+     WHERE d2.event_id = $1::uuid AND k.status = 'valid' AND d2.status = 'scheduled'
+       AND (d2.id = $2::uuid OR ($2::uuid IS NULL AND d2.ends_at > now())))::integer AS tickets
+FROM orders o JOIN event_occurrences d ON d.id = o.date_id
+WHERE d.event_id = $1::uuid AND d.status = 'scheduled' AND o.status = 'paid' AND o.total_kobo > 0
+  AND (d.id = $2::uuid OR ($2::uuid IS NULL AND d.ends_at > now()))
+`
+
+type CancellationPreviewParams struct {
+	EventID string
+	DateID  *string
+}
+
+type CancellationPreviewRow struct {
+	Orders     int32
+	RefundKobo int64
+	CostKobo   int64
+	Tickets    int32
+}
+
+// What calling off dates would refund and cost, before the organizer does it.
+func (q *Queries) CancellationPreview(ctx context.Context, arg CancellationPreviewParams) (CancellationPreviewRow, error) {
+	row := q.db.QueryRow(ctx, cancellationPreview, arg.EventID, arg.DateID)
+	var i CancellationPreviewRow
+	err := row.Scan(
+		&i.Orders,
+		&i.RefundKobo,
+		&i.CostKobo,
+		&i.Tickets,
+	)
+	return i, err
+}
+
 const checkoutContext = `-- name: CheckoutContext :one
-SELECT e.id AS event_id, e.status AS event_status, e.organizer_id, e.name AS event_name, e.fee_mode, e.platform_fee_bps, e.currency,
+SELECT e.id AS event_id, e.status AS event_status, e.organizer_id, e.name AS event_name, e.fee_mode, e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency,
     d.id AS date_id, d.starts_at, d.ends_at, d.status AS date_status,
     t.id AS tier_id, t.name AS tier_name, t.price_kobo, t.quantity, t.available_from, t.available_until,
     u.email AS buyer_email, u.full_name AS buyer_name,
@@ -277,37 +372,38 @@ type CheckoutContextParams struct {
 }
 
 type CheckoutContextRow struct {
-	EventID          string
-	EventStatus      string
-	OrganizerID      string
-	EventName        string
-	FeeMode          string
-	PlatformFeeBps   int32
-	Currency         string
-	DateID           string
-	StartsAt         time.Time
-	EndsAt           time.Time
-	DateStatus       string
-	TierID           string
-	TierName         string
-	PriceKobo        int64
-	Quantity         int32
-	AvailableFrom    *time.Time
-	AvailableUntil   *time.Time
-	BuyerEmail       string
-	BuyerName        string
-	ExistingOrderID  string
-	PromoID          *string
-	DiscountType     *string
-	DiscountValue    *int64
-	AppliesTo        *string
-	MaxUses          *int32
-	PromoUses        *int32
-	PerUserLimit     *int16
-	PromoEndsAt      *time.Time
-	PromoActive      *bool
-	PromoUsesByBuyer int32
-	AddOns           []byte
+	EventID             string
+	EventStatus         string
+	OrganizerID         string
+	EventName           string
+	FeeMode             string
+	PlatformFeeBps      int32
+	PlatformFeeFlatKobo int64
+	Currency            string
+	DateID              string
+	StartsAt            time.Time
+	EndsAt              time.Time
+	DateStatus          string
+	TierID              string
+	TierName            string
+	PriceKobo           int64
+	Quantity            int32
+	AvailableFrom       *time.Time
+	AvailableUntil      *time.Time
+	BuyerEmail          string
+	BuyerName           string
+	ExistingOrderID     string
+	PromoID             *string
+	DiscountType        *string
+	DiscountValue       *int64
+	AppliesTo           *string
+	MaxUses             *int32
+	PromoUses           *int32
+	PerUserLimit        *int16
+	PromoEndsAt         *time.Time
+	PromoActive         *bool
+	PromoUsesByBuyer    int32
+	AddOns              []byte
 }
 
 // Everything checkout needs to price and allow a purchase, in one read:
@@ -332,6 +428,7 @@ func (q *Queries) CheckoutContext(ctx context.Context, arg CheckoutContextParams
 		&i.EventName,
 		&i.FeeMode,
 		&i.PlatformFeeBps,
+		&i.PlatformFeeFlatKobo,
 		&i.Currency,
 		&i.DateID,
 		&i.StartsAt,
@@ -461,7 +558,7 @@ func (q *Queries) ClaimRefunds(ctx context.Context) ([]ClaimRefundsRow, error) {
 
 const completePaidOrder = `-- name: CompletePaidOrder :one
 WITH target AS (
-    SELECT o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at FROM orders o JOIN event_occurrences d ON d.id = o.date_id AND d.status = 'scheduled'
+    SELECT o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at, o.vera_fee_kobo, o.processor_fee_kobo, o.settled_at, o.listing_id FROM orders o JOIN event_occurrences d ON d.id = o.date_id AND d.status = 'scheduled'
     WHERE o.id = $1::uuid AND o.kind = 'purchase' AND o.status IN ('pending', 'expired', 'cancelled')
 ), seat_row AS (
     SELECT ts.sold, ts.held, tt.quantity AS capacity FROM tier_sales ts
@@ -497,7 +594,7 @@ WITH target AS (
     UPDATE orders o SET status = 'paid', paid_at = $2::timestamptz, updated_at = now()
     FROM target t
     WHERE o.id = t.id AND (SELECT go FROM ok) AND EXISTS (SELECT 1 FROM seats)
-    RETURNING o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at
+    RETURNING o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at, o.vera_fee_kobo, o.processor_fee_kobo, o.settled_at, o.listing_id
 ), issued AS (
     INSERT INTO tickets (code, order_id, event_id, date_id, tier_id, buyer_id, holder_id, attendee_name,
         unit_base_kobo, unit_fee_kobo, unit_discount_kobo, unit_total_kobo)
@@ -534,9 +631,70 @@ func (q *Queries) CompletePaidOrder(ctx context.Context, arg CompletePaidOrderPa
 	return i, err
 }
 
+const completeResale = `-- name: CompleteResale :one
+WITH target AS (
+    SELECT o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at, o.vera_fee_kobo, o.processor_fee_kobo, o.settled_at, o.listing_id FROM orders o JOIN event_occurrences d ON d.id = o.date_id AND d.status = 'scheduled'
+    WHERE o.id = $1::uuid AND o.kind = 'resale' AND o.status IN ('pending', 'expired', 'cancelled')
+), listing AS (
+    SELECT l.id, l.ticket_id, l.seller_id, l.reserved_bid_id FROM resale_listings l JOIN target t ON l.id = t.listing_id
+    WHERE l.status = 'listed'
+      AND (l.held_by_order = t.id OR l.held_until IS NULL OR l.held_until < now())
+      AND (l.reserved_until IS NULL OR l.reserved_until < now()
+           OR EXISTS (SELECT 1 FROM resale_bids b WHERE b.id = l.reserved_bid_id AND b.bidder_id = t.buyer_id))
+    FOR UPDATE OF l
+), ticket AS (
+    SELECT k.id FROM tickets k JOIN listing l ON k.id = l.ticket_id
+    WHERE k.status = 'valid' AND k.holder_id = l.seller_id
+    FOR UPDATE OF k
+), sold AS (
+    UPDATE resale_listings l SET status = 'sold', sold_at = now(), held_by_order = NULL, held_until = NULL, updated_at = now()
+    FROM listing, ticket WHERE l.id = listing.id
+    RETURNING l.id, l.ticket_id, l.reserved_bid_id
+), moved AS (
+    UPDATE tickets k SET holder_id = t.buyer_id, code = $2::text, barcode_version = k.barcode_version + 1, attendee_name = ''
+    FROM sold s, target t WHERE k.id = s.ticket_id
+    RETURNING k.id
+), bids AS (
+    UPDATE resale_bids b SET status = CASE WHEN b.id = s.reserved_bid_id AND b.bidder_id = t.buyer_id THEN 'paid' ELSE 'lapsed' END,
+        updated_at = now()
+    FROM sold s, target t WHERE b.listing_id = s.id AND b.status IN ('open', 'accepted')
+), offers AS (
+    UPDATE ticket_transfers tr SET status = 'cancelled', responded_at = now()
+    FROM sold s WHERE tr.ticket_id = s.ticket_id AND tr.status = 'pending'
+), paid AS (
+    UPDATE orders o SET status = 'paid', paid_at = $3::timestamptz, updated_at = now()
+    FROM target t WHERE o.id = t.id AND EXISTS (SELECT 1 FROM moved)
+    RETURNING o.id
+)
+SELECT p.id, (SELECT m.id::text FROM moved m)::text AS ticket_id FROM paid p
+`
+
+type CompleteResaleParams struct {
+	OrderID string
+	Code    string
+	PaidAt  time.Time
+}
+
+type CompleteResaleRow struct {
+	ID       string
+	TicketID string
+}
+
+// Money arrived for a resale: the ticket moves to the buyer with a new code
+// and barcode (the seller's copy stops working), the listing is sold, bids
+// close, and any offer to send the ticket is withdrawn. Only if the ticket
+// is still the seller's and unused, and the listing still theirs to sell to
+// this buyer; all or nothing.
+func (q *Queries) CompleteResale(ctx context.Context, arg CompleteResaleParams) (CompleteResaleRow, error) {
+	row := q.db.QueryRow(ctx, completeResale, arg.OrderID, arg.Code, arg.PaidAt)
+	var i CompleteResaleRow
+	err := row.Scan(&i.ID, &i.TicketID)
+	return i, err
+}
+
 const completeUpgrade = `-- name: CompleteUpgrade :one
 WITH target AS (
-    SELECT o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at FROM orders o
+    SELECT o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at, o.vera_fee_kobo, o.processor_fee_kobo, o.settled_at, o.listing_id FROM orders o
     JOIN event_occurrences d ON d.id = o.date_id AND d.status = 'scheduled'
     JOIN tickets k ON k.id = o.upgrade_ticket_id AND k.status = 'valid'
     WHERE o.id = $1::uuid AND o.kind = 'upgrade' AND o.status IN ('pending', 'expired', 'cancelled')
@@ -556,7 +714,7 @@ WITH target AS (
     UPDATE orders o SET status = 'paid', paid_at = $2::timestamptz, updated_at = now()
     FROM target t
     WHERE o.id = t.id AND (SELECT go FROM ok) AND EXISTS (SELECT 1 FROM seat)
-    RETURNING o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at
+    RETURNING o.id, o.buyer_id, o.event_id, o.date_id, o.tier_id, o.quantity, o.status, o.unit_base_kobo, o.unit_fee_kobo, o.unit_total_kobo, o.total_kobo, o.fee_mode, o.platform_fee_bps, o.currency, o.attendee_name, o.payment_reference, o.authorization_url, o.access_code, o.idempotency_key, o.expires_at, o.paid_at, o.created_at, o.updated_at, o.kind, o.upgrade_ticket_id, o.promo_code_id, o.unit_discount_kobo, o.add_ons_kobo, o.receipt_sent_at, o.vera_fee_kobo, o.processor_fee_kobo, o.settled_at, o.listing_id
 ), freed AS (
     UPDATE tier_sales ts SET sold = greatest(ts.sold - 1, 0)
     FROM paid p, tickets k
@@ -640,6 +798,154 @@ func (q *Queries) DeletePromoCode(ctx context.Context, arg DeletePromoCodeParams
 	return result.RowsAffected(), nil
 }
 
+const eventAttendees = `-- name: EventAttendees :many
+SELECT k.code, k.attendee_name, u.full_name AS holder_name, u.handle AS holder_handle, t.name AS tier_name,
+    d.starts_at, k.status, k.used_at
+FROM tickets k
+JOIN users u ON u.id = k.holder_id
+JOIN ticket_tiers t ON t.id = k.tier_id
+JOIN event_occurrences d ON d.id = k.date_id
+WHERE k.event_id = $1::uuid AND k.status IN ('valid', 'used')
+  AND ($2::uuid IS NULL OR k.date_id = $2::uuid)
+ORDER BY d.starts_at, t.sort_order, u.full_name, k.code
+LIMIT 50000
+`
+
+type EventAttendeesParams struct {
+	EventID string
+	DateID  *string
+}
+
+type EventAttendeesRow struct {
+	Code         string
+	AttendeeName string
+	HolderName   string
+	HolderHandle *string
+	TierName     string
+	StartsAt     time.Time
+	Status       string
+	UsedAt       *time.Time
+}
+
+// Everyone holding a ticket, for the organizer's export.
+func (q *Queries) EventAttendees(ctx context.Context, arg EventAttendeesParams) ([]EventAttendeesRow, error) {
+	rows, err := q.db.Query(ctx, eventAttendees, arg.EventID, arg.DateID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EventAttendeesRow
+	for rows.Next() {
+		var i EventAttendeesRow
+		if err := rows.Scan(
+			&i.Code,
+			&i.AttendeeName,
+			&i.HolderName,
+			&i.HolderHandle,
+			&i.TierName,
+			&i.StartsAt,
+			&i.Status,
+			&i.UsedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const eventInsights = `-- name: EventInsights :one
+WITH o AS (
+    SELECT id, buyer_id, event_id, date_id, tier_id, quantity, status, unit_base_kobo, unit_fee_kobo, unit_total_kobo, total_kobo, fee_mode, platform_fee_bps, currency, attendee_name, payment_reference, authorization_url, access_code, idempotency_key, expires_at, paid_at, created_at, updated_at, kind, upgrade_ticket_id, promo_code_id, unit_discount_kobo, add_ons_kobo, receipt_sent_at, vera_fee_kobo, processor_fee_kobo, settled_at, listing_id FROM orders WHERE event_id = $1::uuid AND status IN ('paid', 'refunded')
+      AND ($2::uuid IS NULL OR date_id = $2::uuid)
+), k AS (
+    SELECT id, code, order_id, event_id, date_id, tier_id, buyer_id, holder_id, status, attendee_name, unit_base_kobo, unit_fee_kobo, unit_total_kobo, used_at, used_by, created_at, unit_discount_kobo, barcode_version, updated_at, used_device_id FROM tickets WHERE event_id = $1::uuid AND status IN ('valid', 'used')
+      AND ($2::uuid IS NULL OR date_id = $2::uuid)
+)
+SELECT
+    (SELECT count(*) FROM k)::integer AS tickets_sold,
+    (SELECT count(*) FROM k WHERE status = 'used')::integer AS checked_in,
+    (SELECT count(DISTINCT buyer_id) FROM o WHERE kind <> 'resale' AND status = 'paid')::integer AS buyers,
+    (SELECT COALESCE(sum(total_kobo), 0) FROM o WHERE kind <> 'resale' AND status = 'paid')::bigint AS gross_kobo,
+    (SELECT COALESCE(sum(total_kobo - vera_fee_kobo), 0) FROM o WHERE kind <> 'resale' AND status = 'paid')::bigint AS earnings_kobo,
+    (SELECT COALESCE(sum(add_ons_kobo), 0) FROM o WHERE kind <> 'resale' AND status = 'paid')::bigint AS add_ons_kobo,
+    (SELECT COALESCE(sum(unit_discount_kobo * quantity), 0) FROM o WHERE kind <> 'resale' AND status = 'paid')::bigint AS discounts_kobo,
+    (SELECT COALESCE(sum(total_kobo), 0) FROM o WHERE kind <> 'resale' AND status = 'refunded')::bigint AS refunded_kobo,
+    (SELECT count(*) FROM o WHERE kind = 'resale' AND status = 'paid')::integer AS resales,
+    (SELECT COALESCE(sum(unit_base_kobo), 0) FROM o WHERE kind = 'resale' AND status = 'paid')::bigint AS resale_kobo,
+    (SELECT saved_count FROM events WHERE id = $1::uuid)::integer AS saves,
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('tierId', t.id, 'name', t.name, 'priceKobo', t.price_kobo,
+            'capacity', t.quantity * (SELECT count(*) FROM event_occurrences d WHERE d.event_id = t.event_id AND d.status = 'scheduled'
+                                      AND ($2::uuid IS NULL OR d.id = $2::uuid)),
+            'sold', (SELECT count(*) FROM k WHERE k.tier_id = t.id),
+            'earningsKobo', (SELECT COALESCE(sum(o.total_kobo - o.vera_fee_kobo), 0) FROM o
+                             WHERE o.tier_id = t.id AND o.kind <> 'resale' AND o.status = 'paid')) ORDER BY t.sort_order)
+        FROM ticket_tiers t WHERE t.event_id = $1::uuid), '[]')::jsonb AS tiers,
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('dateId', d.id, 'startsAt', d.starts_at, 'status', d.status,
+            'sold', (SELECT count(*) FROM k WHERE k.date_id = d.id),
+            'checkedIn', (SELECT count(*) FROM k WHERE k.date_id = d.id AND k.status = 'used')) ORDER BY d.starts_at)
+        FROM event_occurrences d WHERE d.event_id = $1::uuid
+          AND ($2::uuid IS NULL OR d.id = $2::uuid)
+          AND EXISTS (SELECT 1 FROM k WHERE k.date_id = d.id)), '[]')::jsonb AS dates,
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('day', day, 'tickets', tickets, 'earningsKobo', earnings) ORDER BY day)
+        FROM (SELECT (o.paid_at AT TIME ZONE 'Africa/Lagos')::date AS day, sum(o.quantity) AS tickets,
+                     sum(o.total_kobo - o.vera_fee_kobo) AS earnings
+              FROM o WHERE o.kind = 'purchase' AND o.status = 'paid' AND o.paid_at > now() - interval '90 days'
+              GROUP BY 1) days), '[]')::jsonb AS by_day
+`
+
+type EventInsightsParams struct {
+	EventID string
+	DateID  *string
+}
+
+type EventInsightsRow struct {
+	TicketsSold   int32
+	CheckedIn     int32
+	Buyers        int32
+	GrossKobo     int64
+	EarningsKobo  int64
+	AddOnsKobo    int64
+	DiscountsKobo int64
+	RefundedKobo  int64
+	Resales       int32
+	ResaleKobo    int64
+	Saves         int32
+	Tiers         []byte
+	Dates         []byte
+	ByDay         []byte
+}
+
+// An event's numbers in one read: tickets, money, check-ins, resale, and
+// breakdowns by tier, by date and by day of sale (in Lagos time).
+func (q *Queries) EventInsights(ctx context.Context, arg EventInsightsParams) (EventInsightsRow, error) {
+	row := q.db.QueryRow(ctx, eventInsights, arg.EventID, arg.DateID)
+	var i EventInsightsRow
+	err := row.Scan(
+		&i.TicketsSold,
+		&i.CheckedIn,
+		&i.Buyers,
+		&i.GrossKobo,
+		&i.EarningsKobo,
+		&i.AddOnsKobo,
+		&i.DiscountsKobo,
+		&i.RefundedKobo,
+		&i.Resales,
+		&i.ResaleKobo,
+		&i.Saves,
+		&i.Tiers,
+		&i.Dates,
+		&i.ByDay,
+	)
+	return i, err
+}
+
 const eventOwner = `-- name: EventOwner :one
 SELECT organizer_id, status, fee_mode, platform_fee_bps FROM events WHERE id = $1
 `
@@ -661,6 +967,96 @@ func (q *Queries) EventOwner(ctx context.Context, id string) (EventOwnerRow, err
 		&i.PlatformFeeBps,
 	)
 	return i, err
+}
+
+const eventSales = `-- name: EventSales :many
+
+SELECT o.id, o.kind, o.status, o.quantity, o.total_kobo, o.vera_fee_kobo, o.add_ons_kobo, o.unit_discount_kobo,
+    COALESCE(o.paid_at, o.created_at)::timestamptz AS sold_at, o.date_id, d.starts_at, t.name AS tier_name,
+    u.full_name AS buyer_name, u.handle AS buyer_handle, COALESCE(p.code::text, '')::text AS promo_code
+FROM orders o
+JOIN users u ON u.id = o.buyer_id
+JOIN event_occurrences d ON d.id = o.date_id
+JOIN ticket_tiers t ON t.id = o.tier_id
+LEFT JOIN promo_codes p ON p.id = o.promo_code_id
+WHERE o.event_id = $1::uuid AND o.status IN ('paid', 'refunded', 'refund_due')
+  AND ($2::uuid IS NULL OR o.date_id = $2::uuid)
+  AND ($3::timestamptz IS NULL
+       OR (COALESCE(o.paid_at, o.created_at), o.id) < ($3::timestamptz, $4::uuid))
+ORDER BY COALESCE(o.paid_at, o.created_at) DESC, o.id DESC
+LIMIT $5::integer
+`
+
+type EventSalesParams struct {
+	EventID  string
+	DateID   *string
+	BeforeAt *time.Time
+	BeforeID *string
+	Max      int32
+}
+
+type EventSalesRow struct {
+	ID               string
+	Kind             string
+	Status           string
+	Quantity         int16
+	TotalKobo        int64
+	VeraFeeKobo      int64
+	AddOnsKobo       int64
+	UnitDiscountKobo int64
+	SoldAt           time.Time
+	DateID           string
+	StartsAt         time.Time
+	TierName         string
+	BuyerName        string
+	BuyerHandle      *string
+	PromoCode        string
+}
+
+// ---- the organizer's numbers ----
+// An event's sales, newest first: who bought what, what it came to and the
+// organizer's share. Resales are listed (the seller, not the organizer,
+// was paid for those).
+func (q *Queries) EventSales(ctx context.Context, arg EventSalesParams) ([]EventSalesRow, error) {
+	rows, err := q.db.Query(ctx, eventSales,
+		arg.EventID,
+		arg.DateID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.Max,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EventSalesRow
+	for rows.Next() {
+		var i EventSalesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Status,
+			&i.Quantity,
+			&i.TotalKobo,
+			&i.VeraFeeKobo,
+			&i.AddOnsKobo,
+			&i.UnitDiscountKobo,
+			&i.SoldAt,
+			&i.DateID,
+			&i.StartsAt,
+			&i.TierName,
+			&i.BuyerName,
+			&i.BuyerHandle,
+			&i.PromoCode,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const expireOrders = `-- name: ExpireOrders :one
@@ -685,7 +1081,11 @@ SELECT o.id, o.status, o.kind, o.upgrade_ticket_id, o.quantity, o.unit_base_kobo
     o.unit_total_kobo, o.add_ons_kobo, o.total_kobo, o.currency,
     o.payment_reference, o.authorization_url, o.access_code, o.expires_at, o.paid_at, o.created_at,
     o.event_id, o.date_id, o.tier_id, e.name AS event_name, t.name AS tier_name, d.starts_at, d.ends_at,
-    ARRAY(SELECT k.id::text FROM tickets k WHERE k.order_id = o.id ORDER BY k.created_at, k.code)::text[] AS ticket_ids,
+    -- A resale's ticket was issued to its first buyer; it's found through the listing.
+    ARRAY(SELECT k.id::text FROM tickets k
+          WHERE (o.kind <> 'resale' AND k.order_id = o.id)
+             OR (o.kind = 'resale' AND o.status = 'paid' AND k.id = (SELECT rl.ticket_id FROM resale_listings rl WHERE rl.id = o.listing_id))
+          ORDER BY k.created_at, k.code)::text[] AS ticket_ids,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('variantId', a.variant_id, 'addOnId', a.add_on_id, 'name', ad.name,
         'variant', v.name, 'quantity', a.quantity, 'redeemed', a.redeemed,
         'unitPrice', jsonb_build_object('baseKobo', a.unit_base_kobo, 'feeKobo', a.unit_fee_kobo,
@@ -890,6 +1290,22 @@ func (q *Queries) JoinWaitlist(ctx context.Context, arg JoinWaitlistParams) (Joi
 	return i, err
 }
 
+const lapseResaleReservations = `-- name: LapseResaleReservations :exec
+WITH due AS (
+    UPDATE resale_listings l SET reserved_bid_id = NULL, reserved_until = NULL, updated_at = now()
+    WHERE l.status = 'listed' AND l.reserved_until < now()
+    RETURNING l.id
+)
+UPDATE resale_bids b SET status = 'lapsed', updated_at = now()
+FROM due WHERE b.listing_id = due.id AND b.status = 'accepted'
+`
+
+// Accepted bids nobody paid for in time lapse; the ticket is back on sale.
+func (q *Queries) LapseResaleReservations(ctx context.Context) error {
+	_, err := q.db.Exec(ctx, lapseResaleReservations)
+	return err
+}
+
 const leaveWaitlist = `-- name: LeaveWaitlist :exec
 DELETE FROM waitlist_entries WHERE date_id = $1 AND user_id = $2
 `
@@ -902,6 +1318,46 @@ type LeaveWaitlistParams struct {
 func (q *Queries) LeaveWaitlist(ctx context.Context, arg LeaveWaitlistParams) error {
 	_, err := q.db.Exec(ctx, leaveWaitlist, arg.DateID, arg.UserID)
 	return err
+}
+
+const listForResale = `-- name: ListForResale :one
+WITH ticket AS (
+    SELECT k.id, k.event_id, k.date_id, k.tier_id FROM tickets k
+    JOIN events e ON e.id = k.event_id AND e.resale_enabled AND e.status = 'published'
+    JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+    WHERE k.id = $1::uuid AND k.holder_id = $2::uuid AND k.status = 'valid'
+      AND $3::bigint <= (k.unit_base_kobo - k.unit_discount_kobo) * (100 + e.resale_max_markup_pct) / 100
+      AND NOT EXISTS (SELECT 1 FROM ticket_transfers tr WHERE tr.ticket_id = k.id AND tr.status = 'pending' AND tr.expires_at > now())
+), repriced AS (
+    UPDATE resale_listings l SET price_kobo = $3::bigint, updated_at = now()
+    FROM ticket t
+    WHERE l.ticket_id = t.id AND l.status = 'listed'
+      AND (l.held_until IS NULL OR l.held_until < now()) AND (l.reserved_until IS NULL OR l.reserved_until < now())
+    RETURNING l.id
+), listed AS (
+    INSERT INTO resale_listings (ticket_id, seller_id, event_id, date_id, tier_id, price_kobo)
+    SELECT t.id, $2::uuid, t.event_id, t.date_id, t.tier_id, $3::bigint FROM ticket t
+    WHERE NOT EXISTS (SELECT 1 FROM resale_listings l WHERE l.ticket_id = t.id AND l.status = 'listed')
+    ON CONFLICT DO NOTHING
+    RETURNING id
+)
+SELECT COALESCE((SELECT id::text FROM repriced), (SELECT id::text FROM listed), '')::text AS listing_id
+`
+
+type ListForResaleParams struct {
+	TicketID  string
+	SellerID  string
+	PriceKobo int64
+}
+
+// Puts a ticket up, or changes its price if it's up and nobody is paying
+// for it or holding an accepted bid. The rules are checked again here, so
+// two requests at once can't get round them.
+func (q *Queries) ListForResale(ctx context.Context, arg ListForResaleParams) (string, error) {
+	row := q.db.QueryRow(ctx, listForResale, arg.TicketID, arg.SellerID, arg.PriceKobo)
+	var listing_id string
+	err := row.Scan(&listing_id)
+	return listing_id, err
 }
 
 const listPromoCodes = `-- name: ListPromoCodes :many
@@ -961,7 +1417,7 @@ func (q *Queries) ListPromoCodes(ctx context.Context, eventID string) ([]ListPro
 }
 
 const lockOrderByReference = `-- name: LockOrderByReference :one
-SELECT id, buyer_id, event_id, date_id, tier_id, quantity, status, unit_base_kobo, unit_fee_kobo, unit_total_kobo, total_kobo, fee_mode, platform_fee_bps, currency, attendee_name, payment_reference, authorization_url, access_code, idempotency_key, expires_at, paid_at, created_at, updated_at, kind, upgrade_ticket_id, promo_code_id, unit_discount_kobo, add_ons_kobo, receipt_sent_at FROM orders WHERE payment_reference = $1 FOR UPDATE
+SELECT id, buyer_id, event_id, date_id, tier_id, quantity, status, unit_base_kobo, unit_fee_kobo, unit_total_kobo, total_kobo, fee_mode, platform_fee_bps, currency, attendee_name, payment_reference, authorization_url, access_code, idempotency_key, expires_at, paid_at, created_at, updated_at, kind, upgrade_ticket_id, promo_code_id, unit_discount_kobo, add_ons_kobo, receipt_sent_at, vera_fee_kobo, processor_fee_kobo, settled_at, listing_id FROM orders WHERE payment_reference = $1 FOR UPDATE
 `
 
 func (q *Queries) LockOrderByReference(ctx context.Context, paymentReference *string) (Order, error) {
@@ -997,23 +1453,33 @@ func (q *Queries) LockOrderByReference(ctx context.Context, paymentReference *st
 		&i.UnitDiscountKobo,
 		&i.AddOnsKobo,
 		&i.ReceiptSentAt,
+		&i.VeraFeeKobo,
+		&i.ProcessorFeeKobo,
+		&i.SettledAt,
+		&i.ListingID,
 	)
 	return i, err
 }
 
 const markRefundDue = `-- name: MarkRefundDue :exec
 WITH marked AS (
-    UPDATE orders o SET status = 'refund_due', updated_at = now()
-    WHERE o.id = $1 AND o.status <> 'refund_due'
+    UPDATE orders o SET status = 'refund_due', processor_fee_kobo = $1::bigint, updated_at = now()
+    WHERE o.id = $2 AND o.status <> 'refund_due'
     RETURNING o.id, (SELECT p.status FROM orders p WHERE p.id = o.id) AS was
 )
 SELECT release_order_holds(m.id) FROM marked m WHERE m.was = 'pending'
 `
 
+type MarkRefundDueParams struct {
+	ProcessorFeeKobo int64
+	OrderID          string
+}
+
 // Money came in that can't become tickets: the order is marked for a
-// refund, and if it was still holding anything, that goes back on sale.
-func (q *Queries) MarkRefundDue(ctx context.Context, orderID string) error {
-	_, err := q.db.Exec(ctx, markRefundDue, orderID)
+// refund (with what Paystack kept, which Vera bears), and if it was still
+// holding anything, that goes back on sale.
+func (q *Queries) MarkRefundDue(ctx context.Context, arg MarkRefundDueParams) error {
+	_, err := q.db.Exec(ctx, markRefundDue, arg.ProcessorFeeKobo, arg.OrderID)
 	return err
 }
 
@@ -1115,6 +1581,45 @@ func (q *Queries) MyTickets(ctx context.Context, arg MyTicketsParams) ([]MyTicke
 	return items, nil
 }
 
+const placeBid = `-- name: PlaceBid :one
+WITH listing AS (
+    SELECT l.id, l.price_kobo FROM resale_listings l
+    JOIN events e ON e.id = l.event_id AND e.resale_enabled AND e.resale_allow_bids
+    JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+    WHERE l.id = $1::uuid AND l.status = 'listed' AND l.seller_id <> $2::uuid
+      AND $3::bigint < l.price_kobo
+      AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = l.seller_id AND b.blocked_id = $2::uuid)
+                                              OR (b.blocker_id = $2::uuid AND b.blocked_id = l.seller_id))
+), bid AS (
+    INSERT INTO resale_bids (listing_id, bidder_id, amount_kobo)
+    SELECT l.id, $2::uuid, $3::bigint FROM listing l
+    ON CONFLICT (listing_id, bidder_id) WHERE status IN ('open', 'accepted')
+    DO UPDATE SET amount_kobo = excluded.amount_kobo, updated_at = now() WHERE resale_bids.status = 'open'
+    RETURNING id
+)
+SELECT EXISTS (SELECT 1 FROM listing) AS listing_ok, COALESCE((SELECT id::text FROM bid), '')::text AS bid_id
+`
+
+type PlaceBidParams struct {
+	ListingID  string
+	BidderID   string
+	AmountKobo int64
+}
+
+type PlaceBidRow struct {
+	ListingOk bool
+	BidID     string
+}
+
+// Offers less than the asking price for a listed ticket. A second bid on
+// the same listing replaces the first while it's still open.
+func (q *Queries) PlaceBid(ctx context.Context, arg PlaceBidParams) (PlaceBidRow, error) {
+	row := q.db.QueryRow(ctx, placeBid, arg.ListingID, arg.BidderID, arg.AmountKobo)
+	var i PlaceBidRow
+	err := row.Scan(&i.ListingOk, &i.BidID)
+	return i, err
+}
+
 const placeOrder = `-- name: PlaceOrder :one
 WITH reserved AS (
     INSERT INTO tier_sales (occurrence_id, tier_id, sold, held)
@@ -1152,20 +1657,20 @@ WITH reserved AS (
 ), created AS (
     INSERT INTO orders (
         buyer_id, event_id, date_id, tier_id, quantity, status, kind, upgrade_ticket_id, unit_base_kobo, unit_fee_kobo,
-        unit_discount_kobo, unit_total_kobo, add_ons_kobo, total_kobo, fee_mode, platform_fee_bps, currency, attendee_name,
+        unit_discount_kobo, unit_total_kobo, add_ons_kobo, total_kobo, vera_fee_kobo, fee_mode, platform_fee_bps, currency, attendee_name,
         payment_reference, idempotency_key, promo_code_id, expires_at, paid_at)
     SELECT $7::uuid, $8::uuid, $2::uuid, $5::uuid,
         $4::smallint, CASE WHEN $3::boolean THEN 'paid' ELSE 'pending' END,
         $9::text, $10::uuid,
         $11::bigint, $12::bigint, $13::bigint,
-        $14::bigint, $15::bigint, $16::bigint,
-        $17::text, $18::integer, $19::text, $20::text,
-        $21::text, $22::text, $1::uuid,
-        $23::timestamptz, CASE WHEN $3::boolean THEN now() END
+        $14::bigint, $15::bigint, $16::bigint, $17::bigint,
+        $18::text, $19::integer, $20::text, $21::text,
+        $22::text, $23::text, $1::uuid,
+        $24::timestamptz, CASE WHEN $3::boolean THEN now() END
     WHERE EXISTS (SELECT 1 FROM reserved)
       AND (SELECT count(*) FROM addons_reserved) = (SELECT count(*) FROM addon_input)
       AND ($1::uuid IS NULL OR EXISTS (SELECT 1 FROM promo_used))
-    RETURNING id, buyer_id, event_id, date_id, tier_id, quantity, status, unit_base_kobo, unit_fee_kobo, unit_total_kobo, total_kobo, fee_mode, platform_fee_bps, currency, attendee_name, payment_reference, authorization_url, access_code, idempotency_key, expires_at, paid_at, created_at, updated_at, kind, upgrade_ticket_id, promo_code_id, unit_discount_kobo, add_ons_kobo, receipt_sent_at
+    RETURNING id, buyer_id, event_id, date_id, tier_id, quantity, status, unit_base_kobo, unit_fee_kobo, unit_total_kobo, total_kobo, fee_mode, platform_fee_bps, currency, attendee_name, payment_reference, authorization_url, access_code, idempotency_key, expires_at, paid_at, created_at, updated_at, kind, upgrade_ticket_id, promo_code_id, unit_discount_kobo, add_ons_kobo, receipt_sent_at, vera_fee_kobo, processor_fee_kobo, settled_at, listing_id
 ), lines AS (
     INSERT INTO order_add_ons (order_id, variant_id, add_on_id, quantity, unit_base_kobo, unit_fee_kobo, unit_discount_kobo, unit_total_kobo)
     SELECT c.id, ai.variant_id, ai.add_on_id, ai.quantity, ai.unit_base_kobo, ai.unit_fee_kobo, ai.unit_discount_kobo, ai.unit_total_kobo
@@ -1175,13 +1680,13 @@ WITH reserved AS (
         unit_base_kobo, unit_fee_kobo, unit_discount_kobo, unit_total_kobo)
     SELECT code, c.id, c.event_id, c.date_id, c.tier_id, c.buyer_id, c.buyer_id, c.attendee_name,
         c.unit_base_kobo, c.unit_fee_kobo, c.unit_discount_kobo, c.unit_total_kobo
-    FROM created c, unnest($24::text[]) AS code
+    FROM created c, unnest($25::text[]) AS code
     RETURNING id
 ), audited AS (
     -- Audited in the same statement, so the seat row's lock is held for one
     -- statement and not across extra round trips.
     INSERT INTO audit_log (actor_id, action, subject_type, subject_id, ip, request_id, metadata)
-    SELECT c.buyer_id, 'tickets.issued', 'order', c.id::text, $25::inet, NULLIF($26::text, ''),
+    SELECT c.buyer_id, 'tickets.issued', 'order', c.id::text, $26::inet, NULLIF($27::text, ''),
         jsonb_build_object('quantity', c.quantity, 'totalKobo', c.total_kobo)
     FROM created c WHERE $3::boolean
 )
@@ -1211,6 +1716,7 @@ type PlaceOrderParams struct {
 	UnitTotalKobo    int64
 	AddOnsKobo       int64
 	TotalKobo        int64
+	VeraFeeKobo      int64
 	FeeMode          string
 	PlatformFeeBps   int32
 	Currency         string
@@ -1259,6 +1765,7 @@ func (q *Queries) PlaceOrder(ctx context.Context, arg PlaceOrderParams) (PlaceOr
 		arg.UnitTotalKobo,
 		arg.AddOnsKobo,
 		arg.TotalKobo,
+		arg.VeraFeeKobo,
 		arg.FeeMode,
 		arg.PlatformFeeBps,
 		arg.Currency,
@@ -1282,11 +1789,123 @@ func (q *Queries) PlaceOrder(ctx context.Context, arg PlaceOrderParams) (PlaceOr
 	return i, err
 }
 
+const placeResaleOrder = `-- name: PlaceResaleOrder :one
+WITH held AS (
+    UPDATE resale_listings l SET held_by_order = $1::uuid, held_until = $9::timestamptz, updated_at = now()
+    WHERE l.id = $10::uuid AND l.status = 'listed' AND l.seller_id <> $2::uuid
+      AND (l.held_until IS NULL OR l.held_until < now())
+      AND (l.reserved_until IS NULL OR l.reserved_until < now()
+           OR EXISTS (SELECT 1 FROM resale_bids b WHERE b.id = l.reserved_bid_id AND b.bidder_id = $2::uuid))
+    RETURNING l.id, l.event_id, l.date_id, l.tier_id
+)
+INSERT INTO orders (id, buyer_id, event_id, date_id, tier_id, quantity, status, kind, listing_id, unit_base_kobo, unit_fee_kobo,
+    unit_total_kobo, total_kobo, vera_fee_kobo, fee_mode, platform_fee_bps, currency, payment_reference, idempotency_key, expires_at)
+SELECT $1::uuid, $2::uuid, h.event_id, h.date_id, h.tier_id, 1, 'pending', 'resale', h.id,
+    $3::bigint, $4::bigint, $3::bigint + $4::bigint,
+    $3::bigint + $4::bigint, $4::bigint, 'passed_on',
+    $5::integer, $6::text, $7::text,
+    $8::text, $9::timestamptz
+FROM held h
+RETURNING id, created_at
+`
+
+type PlaceResaleOrderParams struct {
+	OrderID          string
+	BuyerID          string
+	PriceKobo        int64
+	FeeKobo          int64
+	PlatformFeeBps   int32
+	Currency         string
+	PaymentReference string
+	IdempotencyKey   *string
+	ExpiresAt        time.Time
+	ListingID        string
+}
+
+type PlaceResaleOrderRow struct {
+	ID        string
+	CreatedAt time.Time
+}
+
+// Starts paying for a listed ticket: the listing is held for this checkout
+// (so two buyers can't pay for one ticket) and the order made, together.
+func (q *Queries) PlaceResaleOrder(ctx context.Context, arg PlaceResaleOrderParams) (PlaceResaleOrderRow, error) {
+	row := q.db.QueryRow(ctx, placeResaleOrder,
+		arg.OrderID,
+		arg.BuyerID,
+		arg.PriceKobo,
+		arg.FeeKobo,
+		arg.PlatformFeeBps,
+		arg.Currency,
+		arg.PaymentReference,
+		arg.IdempotencyKey,
+		arg.ExpiresAt,
+		arg.ListingID,
+	)
+	var i PlaceResaleOrderRow
+	err := row.Scan(&i.ID, &i.CreatedAt)
+	return i, err
+}
+
+const postSale = `-- name: PostSale :exec
+WITH recorded AS (
+    INSERT INTO payment_events (source, event_type, reference, status, amount_kobo, currency, outcome)
+    VALUES ($1::text, $2::text, $3::text, $4::text,
+        $5::bigint, $6::text, 'issued')
+), o AS (
+    UPDATE orders SET processor_fee_kobo = $7::bigint
+    WHERE id = $8::uuid AND status = 'paid' AND total_kobo > 0
+      AND NOT EXISTS (SELECT 1 FROM ledger_entries l WHERE l.order_id = $8::uuid)
+    RETURNING id, kind, listing_id, event_id, date_id, total_kobo, vera_fee_kobo, processor_fee_kobo, currency
+), payee AS (
+    SELECT COALESCE((SELECT rl.seller_id FROM resale_listings rl WHERE rl.id = o.listing_id), ev.organizer_id) AS user_id
+    FROM o JOIN events ev ON ev.id = o.event_id
+), txn AS (SELECT gen_random_uuid() AS id)
+INSERT INTO ledger_entries (txn_id, from_account, from_user, to_account, to_user, amount_kobo, currency, kind, event_id, date_id, order_id, listing_id)
+SELECT txn.id, x.from_account, NULL, x.to_account, x.to_user, x.amount, o.currency, x.kind, o.event_id, o.date_id, o.id, o.listing_id
+FROM o, payee, txn, LATERAL (VALUES
+    ('outside', 'pending', payee.user_id, o.total_kobo - o.vera_fee_kobo, CASE WHEN o.kind = 'resale' THEN 'resale' ELSE 'sale' END),
+    ('outside', 'vera', NULL::uuid, o.vera_fee_kobo, 'fee'),
+    ('vera', 'paystack_fees', NULL::uuid, o.processor_fee_kobo, 'processor_fee')
+) AS x(from_account, to_account, to_user, amount, kind)
+WHERE x.amount > 0
+`
+
+type PostSaleParams struct {
+	Source           string
+	EventType        string
+	Reference        string
+	Status           string
+	AmountKobo       *int64
+	Currency         *string
+	ProcessorFeeKobo int64
+	OrderID          string
+}
+
+// Writes a paid order into the wallet: the organizer's share waits as
+// pending until the date is over, Vera takes its fee, and what Paystack
+// kept for processing comes out of Vera's fee. Free orders move no money.
+// A resale pays the seller (their asking price) instead of the organizer.
+// The Paystack call that confirmed it is recorded in the same statement.
+func (q *Queries) PostSale(ctx context.Context, arg PostSaleParams) error {
+	_, err := q.db.Exec(ctx, postSale,
+		arg.Source,
+		arg.EventType,
+		arg.Reference,
+		arg.Status,
+		arg.AmountKobo,
+		arg.Currency,
+		arg.ProcessorFeeKobo,
+		arg.OrderID,
+	)
+	return err
+}
+
 const promoPreview = `-- name: PromoPreview :one
 SELECT p.id, p.discount_type, p.discount_value, p.applies_to, p.max_uses, p.uses, p.per_user_limit, p.ends_at, p.active,
     (SELECT count(*) FROM orders o WHERE o.promo_code_id = p.id AND o.buyer_id = $1::uuid
         AND o.status IN ('pending', 'paid'))::integer AS uses_by_buyer,
-    e.fee_mode, e.platform_fee_bps,
+    e.fee_mode, e.platform_fee_bps, e.platform_fee_flat_kobo,
     -- -1 when no tier was named (or it isn't this event's).
     COALESCE((SELECT t.price_kobo FROM ticket_tiers t WHERE t.id = $2::uuid AND t.event_id = p.event_id), -1)::bigint AS tier_price_kobo
 FROM promo_codes p JOIN events e ON e.id = p.event_id
@@ -1301,19 +1920,20 @@ type PromoPreviewParams struct {
 }
 
 type PromoPreviewRow struct {
-	ID             string
-	DiscountType   string
-	DiscountValue  int64
-	AppliesTo      string
-	MaxUses        int32
-	Uses           int32
-	PerUserLimit   int16
-	EndsAt         *time.Time
-	Active         bool
-	UsesByBuyer    int32
-	FeeMode        string
-	PlatformFeeBps int32
-	TierPriceKobo  int64
+	ID                  string
+	DiscountType        string
+	DiscountValue       int64
+	AppliesTo           string
+	MaxUses             int32
+	Uses                int32
+	PerUserLimit        int16
+	EndsAt              *time.Time
+	Active              bool
+	UsesByBuyer         int32
+	FeeMode             string
+	PlatformFeeBps      int32
+	PlatformFeeFlatKobo int64
+	TierPriceKobo       int64
 }
 
 func (q *Queries) PromoPreview(ctx context.Context, arg PromoPreviewParams) (PromoPreviewRow, error) {
@@ -1337,6 +1957,7 @@ func (q *Queries) PromoPreview(ctx context.Context, arg PromoPreviewParams) (Pro
 		&i.UsesByBuyer,
 		&i.FeeMode,
 		&i.PlatformFeeBps,
+		&i.PlatformFeeFlatKobo,
 		&i.TierPriceKobo,
 	)
 	return i, err
@@ -1471,6 +2092,42 @@ func (q *Queries) RefundFailed(ctx context.Context, arg RefundFailedParams) erro
 	return err
 }
 
+const refundOrderMoney = `-- name: RefundOrderMoney :exec
+WITH r AS (
+    SELECT o.id, o.event_id, o.date_id, o.total_kobo, o.vera_fee_kobo, o.processor_fee_kobo, o.currency,
+        o.settled_at IS NOT NULL AS settled, ev.organizer_id,
+        COALESCE((SELECT l.to_user FROM ledger_entries l WHERE l.order_id = o.id AND l.kind IN ('sale', 'resale') LIMIT 1), ev.organizer_id) AS payee,
+        EXISTS (SELECT 1 FROM ledger_entries l WHERE l.order_id = o.id AND l.kind IN ('sale', 'resale')) AS sold,
+        EXISTS (SELECT 1 FROM ledger_entries l WHERE l.order_id = o.id AND (l.kind = 'refund'
+            OR (l.kind = 'processor_fee' AND NOT EXISTS (SELECT 1 FROM ledger_entries s WHERE s.order_id = o.id AND s.kind IN ('sale', 'resale'))))) AS done
+    FROM orders o JOIN events ev ON ev.id = o.event_id
+    WHERE o.id = $1::uuid
+), txn AS (SELECT gen_random_uuid() AS id)
+INSERT INTO ledger_entries (txn_id, from_account, from_user, to_account, to_user, amount_kobo, currency, kind, event_id, date_id, order_id)
+SELECT txn.id, x.from_account, x.from_user, x.to_account, x.to_user, x.amount, r.currency, x.kind, r.event_id, r.date_id, r.id
+FROM r, txn, LATERAL (VALUES
+    (CASE WHEN r.settled THEN 'available' ELSE 'pending' END, r.payee, 'outside', NULL::uuid,
+        CASE WHEN r.sold THEN r.total_kobo - r.vera_fee_kobo ELSE 0 END, 'refund'),
+    ('vera', NULL::uuid, 'outside', NULL::uuid, CASE WHEN r.sold THEN r.vera_fee_kobo ELSE 0 END, 'refund'),
+    (CASE WHEN r.settled THEN 'available' ELSE 'pending' END, r.organizer_id, 'vera', NULL::uuid,
+        CASE WHEN r.sold THEN r.processor_fee_kobo ELSE 0 END, 'cancellation_cost'),
+    ('vera', NULL::uuid, 'paystack_fees', NULL::uuid, CASE WHEN r.sold THEN 0 ELSE r.processor_fee_kobo END, 'processor_fee')
+) AS x(from_account, from_user, to_account, to_user, amount, kind)
+WHERE NOT r.done AND x.amount > 0
+`
+
+// Writes a refund into the wallet when Paystack accepts it. For a paid
+// order the buyer gets everything back: the share of whoever was paid (the
+// organizer, or a reseller; from pending, or from available if it was
+// already settled) and Vera's fee.
+// Paystack keeps its processing fee, so when the organizer called the date
+// off, that cost is charged to them. Money that never became tickets (late
+// or wrong payments) is Vera's to send back and Vera bears the cost.
+func (q *Queries) RefundOrderMoney(ctx context.Context, orderID string) error {
+	_, err := q.db.Exec(ctx, refundOrderMoney, orderID)
+	return err
+}
+
 const refundSubmitted = `-- name: RefundSubmitted :exec
 WITH done AS (
     UPDATE refunds rf SET status = 'submitted', submitted_at = now(), last_error = '' WHERE rf.id = $1::uuid
@@ -1482,6 +2139,260 @@ UPDATE orders o SET status = 'refunded', updated_at = now() FROM done WHERE o.id
 func (q *Queries) RefundSubmitted(ctx context.Context, refundID string) error {
 	_, err := q.db.Exec(ctx, refundSubmitted, refundID)
 	return err
+}
+
+const rejectBid = `-- name: RejectBid :execrows
+UPDATE resale_bids b SET status = 'rejected', updated_at = now()
+FROM resale_listings l
+WHERE b.id = $1::uuid AND b.listing_id = l.id AND l.id = $2::uuid
+  AND l.seller_id = $3::uuid AND b.status = 'open'
+`
+
+type RejectBidParams struct {
+	BidID     string
+	ListingID string
+	SellerID  string
+}
+
+func (q *Queries) RejectBid(ctx context.Context, arg RejectBidParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rejectBid, arg.BidID, arg.ListingID, arg.SellerID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const resaleCheckoutContext = `-- name: ResaleCheckoutContext :one
+SELECT l.id AS listing_id, l.status AS listing_status, l.seller_id, l.price_kobo, l.held_until, l.reserved_until,
+    rb.bidder_id AS reserved_for, rb.amount_kobo AS reserved_amount_kobo,
+    e.id AS event_id, e.name AS event_name, e.status AS event_status, e.resale_enabled,
+    e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency,
+    d.id AS date_id, d.status AS date_status, d.starts_at, d.ends_at,
+    t.id AS tier_id, t.name AS tier_name,
+    u.email AS buyer_email,
+    COALESCE((SELECT o.id::text FROM orders o WHERE o.buyer_id = u.id AND o.idempotency_key = $1::text), '')::text AS existing_order_id
+FROM resale_listings l
+JOIN events e ON e.id = l.event_id
+JOIN event_occurrences d ON d.id = l.date_id
+JOIN ticket_tiers t ON t.id = l.tier_id
+JOIN users u ON u.id = $2::uuid AND u.deleted_at IS NULL
+LEFT JOIN resale_bids rb ON rb.id = l.reserved_bid_id AND l.reserved_until > now()
+WHERE l.id = $3::uuid
+`
+
+type ResaleCheckoutContextParams struct {
+	IdempotencyKey *string
+	BuyerID        string
+	ListingID      string
+}
+
+type ResaleCheckoutContextRow struct {
+	ListingID           string
+	ListingStatus       string
+	SellerID            string
+	PriceKobo           int64
+	HeldUntil           *time.Time
+	ReservedUntil       *time.Time
+	ReservedFor         *string
+	ReservedAmountKobo  *int64
+	EventID             string
+	EventName           string
+	EventStatus         string
+	ResaleEnabled       bool
+	PlatformFeeBps      int32
+	PlatformFeeFlatKobo int64
+	Currency            string
+	DateID              string
+	DateStatus          string
+	StartsAt            time.Time
+	EndsAt              time.Time
+	TierID              string
+	TierName            string
+	BuyerEmail          string
+	ExistingOrderID     string
+}
+
+// Everything needed to sell a listed ticket to a buyer: the listing, its
+// price for this buyer (their accepted bid's, if any), and the fees.
+func (q *Queries) ResaleCheckoutContext(ctx context.Context, arg ResaleCheckoutContextParams) (ResaleCheckoutContextRow, error) {
+	row := q.db.QueryRow(ctx, resaleCheckoutContext, arg.IdempotencyKey, arg.BuyerID, arg.ListingID)
+	var i ResaleCheckoutContextRow
+	err := row.Scan(
+		&i.ListingID,
+		&i.ListingStatus,
+		&i.SellerID,
+		&i.PriceKobo,
+		&i.HeldUntil,
+		&i.ReservedUntil,
+		&i.ReservedFor,
+		&i.ReservedAmountKobo,
+		&i.EventID,
+		&i.EventName,
+		&i.EventStatus,
+		&i.ResaleEnabled,
+		&i.PlatformFeeBps,
+		&i.PlatformFeeFlatKobo,
+		&i.Currency,
+		&i.DateID,
+		&i.DateStatus,
+		&i.StartsAt,
+		&i.EndsAt,
+		&i.TierID,
+		&i.TierName,
+		&i.BuyerEmail,
+		&i.ExistingOrderID,
+	)
+	return i, err
+}
+
+const resaleMarket = `-- name: ResaleMarket :many
+SELECT l.id, l.price_kobo, l.date_id, d.starts_at, d.ends_at, t.name AS tier_name, l.created_at,
+    e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency, e.resale_allow_bids,
+    COALESCE(l.seller_id = $1::uuid, false)::boolean AS mine
+FROM resale_listings l
+JOIN events e ON e.id = l.event_id AND e.status = 'published' AND e.resale_enabled
+JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+JOIN ticket_tiers t ON t.id = l.tier_id
+WHERE l.event_id = $2::uuid AND l.status = 'listed'
+  AND ($3::uuid IS NULL OR l.date_id = $3::uuid)
+  AND (l.held_until IS NULL OR l.held_until < now()) AND (l.reserved_until IS NULL OR l.reserved_until < now())
+ORDER BY l.price_kobo, l.created_at
+LIMIT 100
+`
+
+type ResaleMarketParams struct {
+	ViewerID *string
+	EventID  string
+	DateID   *string
+}
+
+type ResaleMarketRow struct {
+	ID                  string
+	PriceKobo           int64
+	DateID              string
+	StartsAt            time.Time
+	EndsAt              time.Time
+	TierName            string
+	CreatedAt           time.Time
+	PlatformFeeBps      int32
+	PlatformFeeFlatKobo int64
+	Currency            string
+	ResaleAllowBids     bool
+	Mine                bool
+}
+
+// Tickets for sale for an event (or one date), cheapest first. Ones being
+// paid for, or set aside for an accepted bid, aren't shown.
+func (q *Queries) ResaleMarket(ctx context.Context, arg ResaleMarketParams) ([]ResaleMarketRow, error) {
+	rows, err := q.db.Query(ctx, resaleMarket, arg.ViewerID, arg.EventID, arg.DateID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ResaleMarketRow
+	for rows.Next() {
+		var i ResaleMarketRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.PriceKobo,
+			&i.DateID,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.TierName,
+			&i.CreatedAt,
+			&i.PlatformFeeBps,
+			&i.PlatformFeeFlatKobo,
+			&i.Currency,
+			&i.ResaleAllowBids,
+			&i.Mine,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const resaleOptions = `-- name: ResaleOptions :one
+
+SELECT k.id AS ticket_id, k.status AS ticket_status, (k.unit_base_kobo - k.unit_discount_kobo)::bigint AS face_kobo,
+    e.id AS event_id, e.resale_enabled, e.resale_allow_bids, e.resale_max_markup_pct, e.resale_bid_window_hours,
+    e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency,
+    d.id AS date_id, d.status AS date_status, d.ends_at,
+    EXISTS (SELECT 1 FROM ticket_transfers tr WHERE tr.ticket_id = k.id AND tr.status = 'pending' AND tr.expires_at > now()) AS being_sent,
+    l.id AS listing_id, l.price_kobo AS listing_price_kobo, l.reserved_until, l.held_until, l.created_at AS listed_at,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('id', b.id, 'amountKobo', b.amount_kobo, 'status', b.status, 'createdAt', b.created_at)
+                               ORDER BY b.amount_kobo DESC, b.created_at)
+              FROM resale_bids b WHERE b.listing_id = l.id AND b.status IN ('open', 'accepted')), '[]')::jsonb AS bids
+FROM tickets k
+JOIN events e ON e.id = k.event_id
+JOIN event_occurrences d ON d.id = k.date_id
+LEFT JOIN resale_listings l ON l.ticket_id = k.id AND l.status = 'listed'
+WHERE k.id = $1::uuid AND k.holder_id = $2::uuid
+`
+
+type ResaleOptionsParams struct {
+	TicketID string
+	HolderID string
+}
+
+type ResaleOptionsRow struct {
+	TicketID             string
+	TicketStatus         string
+	FaceKobo             int64
+	EventID              string
+	ResaleEnabled        bool
+	ResaleAllowBids      bool
+	ResaleMaxMarkupPct   int32
+	ResaleBidWindowHours int32
+	PlatformFeeBps       int32
+	PlatformFeeFlatKobo  int64
+	Currency             string
+	DateID               string
+	DateStatus           string
+	EndsAt               time.Time
+	BeingSent            bool
+	ListingID            *string
+	ListingPriceKobo     *int64
+	ReservedUntil        *time.Time
+	HeldUntil            *time.Time
+	ListedAt             *time.Time
+	Bids                 []byte
+}
+
+// ---- resale ----
+// A ticket from its holder's side: whether it can be resold, the most it
+// can be listed for, and its listing and bids if it is up.
+func (q *Queries) ResaleOptions(ctx context.Context, arg ResaleOptionsParams) (ResaleOptionsRow, error) {
+	row := q.db.QueryRow(ctx, resaleOptions, arg.TicketID, arg.HolderID)
+	var i ResaleOptionsRow
+	err := row.Scan(
+		&i.TicketID,
+		&i.TicketStatus,
+		&i.FaceKobo,
+		&i.EventID,
+		&i.ResaleEnabled,
+		&i.ResaleAllowBids,
+		&i.ResaleMaxMarkupPct,
+		&i.ResaleBidWindowHours,
+		&i.PlatformFeeBps,
+		&i.PlatformFeeFlatKobo,
+		&i.Currency,
+		&i.DateID,
+		&i.DateStatus,
+		&i.EndsAt,
+		&i.BeingSent,
+		&i.ListingID,
+		&i.ListingPriceKobo,
+		&i.ReservedUntil,
+		&i.HeldUntil,
+		&i.ListedAt,
+		&i.Bids,
+	)
+	return i, err
 }
 
 const respondToTransfer = `-- name: RespondToTransfer :execrows
@@ -1516,6 +2427,8 @@ WITH recipient AS (
 ), ticket AS (
     SELECT k.id, d.ends_at FROM tickets k JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
     WHERE k.id = $4::uuid AND k.holder_id = $3::uuid AND k.status = 'valid' AND d.ends_at > now()
+      -- A ticket up for resale has to come off sale before it can be sent.
+      AND NOT EXISTS (SELECT 1 FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed')
 ), stale AS (
     UPDATE ticket_transfers SET status = 'cancelled', responded_at = now()
     WHERE ticket_id = $4::uuid AND status = 'pending' AND expires_at <= now()
@@ -1617,24 +2530,59 @@ func (q *Queries) SyncAddOns(ctx context.Context, arg SyncAddOnsParams) error {
 	return err
 }
 
+const takeDownListing = `-- name: TakeDownListing :one
+WITH down AS (
+    UPDATE resale_listings l SET status = 'cancelled', updated_at = now()
+    WHERE l.ticket_id = $1::uuid AND l.seller_id = $2::uuid AND l.status = 'listed'
+      AND (l.held_until IS NULL OR l.held_until < now())
+    RETURNING l.id
+), bids AS (
+    UPDATE resale_bids b SET status = 'lapsed', updated_at = now() FROM down WHERE b.listing_id = down.id AND b.status IN ('open', 'accepted')
+)
+SELECT count(*)::integer AS taken_down FROM down
+`
+
+type TakeDownListingParams struct {
+	TicketID string
+	SellerID string
+}
+
+// The seller takes their ticket off sale, unless someone is paying for it.
+func (q *Queries) TakeDownListing(ctx context.Context, arg TakeDownListingParams) (int32, error) {
+	row := q.db.QueryRow(ctx, takeDownListing, arg.TicketID, arg.SellerID)
+	var taken_down int32
+	err := row.Scan(&taken_down)
+	return taken_down, err
+}
+
 const ticketBlockers = `-- name: TicketBlockers :one
 SELECT
     (SELECT count(*) FROM tickets k JOIN event_occurrences d ON d.id = k.date_id
      WHERE k.holder_id = $1 AND k.status = 'valid' AND d.ends_at > now())::integer AS upcoming_tickets,
-    (SELECT count(*) FROM orders o WHERE o.buyer_id = $1 AND o.status = 'pending' AND o.expires_at > now())::integer AS pending_orders
+    (SELECT count(*) FROM orders o WHERE o.buyer_id = $1 AND o.status = 'pending' AND o.expires_at > now())::integer AS pending_orders,
+    (COALESCE((SELECT sum(l.amount_kobo) FROM ledger_entries l WHERE l.to_user = $1 AND l.to_account IN ('pending', 'available')), 0)
+   - COALESCE((SELECT sum(l.amount_kobo) FROM ledger_entries l WHERE l.from_user = $1 AND l.from_account IN ('pending', 'available')), 0))::bigint AS wallet_kobo,
+    (SELECT count(*) FROM withdrawals w WHERE w.user_id = $1 AND w.status IN ('queued', 'sending'))::integer AS withdrawals_open
 `
 
 type TicketBlockersRow struct {
 	UpcomingTickets int32
 	PendingOrders   int32
+	WalletKobo      int64
+	WithdrawalsOpen int32
 }
 
 // What stops an account being deleted: tickets for dates still to come,
-// and checkouts in progress.
+// checkouts in progress, money in the wallet and withdrawals on their way.
 func (q *Queries) TicketBlockers(ctx context.Context, holderID string) (TicketBlockersRow, error) {
 	row := q.db.QueryRow(ctx, ticketBlockers, holderID)
 	var i TicketBlockersRow
-	err := row.Scan(&i.UpcomingTickets, &i.PendingOrders)
+	err := row.Scan(
+		&i.UpcomingTickets,
+		&i.PendingOrders,
+		&i.WalletKobo,
+		&i.WithdrawalsOpen,
+	)
 	return i, err
 }
 
@@ -1805,8 +2753,9 @@ func (q *Queries) UpdateRecipients(ctx context.Context, arg UpdateRecipientsPara
 }
 
 const upgradeContext = `-- name: UpgradeContext :one
-SELECT k.status AS ticket_status, k.tier_id AS current_tier_id, k.unit_total_kobo AS paid_kobo,
-    e.id AS event_id, e.status AS event_status, e.name AS event_name, e.fee_mode, e.platform_fee_bps, e.currency,
+SELECT k.status AS ticket_status, k.tier_id AS current_tier_id, k.unit_total_kobo AS paid_kobo, k.unit_fee_kobo AS paid_fee_kobo,
+    EXISTS (SELECT 1 FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed') AS listed,
+    e.id AS event_id, e.status AS event_status, e.name AS event_name, e.fee_mode, e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency,
     d.id AS date_id, d.starts_at, d.ends_at, d.status AS date_status,
     t.id AS new_tier_id, t.name AS new_tier_name, t.price_kobo AS new_price_kobo, t.available_from, t.available_until,
     u.email AS buyer_email
@@ -1825,25 +2774,28 @@ type UpgradeContextParams struct {
 }
 
 type UpgradeContextRow struct {
-	TicketStatus   string
-	CurrentTierID  string
-	PaidKobo       int64
-	EventID        string
-	EventStatus    string
-	EventName      string
-	FeeMode        string
-	PlatformFeeBps int32
-	Currency       string
-	DateID         string
-	StartsAt       time.Time
-	EndsAt         time.Time
-	DateStatus     string
-	NewTierID      string
-	NewTierName    string
-	NewPriceKobo   int64
-	AvailableFrom  *time.Time
-	AvailableUntil *time.Time
-	BuyerEmail     string
+	TicketStatus        string
+	CurrentTierID       string
+	PaidKobo            int64
+	PaidFeeKobo         int64
+	Listed              bool
+	EventID             string
+	EventStatus         string
+	EventName           string
+	FeeMode             string
+	PlatformFeeBps      int32
+	PlatformFeeFlatKobo int64
+	Currency            string
+	DateID              string
+	StartsAt            time.Time
+	EndsAt              time.Time
+	DateStatus          string
+	NewTierID           string
+	NewTierName         string
+	NewPriceKobo        int64
+	AvailableFrom       *time.Time
+	AvailableUntil      *time.Time
+	BuyerEmail          string
 }
 
 // A ticket and the tier it would move to, with what was paid for it.
@@ -1854,11 +2806,14 @@ func (q *Queries) UpgradeContext(ctx context.Context, arg UpgradeContextParams) 
 		&i.TicketStatus,
 		&i.CurrentTierID,
 		&i.PaidKobo,
+		&i.PaidFeeKobo,
+		&i.Listed,
 		&i.EventID,
 		&i.EventStatus,
 		&i.EventName,
 		&i.FeeMode,
 		&i.PlatformFeeBps,
+		&i.PlatformFeeFlatKobo,
 		&i.Currency,
 		&i.DateID,
 		&i.StartsAt,
@@ -1934,4 +2889,22 @@ func (q *Queries) WaitlistToNotify(ctx context.Context) ([]WaitlistToNotifyRow, 
 		return nil, err
 	}
 	return items, nil
+}
+
+const withdrawBid = `-- name: WithdrawBid :execrows
+UPDATE resale_bids SET status = 'withdrawn', updated_at = now()
+WHERE listing_id = $1::uuid AND bidder_id = $2::uuid AND status = 'open'
+`
+
+type WithdrawBidParams struct {
+	ListingID string
+	BidderID  string
+}
+
+func (q *Queries) WithdrawBid(ctx context.Context, arg WithdrawBidParams) (int64, error) {
+	result, err := q.db.Exec(ctx, withdrawBid, arg.ListingID, arg.BidderID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }

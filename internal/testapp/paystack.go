@@ -31,10 +31,33 @@ type FakePaystack struct {
 	FailRefunds bool
 	// Refunded is how much has been refunded per payment reference.
 	Refunded map[string]int64
+	// Transfers are payouts sent, by reference, with their status. Set
+	// TransferStatus to choose what new transfers come back as ("success"
+	// by default); FailTransfers makes Paystack refuse them.
+	Transfers      map[string]*FakeTransfer
+	TransferStatus string
+	FailTransfers  bool
+	// DropTransferAnswers makes the next transfer go through but its answer
+	// get lost, as if the network failed.
+	DropTransferAnswers bool
 }
 
+type FakeTransfer struct {
+	Amount    int64
+	Recipient string
+	Status    string
+}
+
+// FakeAccountNumber resolves to FakeAccountName at any bank in FakeBanks.
+const (
+	FakeAccountNumber = "0123456789"
+	FakeAccountName   = "ADA OBI"
+)
+
+var FakeBanks = []map[string]any{{"name": "Access Bank", "code": "044"}, {"name": "GTBank", "code": "058"}}
+
 func newFakePaystack(t *testing.T) *FakePaystack {
-	f := &FakePaystack{started: map[string]int64{}, paid: map[string]int64{}, Refunded: map[string]int64{}}
+	f := &FakePaystack{started: map[string]int64{}, paid: map[string]int64{}, Refunded: map[string]int64{}, Transfers: map[string]*FakeTransfer{}}
 	f.server = httptest.NewServer(http.HandlerFunc(f.serve))
 	t.Cleanup(f.server.Close)
 	return f
@@ -88,9 +111,90 @@ func (f *FakePaystack) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		f.Refunded[body.Transaction] += body.Amount
 		json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "Refund has been queued for processing", "data": map[string]any{"status": "pending"}})
+	case r.Method == http.MethodGet && r.URL.Path == "/bank":
+		json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "ok", "data": FakeBanks})
+	case r.Method == http.MethodGet && r.URL.Path == "/bank/resolve":
+		if r.URL.Query().Get("account_number") != FakeAccountNumber {
+			w.WriteHeader(http.StatusUnprocessableEntity)
+			json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "Could not resolve account name"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "ok", "data": map[string]any{
+			"account_number": FakeAccountNumber, "account_name": FakeAccountName}})
+	case r.Method == http.MethodPost && r.URL.Path == "/transferrecipient":
+		var body struct {
+			AccountNumber string `json:"account_number"`
+			BankCode      string `json:"bank_code"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "ok", "data": map[string]any{
+			"recipient_code": "RCP_" + body.BankCode + "_" + body.AccountNumber[len(body.AccountNumber)-4:]}})
+	case r.Method == http.MethodPost && r.URL.Path == "/transfer":
+		var body struct {
+			Amount    int64  `json:"amount"`
+			Recipient string `json:"recipient"`
+			Reference string `json:"reference"`
+		}
+		json.NewDecoder(r.Body).Decode(&body)
+		if f.FailTransfers {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "Your balance is not enough to fulfil this request"})
+			return
+		}
+		if _, used := f.Transfers[body.Reference]; used {
+			w.WriteHeader(http.StatusBadRequest)
+			json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "Transfer reference already used"})
+			return
+		}
+		status := f.TransferStatus
+		if status == "" {
+			status = "success"
+		}
+		f.Transfers[body.Reference] = &FakeTransfer{Amount: body.Amount, Recipient: body.Recipient, Status: status}
+		if f.DropTransferAnswers {
+			f.DropTransferAnswers = false
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "ok", "data": map[string]any{
+			"reference": body.Reference, "status": status, "transfer_code": "TRF_" + body.Reference}})
+	case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/transfer/verify/"):
+		reference := strings.TrimPrefix(r.URL.Path, "/transfer/verify/")
+		transfer, ok := f.Transfers[reference]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "Transfer not found"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "ok", "data": map[string]any{
+			"reference": reference, "status": transfer.Status, "transfer_code": "TRF_" + reference}})
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// SetTransferStatus changes what Paystack says about a sent transfer.
+func (f *FakePaystack) SetTransferStatus(reference, status string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.Transfers[reference].Status = status
+}
+
+// TransferWebhook builds a signed transfer webhook.
+func (f *FakePaystack) TransferWebhook(event, reference string) (body []byte, signature string) {
+	body, _ = json.Marshal(map[string]any{"event": event, "data": map[string]any{"reference": reference, "status": strings.TrimPrefix(event, "transfer.")}})
+	return body, Sign(body)
+}
+
+// Sent is the transfers sent so far.
+func (f *FakePaystack) Sent() map[string]FakeTransfer {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]FakeTransfer{}
+	for k, v := range f.Transfers {
+		out[k] = *v
+	}
+	return out
 }
 
 // RefundedFor is how much has been refunded for a payment.

@@ -23,7 +23,8 @@ INSERT INTO events (
     latitude, longitude, geofence_radius_m, starts_at, ends_at, timezone,
     recurrence, recurrence_interval, recurrence_days, recurrence_day_of_month, recurrence_week_of_month,
     recurrence_weekday, recurrence_until, occurrences_through, series_ends_at,
-    is_paid, price_from_kobo, capacity, platform_fee_bps, fee_mode, door_opens_minutes, published_at
+    is_paid, price_from_kobo, capacity, platform_fee_bps, platform_fee_flat_kobo, fee_mode, door_opens_minutes,
+    resale_enabled, resale_allow_bids, resale_max_markup_pct, resale_bid_window_hours, published_at
 ) VALUES (
     sqlc.arg('organizer_id'), sqlc.narg('venue_id'), sqlc.arg('status'), sqlc.arg('name'), sqlc.arg('description'),
     sqlc.arg('image_url'), sqlc.arg('address'), sqlc.arg('city'), sqlc.arg('country'),
@@ -32,7 +33,8 @@ INSERT INTO events (
     sqlc.narg('recurrence_day_of_month'), sqlc.narg('recurrence_week_of_month'), sqlc.narg('recurrence_weekday'),
     sqlc.narg('recurrence_until'), sqlc.narg('occurrences_through'), sqlc.arg('series_ends_at'),
     sqlc.arg('is_paid'), sqlc.arg('price_from_kobo'), sqlc.arg('capacity'),
-    sqlc.arg('platform_fee_bps'), sqlc.arg('fee_mode'), sqlc.arg('door_opens_minutes'),
+    sqlc.arg('platform_fee_bps'), sqlc.arg('platform_fee_flat_kobo'), sqlc.arg('fee_mode'), sqlc.arg('door_opens_minutes'),
+    sqlc.arg('resale_enabled'), sqlc.arg('resale_allow_bids'), sqlc.arg('resale_max_markup_pct'), sqlc.arg('resale_bid_window_hours'),
     CASE WHEN sqlc.arg('status')::text = 'published' THEN now() END
 )
 RETURNING id;
@@ -68,6 +70,10 @@ WITH changed AS (
         series_ends_at    = CASE WHEN sqlc.arg('set_schedule') THEN sqlc.arg('series_ends_at')::timestamptz ELSE ev.series_ends_at END,
         fee_mode          = COALESCE(sqlc.narg('fee_mode'), ev.fee_mode),
         door_opens_minutes = COALESCE(sqlc.narg('door_opens_minutes'), ev.door_opens_minutes),
+        resale_enabled = COALESCE(sqlc.narg('resale_enabled'), ev.resale_enabled),
+        resale_allow_bids = COALESCE(sqlc.narg('resale_allow_bids'), ev.resale_allow_bids),
+        resale_max_markup_pct = COALESCE(sqlc.narg('resale_max_markup_pct'), ev.resale_max_markup_pct),
+        resale_bid_window_hours = COALESCE(sqlc.narg('resale_bid_window_hours'), ev.resale_bid_window_hours),
         is_paid           = COALESCE(sqlc.narg('is_paid'), ev.is_paid),
         price_from_kobo   = COALESCE(sqlc.narg('price_from_kobo'), ev.price_from_kobo),
         capacity          = COALESCE(sqlc.narg('capacity'), ev.capacity),
@@ -175,9 +181,10 @@ WITH chosen AS (
 SELECT
     e.id, e.organizer_id, e.status, e.name, e.description, e.image_url, e.address, e.city, e.country,
     e.latitude, e.longitude, e.geofence_radius_m, e.starts_at, e.ends_at, e.timezone, e.currency, e.door_opens_minutes,
+    e.resale_enabled, e.resale_allow_bids, e.resale_max_markup_pct, e.resale_bid_window_hours,
     e.recurrence, e.recurrence_interval, e.recurrence_days, e.recurrence_day_of_month, e.recurrence_week_of_month,
     e.recurrence_weekday, e.recurrence_until, e.series_ends_at,
-    e.is_paid, e.price_from_kobo, e.capacity, e.fee_mode, e.platform_fee_bps, e.published_at,
+    e.is_paid, e.price_from_kobo, e.capacity, e.fee_mode, e.platform_fee_bps, e.platform_fee_flat_kobo, e.published_at,
     e.cancelled_at, e.cancellation_reason, e.saved_count,
     o.full_name AS organizer_name, o.handle AS organizer_handle, o.avatar_url AS organizer_avatar_url,
     e.venue_id, v.name AS venue_name, v.verified AS venue_verified,

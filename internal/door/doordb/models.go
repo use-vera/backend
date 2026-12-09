@@ -143,6 +143,11 @@ type Event struct {
 	RatingCount           int32
 	RatingTotal           int32
 	DoorOpensMinutes      int32
+	PlatformFeeFlatKobo   int64
+	ResaleEnabled         bool
+	ResaleAllowBids       bool
+	ResaleMaxMarkupPct    int32
+	ResaleBidWindowHours  int32
 }
 
 type EventCategory struct {
@@ -215,10 +220,58 @@ type EventUpdate struct {
 	SentAt    *time.Time
 }
 
+type FeaturedBooking struct {
+	ID               string
+	EventID          string
+	OrganizerID      string
+	FirstDay         time.Time
+	Days             int32
+	AmountKobo       int64
+	Currency         string
+	Status           string
+	PaymentReference string
+	AuthorizationUrl *string
+	ProcessorFeeKobo int64
+	ExpiresAt        time.Time
+	PaidAt           *time.Time
+	RefundAttempts   int32
+	CreatedAt        time.Time
+}
+
+type FeaturedDay struct {
+	Day   time.Time
+	Taken int32
+}
+
+type FeaturedSlot struct {
+	Day       time.Time
+	EventID   string
+	BookingID string
+}
+
 type Follow struct {
 	FollowerID  string
 	FollowingID string
 	CreatedAt   time.Time
+}
+
+type LedgerEntry struct {
+	ID                int64
+	TxnID             string
+	FromAccount       string
+	FromUser          *string
+	ToAccount         string
+	ToUser            *string
+	AmountKobo        int64
+	Currency          string
+	Kind              string
+	EventID           *string
+	DateID            *string
+	OrderID           *string
+	WithdrawalID      *string
+	CreatedAt         time.Time
+	ListingID         *string
+	FeaturedBookingID *string
 }
 
 type Order struct {
@@ -251,6 +304,10 @@ type Order struct {
 	UnitDiscountKobo int64
 	AddOnsKobo       int64
 	ReceiptSentAt    *time.Time
+	VeraFeeKobo      int64
+	ProcessorFeeKobo int64
+	SettledAt        *time.Time
+	ListingID        *string
 }
 
 type OrderAddOn struct {
@@ -276,6 +333,17 @@ type PaymentEvent struct {
 	Currency   *string
 	Outcome    string
 	ReceivedAt time.Time
+}
+
+type PayoutAccount struct {
+	UserID        string
+	BankCode      string
+	BankName      string
+	AccountName   string
+	AccountLast4  string
+	RecipientCode string
+	ChangedAt     time.Time
+	CreatedAt     time.Time
 }
 
 type PromoCode struct {
@@ -306,6 +374,34 @@ type Refund struct {
 	NextAttemptAt time.Time
 	SubmittedAt   *time.Time
 	CreatedAt     time.Time
+}
+
+type ResaleBid struct {
+	ID         string
+	ListingID  string
+	BidderID   string
+	AmountKobo int64
+	Status     string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+type ResaleListing struct {
+	ID            string
+	TicketID      string
+	SellerID      string
+	EventID       string
+	DateID        string
+	TierID        string
+	PriceKobo     int64
+	Status        string
+	ReservedBidID *string
+	ReservedUntil *time.Time
+	HeldByOrder   *string
+	HeldUntil     *time.Time
+	CreatedAt     time.Time
+	UpdatedAt     time.Time
+	SoldAt        *time.Time
 }
 
 type SavedEvent struct {
@@ -441,4 +537,27 @@ type WaitlistEntry struct {
 	Quantity   int16
 	CreatedAt  time.Time
 	NotifiedAt *time.Time
+}
+
+type Withdrawal struct {
+	ID             string
+	UserID         string
+	AmountKobo     int64
+	FeeKobo        int64
+	CostKobo       int64
+	SentKobo       int64
+	Currency       string
+	RecipientCode  string
+	BankName       string
+	AccountName    string
+	AccountLast4   string
+	Reference      string
+	Status         string
+	TransferCode   *string
+	Attempts       int32
+	LastError      string
+	NextAttemptAt  time.Time
+	IdempotencyKey *string
+	CreatedAt      time.Time
+	FinishedAt     *time.Time
 }

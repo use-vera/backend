@@ -43,7 +43,7 @@ func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID, toU
 	}
 	switch {
 	case !row.TicketOk:
-		return "", apierr.Conflict("TICKET_NOT_SENDABLE", "Only an unused ticket for a date still to come can be sent.")
+		return "", apierr.Conflict("TICKET_NOT_SENDABLE", "Only an unused ticket for a date still to come, not up for resale, can be sent.")
 	case !row.RecipientOk:
 		return "", apierr.New(404, "USER_NOT_FOUND", "We couldn't find that person.")
 	}
@@ -128,6 +128,9 @@ type Cancellation struct {
 	Tickets    int32 `json:"tickets"`
 	Refunds    int32 `json:"refunds"`
 	RefundKobo int64 `json:"refundKobo"`
+	// CostKobo is what Paystack keeps from the refunded payments. It comes
+	// out of the organizer's wallet as the refunds go out.
+	CostKobo int64 `json:"costKobo"`
 }
 
 // CancelEvent calls off a whole event (dateID "") or one date of it. Tickets
@@ -181,13 +184,38 @@ func (s *Service) CancelEvent(ctx context.Context, organizer auth.Principal, eve
 		action = "event.date_cancelled"
 	}
 	if err := audit.Record(ctx, tx, audit.Event{ActorID: organizer.UserID, Action: action, SubjectType: "event", SubjectID: eventID,
-		Metadata: map[string]any{"dateId": dateID, "tickets": row.Tickets, "refunds": row.Refunds, "refundKobo": row.RefundKobo}}); err != nil {
+		Metadata: map[string]any{"dateId": dateID, "tickets": row.Tickets, "refunds": row.Refunds, "refundKobo": row.RefundKobo, "costKobo": row.CostKobo}}); err != nil {
 		return Cancellation{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return Cancellation{}, err
 	}
-	return Cancellation{Dates: row.Dates, Tickets: row.Tickets, Refunds: row.Refunds, RefundKobo: row.RefundKobo}, nil
+	return Cancellation{Dates: row.Dates, Tickets: row.Tickets, Refunds: row.Refunds, RefundKobo: row.RefundKobo, CostKobo: row.CostKobo}, nil
+}
+
+// CancellationPreview is what calling off would mean, shown before the
+// organizer confirms: tickets that stop working, money refunded, and what
+// Paystack keeps from those refunds, which comes out of their wallet.
+type CancellationPreview struct {
+	Tickets    int32 `json:"tickets"`
+	Refunds    int32 `json:"refunds"`
+	RefundKobo int64 `json:"refundKobo"`
+	CostKobo   int64 `json:"costKobo"`
+}
+
+func (s *Service) PreviewCancellation(ctx context.Context, organizer auth.Principal, eventID, dateID string) (CancellationPreview, error) {
+	if _, err := s.owner(ctx, organizer, eventID); err != nil {
+		return CancellationPreview{}, err
+	}
+	var date *string
+	if dateID != "" {
+		date = &dateID
+	}
+	row, err := s.queries.CancellationPreview(ctx, ticketsdb.CancellationPreviewParams{EventID: eventID, DateID: date})
+	if err != nil {
+		return CancellationPreview{}, err
+	}
+	return CancellationPreview{Tickets: row.Tickets, Refunds: row.Orders, RefundKobo: row.RefundKobo, CostKobo: row.CostKobo}, nil
 }
 
 // SendRefunds sends queued refunds to Paystack, retrying with growing gaps
@@ -217,16 +245,34 @@ func (s *Service) SendRefunds(ctx context.Context) (int, error) {
 			}
 			continue
 		}
-		if err := s.queries.RefundSubmitted(ctx, r.ID); err != nil {
-			return sent, err
-		}
-		if err := audit.Record(ctx, s.pool, audit.Event{Action: "order.refunded", SubjectType: "order", SubjectID: r.OrderID,
-			Metadata: map[string]any{"amountKobo": r.AmountKobo}}); err != nil {
+		if err := s.recordRefund(ctx, r.ID, r.OrderID, r.AmountKobo); err != nil {
 			return sent, err
 		}
 		sent++
 	}
 	return sent, nil
+}
+
+// recordRefund marks a refund as accepted by Paystack and writes the money
+// back out of the wallet, together.
+func (s *Service) recordRefund(ctx context.Context, refundID, orderID string, amountKobo int64) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	queries := s.queries.WithTx(tx)
+	if err := queries.RefundSubmitted(ctx, refundID); err != nil {
+		return err
+	}
+	if err := queries.RefundOrderMoney(ctx, orderID); err != nil {
+		return err
+	}
+	if err := audit.Record(ctx, tx, audit.Event{Action: "order.refunded", SubjectType: "order", SubjectID: orderID,
+		Metadata: map[string]any{"amountKobo": amountKobo}}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ---- messages to ticket holders ----

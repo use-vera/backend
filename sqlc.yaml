@@ -94,3 +94,21 @@ sql:
         out: internal/door/doordb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/wallet.sql
+    gen:
+      go:
+        package: walletdb
+        out: internal/wallet/walletdb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/featured.sql
+    gen:
+      go:
+        package: featureddb
+        out: internal/featured/featureddb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true

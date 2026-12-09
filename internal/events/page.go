@@ -62,6 +62,8 @@ type EventDetail struct {
 	// DoorOpensMinutes is how long before each date starts its door opens
 	// and its tickets start working.
 	DoorOpensMinutes int32 `json:"doorOpensMinutes"`
+	// Resale is whether ticket holders can resell and on what terms.
+	Resale ResaleTerms `json:"resale"`
 	// SeriesEndsAt is when the last date ends; the same as endsAt for a one-off.
 	SeriesEndsAt time.Time `json:"seriesEndsAt"`
 	// Phase is "upcoming", "live" or "ended" for the page's date, worked out on the server.
@@ -95,6 +97,13 @@ type rawDate struct {
 	StartsAt time.Time `json:"startsAt"`
 	EndsAt   time.Time `json:"endsAt"`
 	Status   string    `json:"status"`
+}
+
+type ResaleTerms struct {
+	Enabled        bool  `json:"enabled"`
+	AllowBids      bool  `json:"allowBids"`
+	MaxMarkupPct   int32 `json:"maxMarkupPct"`
+	BidWindowHours int32 `json:"bidWindowHours"`
 }
 
 func presentDate(d rawDate, doorOpens time.Duration) Date {
@@ -180,9 +189,11 @@ type Ratings struct {
 }
 
 type Manage struct {
-	PlatformFeeBps int32      `json:"platformFeeBps"`
-	Capacity       int32      `json:"capacity"`
-	PublishedAt    *time.Time `json:"publishedAt"`
+	PlatformFeeBps int32 `json:"platformFeeBps"`
+	// PlatformFeeFlatKobo is the fixed part of Vera's fee on each ticket.
+	PlatformFeeFlatKobo int64      `json:"platformFeeFlatKobo"`
+	Capacity            int32      `json:"capacity"`
+	PublishedAt         *time.Time `json:"publishedAt"`
 }
 
 type storedTier struct {
@@ -286,7 +297,8 @@ func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (P
 			GeofenceRadiusM: row.GeofenceRadiusM, StartsAt: row.StartsAt, EndsAt: row.EndsAt, Timezone: row.Timezone,
 			Currency: row.Currency, IsPaid: row.IsPaid, PriceFromKobo: row.PriceFromKobo, FeeMode: row.FeeMode,
 			SavedCount: row.SavedCount, CancelledAt: row.CancelledAt, CancellationReason: row.CancellationReason,
-			SeriesEndsAt: row.SeriesEndsAt, DoorOpensMinutes: row.DoorOpensMinutes, Phase: phaseOf(now, row.StartsAt, row.EndsAt),
+			SeriesEndsAt: row.SeriesEndsAt, DoorOpensMinutes: row.DoorOpensMinutes,
+			Resale: ResaleTerms{Enabled: row.ResaleEnabled, AllowBids: row.ResaleAllowBids, MaxMarkupPct: row.ResaleMaxMarkupPct, BidWindowHours: row.ResaleBidWindowHours}, Phase: phaseOf(now, row.StartsAt, row.EndsAt),
 		},
 		UpcomingDates: make([]Date, 0, len(upcoming)),
 		Organizer:     Person{ID: row.OrganizerID, FullName: row.OrganizerName, Handle: row.OrganizerHandle, AvatarURL: row.OrganizerAvatarUrl},
@@ -360,7 +372,7 @@ func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (P
 		page.Tiers = append(page.Tiers, presented)
 	}
 	if role == "organizer" {
-		page.Manage = &Manage{PlatformFeeBps: row.PlatformFeeBps, Capacity: row.Capacity, PublishedAt: row.PublishedAt}
+		page.Manage = &Manage{PlatformFeeBps: row.PlatformFeeBps, PlatformFeeFlatKobo: row.PlatformFeeFlatKobo, Capacity: row.Capacity, PublishedAt: row.PublishedAt}
 	}
 	return page, nil
 }

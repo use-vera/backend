@@ -1382,6 +1382,326 @@ paths:
       responses:
         "201": { description: "queued" }
 
+  /v2/me/wallet:
+    get:
+      summary: My wallet
+      description: >
+        Balances from the ledger: pending (dates not over, or settled within 24 hours of the end), available (can be withdrawn; can go below zero after refunds), in flight (withdrawals on the way). Pending money by date, and the payout account.
+      responses:
+        "200": { description: "pendingKobo, availableKobo, inFlightKobo, pending, payoutAccount, minWithdrawalKobo" }
+
+  /v2/me/wallet/activity:
+    get:
+      summary: Wallet history, newest first
+      description: >
+        Each entry is in, out, or a move between balances (pending becoming available).
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: "items, next" }
+
+  /v2/banks:
+    get:
+      summary: Banks money can be paid into
+      responses:
+        "200": { description: "items: name, code" }
+
+  /v2/me/payout-account/resolve:
+    post:
+      summary: Look up the name on a bank account
+      description: >
+        Rate limited: it reveals names.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                bankCode: { type: string }
+                accountNumber: { type: string, pattern: "^[0-9]{10}$" }
+      responses:
+        "200": { description: "bankName, accountName" }
+
+  /v2/me/payout-account/code:
+    post:
+      summary: Email a code to change the payout account
+      responses:
+        "200": { description: "email, expiresInSeconds, resendInSeconds" }
+
+  /v2/me/payout-account:
+    put:
+      summary: Set the payout account
+      description: >
+        Needs the emailed code. The account's email is told, and withdrawals wait 24 hours after any change. Vera keeps only the last four digits.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                bankCode: { type: string }
+                accountNumber: { type: string }
+                code: { type: string }
+      responses:
+        "200": { description: "payoutAccount" }
+
+  /v2/me/withdrawals/quote:
+    get:
+      summary: What a withdrawal costs
+      description: >
+        The fee is 3 times what Paystack charges for the transfer (₦10, ₦25 or ₦50, plus ₦50 stamp duty from ₦10,000).
+      parameters:
+        - { name: amountKobo, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: "amountKobo, feeKobo, sentKobo" }
+
+  /v2/me/withdrawals:
+    post:
+      summary: Withdraw to the payout account
+      description: >
+        ₦1,000 to ₦10,000,000. Send an Idempotency-Key to make retries safe. The worker sends it through Paystack; it can never be sent twice.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                amountKobo: { type: integer }
+      responses:
+        "201": { description: "withdrawal" }
+    get:
+      summary: My withdrawals
+      responses:
+        "200": { description: "items" }
+
+  /v2/me/withdrawals/{withdrawalId}:
+    get:
+      summary: One withdrawal
+      parameters:
+        - { name: withdrawalId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "withdrawal: queued, sending, paid or failed (money returned)" }
+
+  /v2/events/{eventId}/cancel/preview:
+    get:
+      summary: What cancelling would refund and cost
+      description: >
+        costKobo is what Paystack keeps from the refunded payments; it comes out of the organizer's wallet.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "tickets, refunds, refundKobo, costKobo" }
+
+  /v2/events/{eventId}/dates/{dateId}/cancel/preview:
+    get:
+      summary: What calling off one date would refund and cost
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "tickets, refunds, refundKobo, costKobo" }
+
+  /v2/events/{eventId}/resale:
+    get:
+      summary: Tickets for sale for an event, cheapest first
+      description: >
+        Public. buyerPaysKobo is the price plus Vera's 5% + ₦100.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "items" }
+
+  /v2/tickets/{ticketId}/resale:
+    get:
+      summary: A ticket's resale options and listing (holder)
+      parameters:
+        - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "canList, reason, maxPriceKobo, allowsBids, listing (with bids)" }
+    put:
+      summary: List a ticket, or change its price (holder)
+      description: >
+        Up to the event's cap above what was paid (25% unless the organizer says otherwise). Not while it's being sent, paid for, or held for an accepted offer.
+      parameters:
+        - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                priceKobo: { type: integer }
+      responses:
+        "200": { description: "The resale options" }
+    delete:
+      summary: Take a ticket off sale
+      parameters:
+        - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "Done" }
+
+  /v2/resale/{listingId}/bids:
+    post:
+      summary: Offer less than the asking price
+      description: >
+        A second offer replaces the first.
+      parameters:
+        - { name: listingId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                amountKobo: { type: integer }
+      responses:
+        "201": { description: "bidId" }
+
+  /v2/resale/{listingId}/bids/mine:
+    delete:
+      summary: Withdraw my open offer
+      parameters:
+        - { name: listingId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "Done" }
+
+  /v2/resale/{listingId}/bids/{bidId}/accept:
+    post:
+      summary: Accept an offer (seller)
+      description: >
+        Sets the ticket aside for the bidder at their price for the event's bid window (12 hours by default) and emails them.
+      parameters:
+        - { name: listingId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: bidId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "reservedUntil" }
+
+  /v2/resale/{listingId}/bids/{bidId}/reject:
+    post:
+      summary: Reject an offer (seller)
+      parameters:
+        - { name: listingId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: bidId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "Done" }
+
+  /v2/resale/{listingId}/checkout:
+    post:
+      summary: Buy a resale ticket
+      description: >
+        Holds the listing while paying. Confirmed by /orders/{id}/verify or the webhook, like any order; the ticket then moves with a new code and barcode. The seller's money waits in their wallet until the date is over.
+      parameters:
+        - { name: listingId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                returnUrl: { type: string }
+      responses:
+        "201": { description: "order (kind: resale)" }
+
+  /v2/events/{eventId}/sales:
+    get:
+      summary: An event's sales, newest first (organizer)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, schema: { type: string } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: "items, next" }
+
+  /v2/events/{eventId}/insights:
+    get:
+      summary: An event's numbers (organizer)
+      description: >
+        Tickets, check-ins, buyers, gross, the organizer's earnings, extras, discounts, refunds, resale, saves; by tier, by date and by day of sale.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "Insights" }
+
+  /v2/events/{eventId}/exports/attendees.csv:
+    get:
+      summary: Guest list as CSV (organizer)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "text/csv" }
+
+  /v2/events/{eventId}/exports/sales.csv:
+    get:
+      summary: Sales as CSV (organizer)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "text/csv" }
+
+  /v2/featured/availability:
+    get:
+      summary: Places left to be featured, day by day
+      description: >
+        ₦2,000 a day; 10 events a day (Lagos days).
+      parameters:
+        - { name: from, in: query, schema: { type: string } }
+        - { name: days, in: query, schema: { type: integer } }
+      responses:
+        "200": { description: "pricePerDayKobo, days" }
+
+  /v2/events/{eventId}/featured:
+    post:
+      summary: Feature an event on Home (organizer)
+      description: >
+        1 to 30 days, before the event is over. Places are held for 30 minutes while paying.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                firstDay: { type: string, format: date }
+                days: { type: integer, minimum: 1, maximum: 30 }
+                returnUrl: { type: string }
+      responses:
+        "201": { description: "booking (with authorizationUrl)" }
+    get:
+      summary: An event's featured bookings (organizer)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "items" }
+
+  /v2/featured/{bookingId}/verify:
+    post:
+      summary: Check a featured booking's payment
+      parameters:
+        - { name: bookingId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "booking" }
+
 components:
   securitySchemes:
     bearer:
@@ -1554,6 +1874,13 @@ components:
         timezone: { type: string, default: Africa/Lagos, description: An IANA zone name. }
         feeMode: { type: string, enum: [absorbed, passed_on], default: absorbed }
         doorOpensMinutes: { type: integer, minimum: 0, maximum: 1440, default: 120, description: "How long before each date starts the door opens and tickets start working." }
+        resale:
+          type: object
+          properties:
+            enabled: { type: boolean, default: true }
+            allowBids: { type: boolean, default: true }
+            maxMarkupPct: { type: integer, minimum: 0, maximum: 100, default: 25 }
+            bidWindowHours: { type: integer, minimum: 1, maximum: 72, default: 12 }
         recurrence:
           type: object
           additionalProperties: false

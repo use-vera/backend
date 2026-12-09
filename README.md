@@ -4,11 +4,11 @@ The Go and Postgres backend for Vera. It replaces the Node.js and MongoDB
 backend on the `main` branch of this repository. The full plan is in the app
 repository at `strategy/backend-v2-plan.md`.
 
-Status: milestones 1 to 4 are built: identity; events and discovery;
-tickets and payments (checkout, Paystack, add-ons, promo codes, waitlist,
-receipts, upgrades); and the door (online and offline check-in, door
-phones, sending tickets, cancellations with refunds, messages to ticket
-holders). Milestone 5 (money: ledger, payouts, resale) is next.
+Status: milestones 1 to 5 are built: identity; events and discovery;
+tickets and payments; the door; and money (a double-entry wallet,
+settlement, payout accounts, withdrawals, resale with offers, featured
+days, sales, insights and exports). Milestone 6 (social and realtime) is
+next.
 
 To try the API, import `api/postman/vera-v2.postman_collection.json` into
 Postman, set `email`, and run "1. Sign in" (the code is in `make worker`'s output).
@@ -97,6 +97,8 @@ other projects.
 | `internal/pages` | Event landing pages: themes, checked blocks, addresses that never die |
 | `internal/tickets` | Checkout, seat holds, Paystack confirmation, the wallet, signed barcodes |
 | `internal/door` | Check-in online and offline, the door list, door phones |
+| `internal/wallet` | The ledger, balances, settlement, payout accounts, withdrawals |
+| `internal/featured` | Paid days on Home |
 | `internal/paystack` | The Paystack client and webhook signatures |
 | `internal/geo` | Which country a point is in |
 | `internal/cursor` | Page cursors for lists |

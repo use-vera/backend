@@ -216,6 +216,9 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
     EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1::uuid AND f.following_id = e.organizer_id) AS host_followed,
     EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = $1::uuid AND s.event_id = e.id) AS saved,
     (SELECT count(*) FROM saved_events s WHERE s.event_id = e.id AND s.created_at > now() - interval '7 days')::integer AS saves_this_week,
+    -- Paid to be featured today (a Lagos day).
+    EXISTS (SELECT 1 FROM featured_slots fs JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
+            WHERE fs.event_id = e.id AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date) AS featured,
     -- People the viewer follows who hold a ticket for this date and share
     -- where they go with followers.
     ARRAY(SELECT DISTINCT fu.full_name FROM tickets k
@@ -262,6 +265,7 @@ type HomeCandidatesRow struct {
 	HostFollowed  bool
 	Saved         bool
 	SavesThisWeek int32
+	Featured      bool
 	FriendsGoing  []string
 }
 
@@ -297,6 +301,7 @@ func (q *Queries) HomeCandidates(ctx context.Context, arg HomeCandidatesParams) 
 			&i.HostFollowed,
 			&i.Saved,
 			&i.SavesThisWeek,
+			&i.Featured,
 			&i.FriendsGoing,
 		); err != nil {
 			return nil, err

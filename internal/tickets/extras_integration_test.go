@@ -110,15 +110,15 @@ func TestPromoCodes(t *testing.T) {
 		t.Fatalf("a private code leaked: %v", promos)
 	}
 
-	// Preview, then buy: 20% off ₦10,000 is ₦8,000, plus Vera's 5% on the full price (₦500).
+	// Preview, then buy: 20% off ₦10,000 is ₦8,000, plus Vera's 5% on the full price and ₦100 (₦600).
 	check := a.Call("POST", "/events/"+e.id+"/promo-codes/check", fan.Access, map[string]any{"code": "Friends20", "tierId": e.tiers[0]}).Expect(t, 200, "")
-	if unit := check.Data["unitPrice"].(map[string]any); unit["totalKobo"] != float64(850000) || unit["discountKobo"] != float64(200000) {
+	if unit := check.Data["unitPrice"].(map[string]any); unit["totalKobo"] != float64(860000) || unit["discountKobo"] != float64(200000) {
 		t.Fatalf("preview: %v", unit)
 	}
 	o := order(a.Call("POST", "/events/"+e.id+"/checkout", fan.Access, map[string]any{
 		"dateId": e.dateID, "tierId": e.tiers[0], "promoCode": "friends20",
 	}).Expect(t, 201, ""))
-	if o["totalKobo"] != float64(850000) {
+	if o["totalKobo"] != float64(860000) {
 		t.Fatalf("discounted order: %v", o["totalKobo"])
 	}
 

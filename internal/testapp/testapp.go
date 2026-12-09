@@ -33,6 +33,7 @@ import (
 	"github.com/use-vera/backend/internal/discovery"
 	"github.com/use-vera/backend/internal/door"
 	"github.com/use-vera/backend/internal/events"
+	"github.com/use-vera/backend/internal/featured"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/pages"
@@ -42,6 +43,7 @@ import (
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/wallet"
 )
 
 // EnqueueEmails keeps each of a batch of emails.
@@ -91,6 +93,8 @@ type App struct {
 	// Paystack is a fake Paystack the tickets service talks to.
 	Paystack *FakePaystack
 	Tickets  *tickets.Service
+	Wallet   *wallet.Service
+	Featured *featured.Service
 	// TicketPublicKey checks barcodes, as a door scanner would.
 	TicketPublicKey ed25519.PublicKey
 }
@@ -119,12 +123,21 @@ func New(t *testing.T) *App {
 	revocations := identity.NewRevocations(cache, 15*time.Minute)
 	box := &Outbox{messages: map[string]mail.Message{}}
 
-	eventsService := events.NewService(pool, 500)
+	eventsService := events.NewService(pool, events.Fees{Bps: 500, FlatKobo: 10000})
 	fake := newFakePaystack(t)
+	paystackClient := paystack.New(fakePaystackSecret, fake.server.URL)
+	walletService, err := wallet.NewService(wallet.Options{
+		Pool: pool, Paystack: paystackClient, Emails: box, PayoutFeeMultiple: 3, SettleAfter: 24 * time.Hour, PayoutHold: 24 * time.Hour,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featuredService := featured.NewService(pool, paystackClient, []string{"vera://checkout/done"})
 	ticketsService, err := tickets.NewService(tickets.Options{
-		Pool: pool, Paystack: paystack.New(fakePaystackSecret, fake.server.URL),
+		Pool: pool, Paystack: paystackClient,
 		TicketKey: ticketKey, ReturnURLs: []string{"vera://checkout/done", "https://vera.tickets/checkout/done"},
-		Emails: box,
+		Emails: box, Transfers: walletService.TransferWebhook,
+		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +152,7 @@ func New(t *testing.T) *App {
 	if err != nil {
 		t.Fatal(err)
 	}
+	walletService.SetCodes(service)
 	limiter := ratelimit.New(cache)
 	handlers := identity.NewHandlers(service, tokens, revocations, limiter)
 	peopleService := people.NewService(pool)
@@ -147,14 +161,16 @@ func New(t *testing.T) *App {
 	pagesHandlers := pages.NewHandlers(pages.NewService(pool, eventsService), tokens, revocations, limiter)
 	ticketsHandlers := tickets.NewHandlers(ticketsService, tokens, revocations, limiter)
 	doorHandlers := door.NewHandlers(door.NewService(pool, ticketKey), tokens, revocations, limiter)
+	walletHandlers := wallet.NewHandlers(walletService, tokens, revocations, limiter)
+	featuredHandlers := featured.NewHandlers(featuredService, tokens, revocations, limiter)
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
-		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService,
+		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes},
 		}),
 	}
 }
@@ -314,6 +330,19 @@ func (a *App) Attend(userID, eventID, dateID string) {
 	a.attended.mu.Lock()
 	defer a.attended.mu.Unlock()
 	a.attended.dates[userID+"/"+eventID] = dateID
+}
+
+// Download fetches something that isn't JSON (a CSV export) and returns
+// its status, headers and body.
+func (a *App) Download(path, token string) (int, http.Header, string) {
+	a.t.Helper()
+	request := httptest.NewRequest(http.MethodGet, "/v2"+path, nil)
+	if token != "" {
+		request.Header.Set("Authorization", "Bearer "+token)
+	}
+	recorder := httptest.NewRecorder()
+	a.handler.ServeHTTP(recorder, request)
+	return recorder.Code, recorder.Header(), recorder.Body.String()
 }
 
 // Raw sends a request with a body as-is and extra headers, for webhooks.

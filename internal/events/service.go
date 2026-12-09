@@ -31,19 +31,28 @@ var (
 )
 
 type Service struct {
-	pool           *pgxpool.Pool
-	queries        *eventsdb.Queries
-	platformFeeBps int32
-	attendance     Attendance
-	now            func() time.Time
+	pool            *pgxpool.Pool
+	queries         *eventsdb.Queries
+	platformFeeBps  int32
+	platformFeeFlat int64
+	attendance      Attendance
+	now             func() time.Time
 }
 
-func NewService(pool *pgxpool.Pool, platformFeeBps int) *Service {
+// Fees is Vera's cut of each ticket: a percentage (basis points) plus a
+// fixed amount. New events take the current values and keep them.
+type Fees struct {
+	Bps      int
+	FlatKobo int64
+}
+
+func NewService(pool *pgxpool.Pool, fees Fees) *Service {
 	return &Service{
 		pool: pool, queries: eventsdb.New(pool),
-		platformFeeBps: int32(platformFeeBps), // #nosec G115 -- config bounds it to 0..3000
-		attendance:     noAttendance,
-		now:            time.Now,
+		platformFeeBps:  int32(fees.Bps), // #nosec G115 -- config bounds it to 0..3000
+		platformFeeFlat: fees.FlatKobo,
+		attendance:      noAttendance,
+		now:             time.Now,
 	}
 }
 
@@ -182,6 +191,10 @@ func (s *Service) Create(ctx context.Context, organizer auth.Principal, raw Even
 	if err != nil {
 		return "", err
 	}
+	var resale ResaleSettings
+	if in.Resale != nil {
+		resale = *in.Resale
+	}
 	eventID, err := queries.CreateEvent(ctx, eventsdb.CreateEventParams{
 		OrganizerID: organizer.UserID, VenueID: venueID, Status: status, Name: *in.Name,
 		Description: valueOr(in.Description, ""), ImageUrl: valueOr(in.ImageURL, ""),
@@ -192,8 +205,10 @@ func (s *Service) Create(ctx context.Context, organizer auth.Principal, raw Even
 		RecurrenceDayOfMonth: rule.dayOfMonth, RecurrenceWeekOfMonth: rule.weekOfMonth, RecurrenceWeekday: rule.wday,
 		RecurrenceUntil: rule.until, OccurrencesThrough: through, SeriesEndsAt: seriesEnds,
 		IsPaid: totals.isPaid, PriceFromKobo: totals.priceFrom, Capacity: totals.capacity,
-		PlatformFeeBps: s.platformFeeBps, FeeMode: valueOr(in.FeeMode, "absorbed"),
+		PlatformFeeBps: s.platformFeeBps, PlatformFeeFlatKobo: s.platformFeeFlat, FeeMode: valueOr(in.FeeMode, "absorbed"),
 		DoorOpensMinutes: valueOr(in.DoorOpensMinutes, int32(DefaultDoorOpens/time.Minute)),
+		ResaleEnabled:    valueOr(resale.Enabled, true), ResaleAllowBids: valueOr(resale.AllowBids, true),
+		ResaleMaxMarkupPct: valueOr(resale.MaxMarkupPct, 25), ResaleBidWindowHours: valueOr(resale.BidWindowHours, 12),
 	})
 	if err != nil {
 		return "", err
@@ -304,6 +319,10 @@ func (s *Service) Update(ctx context.Context, organizer auth.Principal, eventID 
 		ID: eventID, Name: in.Name, Description: in.Description, ImageUrl: in.ImageURL, Address: in.Address, City: in.City,
 		Latitude: in.Latitude, Longitude: in.Longitude, GeofenceRadiusM: in.GeofenceRadiusM, FeeMode: in.FeeMode,
 		DoorOpensMinutes: in.DoorOpensMinutes,
+	}
+	if in.Resale != nil {
+		params.ResaleEnabled, params.ResaleAllowBids = in.Resale.Enabled, in.Resale.AllowBids
+		params.ResaleMaxMarkupPct, params.ResaleBidWindowHours = in.Resale.MaxMarkupPct, in.Resale.BidWindowHours
 	}
 	parts := eventsdb.SyncPartsParams{EventID: eventID, Tiers: []byte("[]"), MovedDates: []byte("[]"), AddedDates: []byte("[]"), DroppedDates: []string{}}
 
@@ -802,6 +821,7 @@ func changeMessage(in EventInput) *string {
 	add(in.Name != nil, "the name")
 	add(in.StartsAt != nil || in.EndsAt != nil || in.Timezone != nil, "the time")
 	add(in.DoorOpensMinutes != nil, "when doors open")
+	add(in.Resale != nil && in.Resale.Enabled != nil, "whether tickets can be resold")
 	add(in.Recurrence != nil, "which dates it runs on")
 	add(in.Address != nil || in.Latitude != nil || in.VenueName != nil || in.City != nil, "where it is")
 	add(in.Description != nil, "the details")

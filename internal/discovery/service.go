@@ -82,6 +82,8 @@ type HomeDay struct {
 // and "trending" join it once tickets exist.
 type Home struct {
 	City string `json:"city"`
+	// Featured is paid placement: events featured today, near the viewer.
+	Featured []HomeCard `json:"featured"`
 	// NextNight is the soonest date the viewer holds tickets for, if any.
 	NextNight *NextNight `json:"nextNight"`
 	// FriendsGoing is where the people the viewer follows are going.
@@ -151,7 +153,7 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	if err != nil {
 		return Home{}, err
 	}
-	home := Home{City: me.City, ForYou: []HomeCard{}, FriendsGoing: []HomeCard{}, Weekend: []HomeDay{}, StartHere: []HomeCard{}}
+	home := Home{City: me.City, Featured: []HomeCard{}, ForYou: []HomeCard{}, FriendsGoing: []HomeCard{}, Weekend: []HomeDay{}, StartHere: []HomeCard{}}
 	if err := json.Unmarshal(me.Scenes, &home.Scenes); err != nil {
 		return Home{}, fmt.Errorf("discovery: reading scenes: %w", err)
 	}
@@ -193,6 +195,12 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	slices.SortStableFunc(picks, func(a, b ranked) int { return b.match.Score - a.match.Score })
 	for _, r := range picks[:min(len(picks), 10)] {
 		home.ForYou = append(home.ForYou, homeCard(r.row, r.match))
+	}
+
+	for _, r := range next {
+		if r.row.Featured && len(home.Featured) < 10 {
+			home.Featured = append(home.Featured, homeCard(r.row, r.match))
+		}
 	}
 
 	var social []ranked

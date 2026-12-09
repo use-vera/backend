@@ -125,8 +125,8 @@ func TestPayingForTickets(t *testing.T) {
 	}).Expect(t, 201, "")
 	o := order(started)
 	payment := o["payment"].(map[string]any)
-	// Price is the server's: ₦5,000 plus Vera's 5% passed on, per seat.
-	if o["status"] != "pending" || o["totalKobo"] != float64(1050000) || payment["authorizationUrl"] == nil {
+	// Price is the server's: ₦5,000 plus Vera's 5% + ₦100 passed on, per seat.
+	if o["status"] != "pending" || o["totalKobo"] != float64(1070000) || payment["authorizationUrl"] == nil {
 		t.Fatalf("paid order: %v", o)
 	}
 	if left := remaining(t, a, e, e.dateID, 0); left != 18 {

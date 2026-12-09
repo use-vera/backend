@@ -52,6 +52,9 @@ type Service struct {
 	signer     *secure.Signer
 	returnURLs []string
 	emails     EmailQueue
+	transfers  func(ctx context.Context, event, reference string) error
+	featured   func(ctx context.Context, txn paystack.Transaction) error
+	featuredAt string
 	now        func() time.Time
 }
 
@@ -62,6 +65,13 @@ type Options struct {
 	ReturnURLs []string
 	// Emails sends receipts and waitlist news; the worker supplies it.
 	Emails EmailQueue
+	// Transfers handles Paystack's transfer.* webhooks (payouts), which
+	// arrive at the same address as payment webhooks.
+	Transfers func(ctx context.Context, event, reference string) error
+	// Featured handles payments for featured days (references starting
+	// with FeaturedPrefix), which also arrive at the payment webhook.
+	Featured       func(ctx context.Context, txn paystack.Transaction) error
+	FeaturedPrefix string
 }
 
 func NewService(options Options) (*Service, error) {
@@ -71,7 +81,8 @@ func NewService(options Options) (*Service, error) {
 	}
 	return &Service{
 		pool: options.Pool, queries: ticketsdb.New(options.Pool), paystack: options.Paystack,
-		signer: signer, returnURLs: options.ReturnURLs, emails: options.Emails, now: time.Now,
+		signer: signer, returnURLs: options.ReturnURLs, emails: options.Emails, transfers: options.Transfers,
+		featured: options.Featured, featuredAt: options.FeaturedPrefix, now: time.Now,
 	}, nil
 }
 
@@ -110,8 +121,14 @@ func (s *Service) Webhook(ctx context.Context, rawBody []byte, signature string)
 	if err := decodeWebhook(rawBody, &hook); err != nil {
 		return apierr.BadRequest("INVALID_BODY", "That webhook couldn't be read.")
 	}
+	if strings.HasPrefix(hook.Event, "transfer.") && s.transfers != nil && hook.Data.Reference != "" {
+		return s.transfers(ctx, hook.Event, hook.Data.Reference)
+	}
 	if hook.Event != "charge.success" || hook.Data.Reference == "" {
 		return nil
+	}
+	if s.featured != nil && s.featuredAt != "" && strings.HasPrefix(hook.Data.Reference, s.featuredAt) {
+		return s.featured(ctx, hook.Data)
 	}
 	return s.confirm(ctx, "webhook", hook.Event, hook.Data.Reference, hook.Data)
 }
@@ -165,7 +182,7 @@ func (s *Service) confirmOnce(ctx context.Context, source, eventType, reference 
 	case txn.AmountKobo != order.TotalKobo || !strings.EqualFold(txn.Currency, order.Currency):
 		// Money arrived, but not what was asked: no tickets, and it goes back.
 		outcome = "amount_mismatch"
-		if err := s.markRefundDue(ctx, queries, order); err != nil {
+		if err := s.markRefundDue(ctx, queries, order, txn); err != nil {
 			return err
 		}
 	default:
@@ -173,7 +190,17 @@ func (s *Service) confirmOnce(ctx context.Context, source, eventType, reference 
 			return err
 		}
 	}
-	if err := record(outcome); err != nil {
+	if outcome == "issued" {
+		// The sale goes into the wallet in the same statement that records it.
+		amount, currency := txn.AmountKobo, txn.Currency
+		err = queries.PostSale(ctx, ticketsdb.PostSaleParams{
+			Source: source, EventType: eventType, Reference: reference, Status: txn.Status, AmountKobo: &amount, Currency: &currency,
+			OrderID: order.ID, ProcessorFeeKobo: txn.ProcessorFee(),
+		})
+	} else {
+		err = record(outcome)
+	}
+	if err != nil {
 		return err
 	}
 	return tx.Commit(ctx)
@@ -188,9 +215,16 @@ func (s *Service) fulfil(ctx context.Context, tx pgx.Tx, queries *ticketsdb.Quer
 		paidAt = s.now()
 	}
 	var err error
-	if order.Kind == "upgrade" {
+	switch order.Kind {
+	case "upgrade":
 		_, err = queries.CompleteUpgrade(ctx, ticketsdb.CompleteUpgradeParams{OrderID: order.ID, PaidAt: paidAt})
-	} else {
+	case "resale":
+		var codes []string
+		if codes, err = ticketCodes(1); err != nil {
+			return "", err
+		}
+		_, err = queries.CompleteResale(ctx, ticketsdb.CompleteResaleParams{OrderID: order.ID, PaidAt: paidAt, Code: codes[0]})
+	default:
 		var codes []string
 		if codes, err = ticketCodes(int(order.Quantity)); err != nil {
 			return "", err
@@ -198,12 +232,12 @@ func (s *Service) fulfil(ctx context.Context, tx pgx.Tx, queries *ticketsdb.Quer
 		_, err = queries.CompletePaidOrder(ctx, ticketsdb.CompletePaidOrderParams{OrderID: order.ID, PaidAt: paidAt, Codes: codes})
 	}
 	if errors.Is(err, pgx.ErrNoRows) {
-		return "unfulfillable", s.markRefundDue(ctx, queries, order)
+		return "unfulfillable", s.markRefundDue(ctx, queries, order, txn)
 	}
 	if err != nil {
 		return "", err
 	}
-	action := map[string]string{"purchase": "tickets.issued", "upgrade": "tickets.upgraded"}[order.Kind]
+	action := map[string]string{"purchase": "tickets.issued", "upgrade": "tickets.upgraded", "resale": "tickets.resold"}[order.Kind]
 	if err := audit.Record(ctx, tx, audit.Event{
 		ActorID: order.BuyerID, Action: action, SubjectType: "order", SubjectID: order.ID,
 		Metadata: map[string]any{"quantity": order.Quantity, "totalKobo": order.TotalKobo},
@@ -215,8 +249,8 @@ func (s *Service) fulfil(ctx context.Context, tx pgx.Tx, queries *ticketsdb.Quer
 
 // markRefundDue records that money came in that can't become tickets. Seats
 // still held for the order go back on sale.
-func (s *Service) markRefundDue(ctx context.Context, queries *ticketsdb.Queries, order ticketsdb.Order) error {
-	return queries.MarkRefundDue(ctx, order.ID)
+func (s *Service) markRefundDue(ctx context.Context, queries *ticketsdb.Queries, order ticketsdb.Order, txn paystack.Transaction) error {
+	return queries.MarkRefundDue(ctx, ticketsdb.MarkRefundDueParams{OrderID: order.ID, ProcessorFeeKobo: txn.ProcessorFee()})
 }
 
 // Cancel lets a buyer back out of a checkout they haven't paid for.
@@ -230,6 +264,10 @@ func (s *Service) Cancel(ctx context.Context, buyer auth.Principal, orderID stri
 // ExpireHolds gives back seats from checkouts that ran out of time. The
 // worker runs it every minute.
 func (s *Service) ExpireHolds(ctx context.Context) (int32, error) {
+	// Accepted resale bids nobody paid for in time lapse here too.
+	if err := s.queries.LapseResaleReservations(ctx); err != nil {
+		return 0, err
+	}
 	return s.queries.ExpireOrders(ctx)
 }
 
@@ -244,7 +282,8 @@ type Payment struct {
 type Order struct {
 	ID     string `json:"id"`
 	Status string `json:"status"`
-	// Kind is "purchase", or "upgrade" for moving a ticket to a better tier.
+	// Kind is "purchase", "upgrade" for moving a ticket to a better tier,
+	// or "resale" for buying someone's ticket from them.
 	Kind            string       `json:"kind"`
 	UpgradeTicketID *string      `json:"upgradeTicketId,omitempty"`
 	EventID         string       `json:"eventId"`
@@ -309,7 +348,7 @@ func (s *Service) Attendance(ctx context.Context, userID, eventID string) (strin
 }
 
 // DeletionBlockers stops an account being deleted while it holds tickets
-// for dates to come or is part-way through paying.
+// for dates to come, is part-way through paying, or has money in its wallet.
 func (s *Service) DeletionBlockers(ctx context.Context, userID string) ([]identity.Blocker, error) {
 	row, err := s.queries.TicketBlockers(ctx, userID)
 	if err != nil {
@@ -321,6 +360,12 @@ func (s *Service) DeletionBlockers(ctx context.Context, userID string) ([]identi
 	}
 	if row.PendingOrders > 0 {
 		blockers = append(blockers, identity.Blocker{Code: "PURCHASE_IN_PROGRESS", Count: int(row.PendingOrders), Message: "Finish or cancel the checkout first."})
+	}
+	if row.WalletKobo > 0 {
+		blockers = append(blockers, identity.Blocker{Code: "MONEY_IN_WALLET", Count: 1, Message: "Withdraw what's in your wallet first."})
+	}
+	if row.WithdrawalsOpen > 0 {
+		blockers = append(blockers, identity.Blocker{Code: "WITHDRAWAL_IN_PROGRESS", Count: int(row.WithdrawalsOpen), Message: "Wait for your withdrawal to arrive."})
 	}
 	return blockers, nil
 }

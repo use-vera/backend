@@ -24,6 +24,30 @@ import (
 // ErrNotConfigured means there's no secret key, so paid checkout is off.
 var ErrNotConfigured = errors.New("paystack: no secret key configured")
 
+// APIError is Paystack answering, but saying no.
+type APIError struct {
+	Method, Path string
+	StatusCode   int
+	Message      string
+}
+
+func (e *APIError) Error() string {
+	return fmt.Sprintf("paystack: %s %s failed (%d): %s", e.Method, e.Path, e.StatusCode, e.Message)
+}
+
+// NotFound reports whether Paystack said what was asked for doesn't exist.
+func NotFound(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+}
+
+// Refused reports whether Paystack answered and said no (as opposed to not
+// answering at all, when the outcome is unknown).
+func Refused(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode < 500
+}
+
 type Client struct {
 	secret  string
 	baseURL string
@@ -79,7 +103,7 @@ func (c *Client) call(ctx context.Context, method, path string, body any, out an
 	}
 	if response.StatusCode >= 300 || !parsed.Status {
 		// Paystack's message can name the customer; it goes to logs, never to clients.
-		return fmt.Errorf("paystack: %s %s failed (%d): %s", method, path, response.StatusCode, parsed.Message)
+		return &APIError{Method: method, Path: path, StatusCode: response.StatusCode, Message: parsed.Message}
 	}
 	if out != nil {
 		return json.Unmarshal(parsed.Data, out)
@@ -115,6 +139,31 @@ type Transaction struct {
 	AmountKobo int64     `json:"amount"`
 	Currency   string    `json:"currency"`
 	PaidAt     time.Time `json:"paid_at"`
+	// FeesKobo is what Paystack kept for processing it, when it says.
+	FeesKobo int64 `json:"fees"`
+}
+
+// EstimateFee is Paystack's charge for a local payment, for when a
+// response doesn't say: 1.5% plus ₦100 (no ₦100 under ₦2,500), at most
+// ₦2,000. https://paystack.com/pricing
+func EstimateFee(amountKobo int64) int64 {
+	if amountKobo <= 0 {
+		return 0
+	}
+	fee := (amountKobo*150 + 5000) / 10000
+	if amountKobo >= 250000 {
+		fee += 10000
+	}
+	return min(fee, 200000)
+}
+
+// ProcessorFee is what Paystack kept for a payment: what it reported, or
+// the estimate when it didn't.
+func (t Transaction) ProcessorFee() int64 {
+	if t.FeesKobo > 0 {
+		return t.FeesKobo
+	}
+	return EstimateFee(t.AmountKobo)
 }
 
 func (c *Client) Verify(ctx context.Context, reference string) (Transaction, error) {
@@ -152,4 +201,84 @@ type RefundRequest struct {
 // Paystack accepting it isn't the money arriving; that follows in days.
 func (c *Client) Refund(ctx context.Context, in RefundRequest) error {
 	return c.call(ctx, http.MethodPost, "/refund", in, nil)
+}
+
+// ---- banks and transfers ----
+
+type Bank struct {
+	Name string `json:"name"`
+	Code string `json:"code"`
+}
+
+// Banks lists the Nigerian banks Paystack can pay into.
+func (c *Client) Banks(ctx context.Context) ([]Bank, error) {
+	var out []Bank
+	err := c.call(ctx, http.MethodGet, "/bank?country=nigeria&currency=NGN&perPage=1000", nil, &out)
+	return out, err
+}
+
+type ResolvedAccount struct {
+	AccountNumber string `json:"account_number"`
+	AccountName   string `json:"account_name"`
+}
+
+// ResolveAccount looks up the name on a bank account.
+func (c *Client) ResolveAccount(ctx context.Context, accountNumber, bankCode string) (ResolvedAccount, error) {
+	var out ResolvedAccount
+	query := url.Values{"account_number": {accountNumber}, "bank_code": {bankCode}}
+	err := c.call(ctx, http.MethodGet, "/bank/resolve?"+query.Encode(), nil, &out)
+	return out, err
+}
+
+type RecipientRequest struct {
+	Type          string `json:"type"` // "nuban" for Nigerian bank accounts
+	Name          string `json:"name"`
+	AccountNumber string `json:"account_number"`
+	BankCode      string `json:"bank_code"`
+	Currency      string `json:"currency"`
+}
+
+type Recipient struct {
+	RecipientCode string `json:"recipient_code"`
+	Details       struct {
+		AccountName string `json:"account_name"`
+		BankName    string `json:"bank_name"`
+	} `json:"details"`
+}
+
+// CreateRecipient saves a bank account with Paystack to send transfers to.
+func (c *Client) CreateRecipient(ctx context.Context, in RecipientRequest) (Recipient, error) {
+	var out Recipient
+	err := c.call(ctx, http.MethodPost, "/transferrecipient", in, &out)
+	return out, err
+}
+
+type TransferRequest struct {
+	Source     string `json:"source"` // "balance"
+	AmountKobo int64  `json:"amount"`
+	Recipient  string `json:"recipient"`
+	Reference  string `json:"reference"`
+	Reason     string `json:"reason"`
+	Currency   string `json:"currency"`
+}
+
+type Transfer struct {
+	Reference    string `json:"reference"`
+	Status       string `json:"status"` // success, pending, failed, reversed, otp...
+	TransferCode string `json:"transfer_code"`
+}
+
+// SendTransfer pays out from Vera's Paystack balance. The reference makes
+// it safe to look up later; Paystack refuses a reference used before.
+func (c *Client) SendTransfer(ctx context.Context, in TransferRequest) (Transfer, error) {
+	var out Transfer
+	err := c.call(ctx, http.MethodPost, "/transfer", in, &out)
+	return out, err
+}
+
+// VerifyTransfer asks how a transfer went.
+func (c *Client) VerifyTransfer(ctx context.Context, reference string) (Transfer, error) {
+	var out Transfer
+	err := c.call(ctx, http.MethodGet, "/transfer/verify/"+url.PathEscape(reference), nil, &out)
+	return out, err
 }

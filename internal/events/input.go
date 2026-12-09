@@ -54,9 +54,12 @@ type EventInput struct {
 	FeeMode    *string          `json:"feeMode"`
 	// DoorOpensMinutes is how long before each date starts the door opens
 	// and tickets start working: 0 to 1440, two hours if left out.
-	DoorOpensMinutes *int32       `json:"doorOpensMinutes"`
-	Categories       *[]string    `json:"categories"`
-	Tiers            *[]TierInput `json:"tiers"`
+	DoorOpensMinutes *int32 `json:"doorOpensMinutes"`
+	// Resale is how ticket holders may resell; left out, resale and offers
+	// are on with a 25% cap and a 12-hour window to pay for an accepted offer.
+	Resale     *ResaleSettings `json:"resale"`
+	Categories *[]string       `json:"categories"`
+	Tiers      *[]TierInput    `json:"tiers"`
 	// Publish puts a new event live straight away instead of saving a draft.
 	Publish bool `json:"publish"`
 }
@@ -109,6 +112,16 @@ func cleanImageURL(raw *string) (*string, error) {
 
 // clean validates and normalizes the fields present. create says whether the
 // required ones must be there.
+// ResaleSettings is the organizer's say over reselling their tickets.
+type ResaleSettings struct {
+	Enabled   *bool `json:"enabled"`
+	AllowBids *bool `json:"allowBids"`
+	// MaxMarkupPct caps a resale price above what the seller paid (0-100).
+	MaxMarkupPct *int32 `json:"maxMarkupPct"`
+	// BidWindowHours is how long a bidder has to pay once accepted (1-72).
+	BidWindowHours *int32 `json:"bidWindowHours"`
+}
+
 func (in EventInput) clean(create bool) (EventInput, error) {
 	var out EventInput
 	var err error
@@ -184,6 +197,17 @@ func (in EventInput) clean(create bool) (EventInput, error) {
 			return out, invalid("doorOpensMinutes", "Doors can open up to 24 hours (1440 minutes) before the start.")
 		}
 		out.DoorOpensMinutes = in.DoorOpensMinutes
+	}
+
+	if in.Resale != nil {
+		r := *in.Resale
+		if r.MaxMarkupPct != nil && (*r.MaxMarkupPct < 0 || *r.MaxMarkupPct > 100) {
+			return out, invalid("resale.maxMarkupPct", "Allow between 0% and 100% above the price paid.")
+		}
+		if r.BidWindowHours != nil && (*r.BidWindowHours < 1 || *r.BidWindowHours > 72) {
+			return out, invalid("resale.bidWindowHours", "Give buyers 1 to 72 hours to pay for an accepted offer.")
+		}
+		out.Resale = &r
 	}
 
 	if in.Categories != nil {

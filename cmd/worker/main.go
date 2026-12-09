@@ -15,11 +15,13 @@ import (
 	"github.com/use-vera/backend/internal/config"
 	"github.com/use-vera/backend/internal/db"
 	"github.com/use-vera/backend/internal/events"
+	"github.com/use-vera/backend/internal/featured"
 	"github.com/use-vera/backend/internal/jobs"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/wallet"
 )
 
 func main() {
@@ -61,10 +63,19 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	eventsService := events.NewService(pool, cfg.PlatformFeeBps)
+	eventsService := events.NewService(pool, events.Fees{Bps: cfg.PlatformFeeBps, FlatKobo: cfg.PlatformFeeFlatKobo})
+	paystackClient := paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL)
 	ticketsService, err := tickets.NewService(tickets.Options{
-		Pool: pool, Paystack: paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL),
+		Pool: pool, Paystack: paystackClient,
 		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Emails: queue,
+	})
+	if err != nil {
+		return err
+	}
+	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
+	walletService, err := wallet.NewService(wallet.Options{
+		Pool: pool, Paystack: paystackClient, Emails: queue,
+		PayoutFeeMultiple: int64(cfg.PayoutFeeMultiple), SettleAfter: cfg.SettleAfter, PayoutHold: cfg.PayoutHold,
 	})
 	if err != nil {
 		return err
@@ -83,6 +94,10 @@ func run() error {
 		every("notify_waitlists", time.Minute, ticketsService.NotifyWaitlists, "told waitlists seats are back"),
 		every("send_refunds", time.Minute, ticketsService.SendRefunds, "sent refunds to Paystack"),
 		every("send_event_updates", time.Minute, ticketsService.SendEventUpdates, "emailed event updates"),
+		every("settle_wallets", 5*time.Minute, walletService.Settle, "made money from finished dates available"),
+		every("send_withdrawals", time.Minute, walletService.SendWithdrawals, "handled withdrawals"),
+		every("expire_featured", time.Minute, featuredService.ExpireHolds, "released unpaid featured days"),
+		every("featured_refunds", 5*time.Minute, featuredService.SendRefunds, "refunded late featured payments"),
 		jobs.Periodic{
 			// Seats held by checkouts that ran out of time go back on sale.
 			Name: "expire_holds", Every: time.Minute,

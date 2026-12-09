@@ -62,7 +62,8 @@ INSERT INTO events (
     latitude, longitude, geofence_radius_m, starts_at, ends_at, timezone,
     recurrence, recurrence_interval, recurrence_days, recurrence_day_of_month, recurrence_week_of_month,
     recurrence_weekday, recurrence_until, occurrences_through, series_ends_at,
-    is_paid, price_from_kobo, capacity, platform_fee_bps, fee_mode, door_opens_minutes, published_at
+    is_paid, price_from_kobo, capacity, platform_fee_bps, platform_fee_flat_kobo, fee_mode, door_opens_minutes,
+    resale_enabled, resale_allow_bids, resale_max_markup_pct, resale_bid_window_hours, published_at
 ) VALUES (
     $1, $2, $3, $4, $5,
     $6, $7, $8, $9,
@@ -71,7 +72,8 @@ INSERT INTO events (
     $19, $20, $21,
     $22, $23, $24,
     $25, $26, $27,
-    $28, $29, $30,
+    $28, $29, $30, $31,
+    $32, $33, $34, $35,
     CASE WHEN $3::text = 'published' THEN now() END
 )
 RETURNING id
@@ -106,8 +108,13 @@ type CreateEventParams struct {
 	PriceFromKobo         int64
 	Capacity              int32
 	PlatformFeeBps        int32
+	PlatformFeeFlatKobo   int64
 	FeeMode               string
 	DoorOpensMinutes      int32
+	ResaleEnabled         bool
+	ResaleAllowBids       bool
+	ResaleMaxMarkupPct    int32
+	ResaleBidWindowHours  int32
 }
 
 func (q *Queries) CreateEvent(ctx context.Context, arg CreateEventParams) (string, error) {
@@ -140,8 +147,13 @@ func (q *Queries) CreateEvent(ctx context.Context, arg CreateEventParams) (strin
 		arg.PriceFromKobo,
 		arg.Capacity,
 		arg.PlatformFeeBps,
+		arg.PlatformFeeFlatKobo,
 		arg.FeeMode,
 		arg.DoorOpensMinutes,
+		arg.ResaleEnabled,
+		arg.ResaleAllowBids,
+		arg.ResaleMaxMarkupPct,
+		arg.ResaleBidWindowHours,
 	)
 	var id string
 	err := row.Scan(&id)
@@ -337,9 +349,10 @@ WITH chosen AS (
 SELECT
     e.id, e.organizer_id, e.status, e.name, e.description, e.image_url, e.address, e.city, e.country,
     e.latitude, e.longitude, e.geofence_radius_m, e.starts_at, e.ends_at, e.timezone, e.currency, e.door_opens_minutes,
+    e.resale_enabled, e.resale_allow_bids, e.resale_max_markup_pct, e.resale_bid_window_hours,
     e.recurrence, e.recurrence_interval, e.recurrence_days, e.recurrence_day_of_month, e.recurrence_week_of_month,
     e.recurrence_weekday, e.recurrence_until, e.series_ends_at,
-    e.is_paid, e.price_from_kobo, e.capacity, e.fee_mode, e.platform_fee_bps, e.published_at,
+    e.is_paid, e.price_from_kobo, e.capacity, e.fee_mode, e.platform_fee_bps, e.platform_fee_flat_kobo, e.published_at,
     e.cancelled_at, e.cancellation_reason, e.saved_count,
     o.full_name AS organizer_name, o.handle AS organizer_handle, o.avatar_url AS organizer_avatar_url,
     e.venue_id, v.name AS venue_name, v.verified AS venue_verified,
@@ -422,6 +435,10 @@ type GetEventPageRow struct {
 	Timezone              string
 	Currency              string
 	DoorOpensMinutes      int32
+	ResaleEnabled         bool
+	ResaleAllowBids       bool
+	ResaleMaxMarkupPct    int32
+	ResaleBidWindowHours  int32
 	Recurrence            string
 	RecurrenceInterval    int16
 	RecurrenceDays        []int16
@@ -435,6 +452,7 @@ type GetEventPageRow struct {
 	Capacity              int32
 	FeeMode               string
 	PlatformFeeBps        int32
+	PlatformFeeFlatKobo   int64
 	PublishedAt           *time.Time
 	CancelledAt           *time.Time
 	CancellationReason    string
@@ -485,6 +503,10 @@ func (q *Queries) GetEventPage(ctx context.Context, arg GetEventPageParams) (Get
 		&i.Timezone,
 		&i.Currency,
 		&i.DoorOpensMinutes,
+		&i.ResaleEnabled,
+		&i.ResaleAllowBids,
+		&i.ResaleMaxMarkupPct,
+		&i.ResaleBidWindowHours,
 		&i.Recurrence,
 		&i.RecurrenceInterval,
 		&i.RecurrenceDays,
@@ -498,6 +520,7 @@ func (q *Queries) GetEventPage(ctx context.Context, arg GetEventPageParams) (Get
 		&i.Capacity,
 		&i.FeeMode,
 		&i.PlatformFeeBps,
+		&i.PlatformFeeFlatKobo,
 		&i.PublishedAt,
 		&i.CancelledAt,
 		&i.CancellationReason,
@@ -1220,18 +1243,22 @@ WITH changed AS (
         series_ends_at    = CASE WHEN $12 THEN $24::timestamptz ELSE ev.series_ends_at END,
         fee_mode          = COALESCE($25, ev.fee_mode),
         door_opens_minutes = COALESCE($26, ev.door_opens_minutes),
-        is_paid           = COALESCE($27, ev.is_paid),
-        price_from_kobo   = COALESCE($28, ev.price_from_kobo),
-        capacity          = COALESCE($29, ev.capacity),
+        resale_enabled = COALESCE($27, ev.resale_enabled),
+        resale_allow_bids = COALESCE($28, ev.resale_allow_bids),
+        resale_max_markup_pct = COALESCE($29, ev.resale_max_markup_pct),
+        resale_bid_window_hours = COALESCE($30, ev.resale_bid_window_hours),
+        is_paid           = COALESCE($31, ev.is_paid),
+        price_from_kobo   = COALESCE($32, ev.price_from_kobo),
+        capacity          = COALESCE($33, ev.capacity),
         updated_at        = now()
-    WHERE ev.id = $30 AND ev.status <> 'cancelled'
+    WHERE ev.id = $34 AND ev.status <> 'cancelled'
     RETURNING ev.id
 ), matched AS (
     SELECT c.id FROM categories c
-    WHERE $31::boolean AND c.slug = ANY($32::text[]) AND c.is_active
+    WHERE $35::boolean AND c.slug = ANY($36::text[]) AND c.is_active
 ), removed AS (
     DELETE FROM event_categories ec USING changed
-    WHERE $31::boolean AND ec.event_id = changed.id
+    WHERE $35::boolean AND ec.event_id = changed.id
       AND ec.category_id NOT IN (SELECT m.id FROM matched m)
 ), added AS (
     INSERT INTO event_categories (event_id, category_id)
@@ -1242,9 +1269,9 @@ WITH changed AS (
     -- Ticket holders hear about changes to a live event (the worker emails
     -- them, a few edits in a row going out as one message).
     INSERT INTO event_updates (event_id, kind, message, author_id)
-    SELECT c.id, 'changed', $33::text, $34::uuid
+    SELECT c.id, 'changed', $37::text, $38::uuid
     FROM changed c JOIN events ev ON ev.id = c.id
-    WHERE $33::text IS NOT NULL AND ev.status = 'published'
+    WHERE $37::text IS NOT NULL AND ev.status = 'published'
 )
 SELECT EXISTS (SELECT 1 FROM changed) AS updated, (SELECT count(*) FROM matched)::integer AS matched
 `
@@ -1276,6 +1303,10 @@ type UpdateEventParams struct {
 	SeriesEndsAt          time.Time
 	FeeMode               *string
 	DoorOpensMinutes      *int32
+	ResaleEnabled         *bool
+	ResaleAllowBids       *bool
+	ResaleMaxMarkupPct    *int32
+	ResaleBidWindowHours  *int32
 	IsPaid                *bool
 	PriceFromKobo         *int64
 	Capacity              *int32
@@ -1323,6 +1354,10 @@ func (q *Queries) UpdateEvent(ctx context.Context, arg UpdateEventParams) (Updat
 		arg.SeriesEndsAt,
 		arg.FeeMode,
 		arg.DoorOpensMinutes,
+		arg.ResaleEnabled,
+		arg.ResaleAllowBids,
+		arg.ResaleMaxMarkupPct,
+		arg.ResaleBidWindowHours,
 		arg.IsPaid,
 		arg.PriceFromKobo,
 		arg.Capacity,

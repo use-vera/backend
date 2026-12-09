@@ -21,6 +21,7 @@ import (
 	"github.com/use-vera/backend/internal/discovery"
 	"github.com/use-vera/backend/internal/door"
 	"github.com/use-vera/backend/internal/events"
+	"github.com/use-vera/backend/internal/featured"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/jobs"
 	"github.com/use-vera/backend/internal/pages"
@@ -30,6 +31,7 @@ import (
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/wallet"
 )
 
 func main() {
@@ -77,10 +79,20 @@ func run() error {
 
 	tokens := auth.NewTokens(cfg.AccessTokenKey, cfg.AccessTokenTTL)
 	revocations := identity.NewRevocations(cache, cfg.AccessTokenTTL)
-	eventsService := events.NewService(pool, cfg.PlatformFeeBps)
+	eventsService := events.NewService(pool, events.Fees{Bps: cfg.PlatformFeeBps, FlatKobo: cfg.PlatformFeeFlatKobo})
+	paystackClient := paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL)
+	walletService, err := wallet.NewService(wallet.Options{
+		Pool: pool, Paystack: paystackClient, Emails: queue,
+		PayoutFeeMultiple: int64(cfg.PayoutFeeMultiple), SettleAfter: cfg.SettleAfter, PayoutHold: cfg.PayoutHold,
+	})
+	if err != nil {
+		return err
+	}
+	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
 	ticketsService, err := tickets.NewService(tickets.Options{
-		Pool: pool, Paystack: paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL),
-		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs,
+		Pool: pool, Paystack: paystackClient, Emails: queue,
+		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Transfers: walletService.TransferWebhook,
+		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
 	})
 	if err != nil {
 		return err
@@ -94,6 +106,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	walletService.SetCodes(identityService)
 	limiter := ratelimit.New(cache)
 	identityHandlers := identity.NewHandlers(identityService, tokens, revocations, limiter)
 	peopleService := people.NewService(pool)
@@ -101,6 +114,8 @@ func run() error {
 	eventsHandlers := events.NewHandlers(eventsService, tokens, revocations, limiter)
 	pagesHandlers := pages.NewHandlers(pages.NewService(pool, eventsService), tokens, revocations, limiter)
 	ticketsHandlers := tickets.NewHandlers(ticketsService, tokens, revocations, limiter)
+	walletHandlers := wallet.NewHandlers(walletService, tokens, revocations, limiter)
+	featuredHandlers := featured.NewHandlers(featuredService, tokens, revocations, limiter)
 	doorHandlers := door.NewHandlers(door.NewService(pool, cfg.TicketKey), tokens, revocations, limiter)
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
@@ -109,7 +124,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,
