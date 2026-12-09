@@ -24,6 +24,7 @@ import (
 	"github.com/use-vera/backend/internal/realtime"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/together"
 	"github.com/use-vera/backend/internal/uploads"
 	"github.com/use-vera/backend/internal/wallet"
 )
@@ -86,6 +87,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	togetherService := together.NewService(together.Options{
+		Pool: pool, Paystack: paystackClient, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs,
+	})
 	uploadsService := uploads.NewService(pool, uploads.NewCloudinary(cfg.CloudinaryCloudName, cfg.CloudinaryAPIKey, cfg.CloudinaryAPISecret, cfg.CloudinaryBaseURL))
 	feedService := feed.NewService(pool, uploadsService, notifyService, realtime.NewPublisher())
 	every := func(name string, interval time.Duration, run func(context.Context) (int, error), message string) jobs.Periodic {
@@ -102,6 +106,7 @@ func run() error {
 		every("delete_old_notifications", time.Hour, notifyService.Cleanup, "deleted old notifications"),
 		every("delete_old_posts", time.Hour, feedService.Cleanup, "deleted feed posts past 14 days"),
 		every("delete_stale_uploads", 6*time.Hour, uploadsService.Cleanup, "forgot unused upload permissions"),
+		every("together_refunds", 5*time.Minute, togetherService.SendRefunds, "refunded Together paybacks"),
 		every("send_receipts", time.Minute, ticketsService.SendReceipts, "sent receipts"),
 		every("notify_waitlists", time.Minute, ticketsService.NotifyWaitlists, "told waitlists seats are back"),
 		every("send_refunds", time.Minute, ticketsService.SendRefunds, "sent refunds to Paystack"),

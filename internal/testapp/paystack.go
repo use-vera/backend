@@ -109,6 +109,9 @@ func (f *FakePaystack) serve(w http.ResponseWriter, r *http.Request) {
 			json.NewEncoder(w).Encode(map[string]any{"status": false, "message": "Transaction not refundable"})
 			return
 		}
+		if body.Amount == 0 {
+			body.Amount = f.paid[body.Transaction] // no amount: the whole payment, as Paystack does
+		}
 		f.Refunded[body.Transaction] += body.Amount
 		json.NewEncoder(w).Encode(map[string]any{"status": true, "message": "Refund has been queued for processing", "data": map[string]any{"status": "pending"}})
 	case r.Method == http.MethodGet && r.URL.Path == "/bank":

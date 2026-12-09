@@ -25,6 +25,21 @@ var errTransferNotFound = apierr.New(404, "TRANSFER_NOT_FOUND", "That offer isn'
 // Send offers a ticket to someone by id or @handle. It stays the sender's
 // until they accept, and can be used at the door until then.
 func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID, toUserID, toHandle string) (string, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	transferID, err := s.SendWithin(ctx, tx, sender, ticketID, toUserID, toHandle)
+	if err != nil {
+		return "", err
+	}
+	return transferID, tx.Commit(ctx)
+}
+
+// SendWithin offers a ticket inside the caller's transaction, for a feature
+// that records something with the offer (a Together share).
+func (s *Service) SendWithin(ctx context.Context, tx pgx.Tx, sender auth.Principal, ticketID, toUserID, toHandle string) (string, error) {
 	params := ticketsdb.SendTicketParams{TicketID: ticketID, FromUserID: sender.UserID}
 	switch {
 	case toUserID != "":
@@ -35,11 +50,6 @@ func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID, toU
 	default:
 		return "", invalid("to", "Say who to send it to.")
 	}
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return "", err
-	}
-	defer tx.Rollback(ctx)
 	row, err := s.queries.WithTx(tx).SendTicket(ctx, params)
 	if isUnique(err, "ticket_transfers_open_idx") {
 		return "", apierr.Conflict("ALREADY_OFFERED", "This ticket is already on offer to someone. Cancel that first.")
@@ -58,9 +68,6 @@ func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID, toU
 		Title: row.EventName, Body: row.SenderName + " sent you a ticket. Accept it to make it yours.",
 		Data: map[string]string{"transferId": row.TransferID},
 	}); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return "", err
 	}
 	return row.TransferID, nil

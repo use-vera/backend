@@ -2098,6 +2098,178 @@ paths:
         "200": { description: "deleted" }
         "404": { description: "COMMENT_NOT_FOUND" }
 
+  /v2/together:
+    post:
+      summary: Start (or open) my group for a date
+      description: >
+        One group per person per date, for a date that's on and still to come; opening it again returns the same group. The group has its own chat (conversationId), which joined members are in. A group holds 12 people, its owner included.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [dateId]
+              properties:
+                dateId: { type: string, format: uuid }
+      responses:
+        "200": { description: "group" }
+        "409": { description: "DATE_NOT_OPEN" }
+    get:
+      summary: Groups I'm in or invited to
+      parameters:
+        - { name: dateId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "items (id, eventId, dateId, eventName, startsAt, isOwner, myStatus, joinedCount)" }
+
+  /v2/together/{groupId}:
+    get:
+      summary: A group
+      description: >
+        For its members and people invited; anyone else gets GROUP_NOT_FOUND. Members (joined or invited) and shares: every share for the owner, only your own for a friend. A share is open (owed), on_me, paid, refund_due, refunded or cancelled; totalKobo is what the friend pays (the ticket's price plus Paystack's fee).
+      parameters:
+        - { name: groupId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "group (id, eventId, dateId, eventName, eventImageUrl, startsAt, endsAt, ownerId, conversationId, open, isOwner, myStatus, members, shares)" }
+
+  /v2/together/{groupId}/invites:
+    post:
+      summary: Invite people (owner)
+      description: >
+        1 to 11 at a time, while the date is still to come. People who can't be asked (yourself, deleted accounts, anyone across a block, people already in or asked) are skipped silently; if the rest don't fit in 12, nobody is added (GROUP_FULL). Invitees are told. 60 an hour.
+      parameters:
+        - { name: groupId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userIds]
+              properties:
+                userIds: { type: array, minItems: 1, maxItems: 11, items: { type: string, format: uuid } }
+      responses:
+        "200": { description: "invited (ids actually asked), group" }
+        "404": { description: "GROUP_NOT_FOUND (not yours, or the date has passed)" }
+        "409": { description: "GROUP_FULL" }
+
+  /v2/together/{groupId}/respond:
+    post:
+      summary: Answer an invite
+      description: Yes joins the group and its chat (the owner is told); no declines.
+      parameters:
+        - { name: groupId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [accept]
+              properties:
+                accept: { type: boolean }
+      responses:
+        "200": { description: "accepted, group (when accepted)" }
+        "409": { description: "NO_INVITE" }
+
+  /v2/together/{groupId}/leave:
+    post:
+      summary: Leave a group
+      description: Leaves its chat too. Tickets you got and what you owe stay. The owner can't leave their own group.
+      parameters:
+        - { name: groupId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "left" }
+
+  /v2/together/{groupId}/members/{userId}/remind:
+    post:
+      summary: Remind someone who hasn't answered (owner)
+      description: Once a day per person.
+      parameters:
+        - { name: groupId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "reminded" }
+        "429": { description: "REMIND_LIMIT" }
+
+  /v2/together/{groupId}/tickets:
+    post:
+      summary: Send a friend one of my tickets (owner)
+      description: >
+        One of your own unused tickets for the group's date, to someone who has joined. It's offered to them like any sent ticket (they accept it) and they owe what you paid for it, unless onMe is set or it was free. Sending it again after an offer was declined or withdrawn starts afresh.
+      parameters:
+        - { name: groupId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [ticketId, userId]
+              properties:
+                ticketId: { type: string, format: uuid }
+                userId: { type: string, format: uuid }
+                onMe: { type: boolean }
+      responses:
+        "201": { description: "group" }
+        "403": { description: "OWNER_ONLY" }
+        "409": { description: "NOT_A_MEMBER, TICKET_NOT_SENDABLE, ALREADY_OFFERED" }
+
+  /v2/together/shares/{shareId}/on-me:
+    post:
+      summary: Let a friend off paying (owner)
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "status (on_me)" }
+        "409": { description: "SHARE_NOT_OPEN" }
+
+  /v2/together/shares/{shareId}/nudge:
+    post:
+      summary: Remind a friend who owes you (owner)
+      description: Once a day.
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "nudged" }
+        "409": { description: "SHARE_NOT_OPEN" }
+        "429": { description: "NUDGE_LIMIT" }
+
+  /v2/together/shares/{shareId}/pay:
+    post:
+      summary: Pay the owner back (the friend)
+      description: >
+        Once you've accepted the ticket, while the date is on. You pay the ticket's price plus Paystack's fee; Vera takes nothing, and the owner can withdraw it straight away. Asking again returns the same payment. Open authorizationUrl, then call verify (the webhook also settles it). 30 an hour.
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                returnUrl: { type: string }
+      responses:
+        "200": { description: "payment (shareId, amountKobo, feeKobo, totalKobo, reference, authorizationUrl, status)" }
+        "409": { description: "TICKET_NOT_ACCEPTED, ALREADY_PAID, SHARE_NOT_OPEN, DATE_CANCELLED" }
+        "404": { description: "SHARE_NOT_FOUND (also when it isn't yours)" }
+
+  /v2/together/shares/{shareId}/verify:
+    post:
+      summary: Check a payback with Paystack
+      description: >
+        Settles it if Paystack says it's paid. A payment that can't count (the share was waived or cancelled meanwhile, or the amount was wrong) is refunded. If the date is called off, paid shares are refunded in full and the price comes back out of the owner's wallet; Vera bears Paystack's fee.
+      parameters:
+        - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "group" }
+
 components:
   securitySchemes:
     bearer:

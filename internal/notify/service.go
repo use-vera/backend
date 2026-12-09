@@ -50,6 +50,10 @@ const (
 	KindDirectMessage     Kind = "direct_message"
 	KindEventChatMention  Kind = "event_chat_mention"
 	KindPostComment       Kind = "post_comment"
+	KindTogetherInvite    Kind = "together_invite"
+	KindTogetherJoined    Kind = "together_joined"
+	KindTogetherNudge     Kind = "together_nudge"
+	KindTogetherPaid      Kind = "together_paid"
 )
 
 var topics = map[Kind]Topic{
@@ -63,6 +67,12 @@ var topics = map[Kind]Topic{
 	KindDirectMessage:     TopicSocial,
 	KindEventChatMention:  TopicEventChat,
 	KindPostComment:       TopicEventChat,
+	// Going together is about tickets and money between friends: it
+	// always pushes, as in v1.
+	KindTogetherInvite: TopicNone,
+	KindTogetherJoined: TopicNone,
+	KindTogetherNudge:  TopicNone,
+	KindTogetherPaid:   TopicNone,
 }
 
 // pushOnly kinds light up the phone but stay out of the inbox: messages are

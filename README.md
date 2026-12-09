@@ -9,7 +9,7 @@ tickets and payments; the door; and money (a double-entry wallet,
 settlement, payout accounts, withdrawals, resale with offers, featured
 days, sales, insights and exports). Milestone 6 (social and realtime) is
 under way: the notification inbox, push, the realtime socket, direct
-messages, event chat, uploads and the event feed are built. Together groups are next.
+messages, event chat, uploads, the event feed and Together groups are built.
 
 To try the API, import `api/postman/vera-v2.postman_collection.json` into
 Postman, set `email`, and run "1. Sign in" (the code is in `make worker`'s output).
@@ -104,6 +104,7 @@ other projects.
 | `internal/messaging` | Conversations: direct messages, event chat with mentions (and Together group chats) |
 | `internal/uploads` | Signed direct uploads to Cloudinary, checked before use |
 | `internal/feed` | An event's feed: posts with photos and videos, likes, comments |
+| `internal/together` | Going together: groups, invites, sending tickets, paying the owner back |
 | `internal/realtime` | The WebSocket: tickets, topics, and events published with Postgres NOTIFY |
 | `internal/paystack` | The Paystack client and webhook signatures |
 | `internal/geo` | Which country a point is in |
@@ -144,6 +145,7 @@ Each feature gets its own `internal/<domain>` package with its SQL, handlers and
 - Realtime events go out with Postgres NOTIFY inside the change's transaction, so nothing is announced for a change that rolled back. Clients send nothing over the socket except which topics to follow; every write is an HTTP request.
 - Messages: only members see a conversation; only the sender edits or unsends; a block or a deleted account closes a direct conversation (still readable). A retried send with the same clientId posts once, even when retries race. Deleting an account unsends everything the person wrote. An event's chat is open to its host, door staff and ticket holders only; mentions only reach people in it, and only the host may mention everyone (5 times an hour).
 - Uploads go straight to Cloudinary under a permission the server signs for one file it names, with fixed formats and no overwriting. Cloudinary can't limit size, so each file is looked up and checked (kind, format, size) before a post may use it, and it can be used once. The API secret never leaves the server.
+- Together paybacks: the server sets the amount (the ticket's price plus Paystack's fee, gross-up so the owner gets the full price); a payment counts only when Paystack confirms it, once; one that can't count is refunded; a called-off date refunds paid shares. Every payback and refund is a balanced ledger write.
 - A push job carries only notification ids; the worker reads the rest. Nobody is notified about someone they've blocked, or who blocked them.
 - Someone who has blocked you looks exactly like someone who doesn't exist.
 - Postgres and Redis must use TLS in staging and production.

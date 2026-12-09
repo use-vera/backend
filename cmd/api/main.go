@@ -35,6 +35,7 @@ import (
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/together"
 	"github.com/use-vera/backend/internal/uploads"
 	"github.com/use-vera/backend/internal/wallet"
 )
@@ -97,15 +98,23 @@ func run() error {
 		return err
 	}
 	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
+	// Built once tickets exists (it sends Together's tickets); the payment
+	// webhook reaches it through the closure below.
+	var togetherService *together.Service
 	ticketsService, err := tickets.NewService(tickets.Options{
 		Pool: pool, Paystack: paystackClient, Emails: queue, Notifier: notifyService,
 		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Transfers: walletService.TransferWebhook,
 		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
+		Together:       func(ctx context.Context, txn paystack.Transaction) error { return togetherService.Confirm(ctx, txn) },
+		TogetherPrefix: together.ReferencePrefix,
 	})
 	if err != nil {
 		return err
 	}
 	eventsService.SetAttendance(ticketsService.Attendance)
+	togetherService = together.NewService(together.Options{
+		Pool: pool, Paystack: paystackClient, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs,
+	})
 	identityService, err := identity.NewService(identity.Options{
 		Pool: pool, Tokens: tokens, Cipher: cipher, FieldKey: cfg.FieldKey,
 		Emails: queue, Revocations: revocations, RefreshTTL: cfg.RefreshTokenTTL,
@@ -116,6 +125,7 @@ func run() error {
 	}
 	walletService.SetCodes(identityService)
 	limiter := ratelimit.New(cache)
+	togetherHandlers := together.NewHandlers(togetherService, tokens, revocations, limiter)
 	identityHandlers := identity.NewHandlers(identityService, tokens, revocations, limiter)
 	notifyHandlers := notify.NewHandlers(notifyService, tokens, revocations)
 	peopleService := people.NewService(pool, notifyService)
@@ -146,7 +156,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

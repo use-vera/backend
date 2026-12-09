@@ -56,6 +56,8 @@ type Service struct {
 	transfers  func(ctx context.Context, event, reference string) error
 	featured   func(ctx context.Context, txn paystack.Transaction) error
 	featuredAt string
+	together   func(ctx context.Context, txn paystack.Transaction) error
+	togetherAt string
 	now        func() time.Time
 }
 
@@ -75,6 +77,10 @@ type Options struct {
 	// with FeaturedPrefix), which also arrive at the payment webhook.
 	Featured       func(ctx context.Context, txn paystack.Transaction) error
 	FeaturedPrefix string
+	// Together handles friends paying a Together group's owner back
+	// (references starting with TogetherPrefix).
+	Together       func(ctx context.Context, txn paystack.Transaction) error
+	TogetherPrefix string
 }
 
 func NewService(options Options) (*Service, error) {
@@ -85,7 +91,8 @@ func NewService(options Options) (*Service, error) {
 	return &Service{
 		pool: options.Pool, queries: ticketsdb.New(options.Pool), paystack: options.Paystack,
 		signer: signer, returnURLs: options.ReturnURLs, emails: options.Emails, notifier: options.Notifier, transfers: options.Transfers,
-		featured: options.Featured, featuredAt: options.FeaturedPrefix, now: time.Now,
+		featured: options.Featured, featuredAt: options.FeaturedPrefix,
+		together: options.Together, togetherAt: options.TogetherPrefix, now: time.Now,
 	}, nil
 }
 
@@ -132,6 +139,9 @@ func (s *Service) Webhook(ctx context.Context, rawBody []byte, signature string)
 	}
 	if s.featured != nil && s.featuredAt != "" && strings.HasPrefix(hook.Data.Reference, s.featuredAt) {
 		return s.featured(ctx, hook.Data)
+	}
+	if s.together != nil && s.togetherAt != "" && strings.HasPrefix(hook.Data.Reference, s.togetherAt) {
+		return s.together(ctx, hook.Data)
 	}
 	return s.confirm(ctx, "webhook", hook.Event, hook.Data.Reference, hook.Data)
 }

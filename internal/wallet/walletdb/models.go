@@ -331,6 +331,7 @@ type LedgerEntry struct {
 	CreatedAt         time.Time
 	ListingID         *string
 	FeaturedBookingID *string
+	TogetherShareID   *string
 }
 
 type Message struct {
@@ -574,6 +575,45 @@ type TierSale struct {
 	TierID       string
 	Sold         int32
 	Held         int32
+}
+
+type TogetherGroup struct {
+	ID             string
+	EventID        string
+	DateID         string
+	OwnerID        string
+	ConversationID string
+	CreatedAt      time.Time
+}
+
+type TogetherMember struct {
+	GroupID        string
+	UserID         string
+	Status         string
+	InvitedAt      time.Time
+	RespondedAt    *time.Time
+	LastRemindedAt *time.Time
+}
+
+type TogetherShare struct {
+	ID               string
+	GroupID          string
+	TicketID         string
+	TransferID       string
+	OwnerID          string
+	MemberID         string
+	AmountKobo       int64
+	FeeKobo          int64
+	Currency         string
+	Status           string
+	PaymentReference *string
+	AuthorizationUrl *string
+	ProcessorFeeKobo *int64
+	LastNudgedAt     *time.Time
+	PaidAt           *time.Time
+	RefundedAt       *time.Time
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }
 
 type Upload struct {

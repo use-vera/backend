@@ -193,8 +193,9 @@ type Webhook struct {
 // than was paid, for a part refund.
 type RefundRequest struct {
 	Transaction string `json:"transaction"` // the payment's reference
-	AmountKobo  int64  `json:"amount"`
-	Currency    string `json:"currency,omitempty"`
+	// Left out, Paystack refunds the whole transaction.
+	AmountKobo int64  `json:"amount,omitempty"`
+	Currency   string `json:"currency,omitempty"`
 }
 
 // Refund asks Paystack to return money to the card or account that paid.

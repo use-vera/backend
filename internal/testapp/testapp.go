@@ -47,6 +47,7 @@ import (
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/together"
 	"github.com/use-vera/backend/internal/uploads"
 	"github.com/use-vera/backend/internal/wallet"
 )
@@ -106,6 +107,7 @@ type App struct {
 	// Cloudinary stands in for Cloudinary: uploads land in it.
 	Cloudinary *FakeCloudinary
 	Feed       *feed.Service
+	Together   *together.Service
 	// Notify sends notifications; Expo catches their pushes.
 	Notify *notify.Service
 	Expo   *FakeExpo
@@ -150,11 +152,14 @@ func New(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	featuredService := featured.NewService(pool, paystackClient, []string{"vera://checkout/done"})
+	var togetherService *together.Service
 	ticketsService, err := tickets.NewService(tickets.Options{
 		Pool: pool, Paystack: paystackClient,
 		TicketKey: ticketKey, ReturnURLs: []string{"vera://checkout/done", "https://vera.tickets/checkout/done"},
 		Emails: box, Notifier: notifyService, Transfers: walletService.TransferWebhook,
 		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
+		Together:       func(ctx context.Context, txn paystack.Transaction) error { return togetherService.Confirm(ctx, txn) },
+		TogetherPrefix: together.ReferencePrefix,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -169,8 +174,12 @@ func New(t *testing.T) *App {
 	if err != nil {
 		t.Fatal(err)
 	}
+	togetherService = together.NewService(together.Options{
+		Pool: pool, Paystack: paystackClient, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: []string{"vera://checkout/done"},
+	})
 	walletService.SetCodes(service)
 	limiter := ratelimit.New(cache)
+	togetherHandlers := together.NewHandlers(togetherService, tokens, revocations, limiter)
 	handlers := identity.NewHandlers(service, tokens, revocations, limiter)
 	notifyHandlers := notify.NewHandlers(notifyService, tokens, revocations)
 	peopleService := people.NewService(pool, notifyService)
@@ -200,11 +209,11 @@ func New(t *testing.T) *App {
 
 	return &App{
 		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService,
-		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService,
+		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService, Together: togetherService,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes},
 		}),
 	}
 }

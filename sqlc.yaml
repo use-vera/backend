@@ -157,3 +157,12 @@ sql:
         out: internal/feed/feeddb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/together.sql
+    gen:
+      go:
+        package: togetherdb
+        out: internal/together/togetherdb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
