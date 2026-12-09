@@ -2270,6 +2270,92 @@ paths:
       responses:
         "200": { description: "group" }
 
+
+  /v2/me/assistant:
+    get:
+      summary: Vera's settings and today's allowance
+      description: >
+        What she may use (sees: location, weather, following, calendar, budget), the weekly budget she plans around, whether she's on, and usage (used, limit, remaining) for today, a Lagos day. One query.
+      responses:
+        "200": { description: "enabled, sees, weeklyBudgetKobo, usage" }
+    patch:
+      summary: Change what Vera may see
+      description: >
+        Only what's sent changes. weeklyBudgetKobo is in whole naira (a multiple of 100), or null to clear it; she only uses it when sees.budget is on. Turning a switch off keeps that signal out of her next reply.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled: { type: boolean }
+                sees:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    location: { type: boolean }
+                    weather: { type: boolean }
+                    following: { type: boolean }
+                    calendar: { type: boolean }
+                    budget: { type: boolean }
+                weeklyBudgetKobo: { type: [integer, "null"], minimum: 0 }
+      responses:
+        "200": { description: "the settings, as GET" }
+
+  /v2/me/assistant/messages:
+    get:
+      summary: The conversation with Vera
+      description: >
+        Newest first, a page at a time. Each message has role (user or assistant), content (plain text), picks (event cards as they were when she replied: eventId, dateId, name, imageUrl, startsAt, endsAt, live, place, isPaid, priceFromKobo, why, clashesWithCalendar) and inputs (chips such as "Near you", "Dry till 11pm", "₦18,000 left this week", "Your calendar"). One query.
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 30 } }
+      responses:
+        "200": { description: "items, nextCursor" }
+    post:
+      summary: Ask Vera
+      description: >
+        Takes one of today's messages (ASSISTANT_DAILY_LIMIT, the same for everyone) and answers when the reply is ready; replies don't stream. She searches events, looks one up, or reads your tickets, then answers in a sentence or two with cards. She only reads: she never buys, holds or watches anything. Each reply is checked before it's saved: events her tools didn't find are dropped, and so are claims to have done something. location is used only when sees.location is on, busy only when sees.calendar is on; busy times are never stored. tz (an IANA zone, Lagos by default) decides what "tonight" means. A reply that fails gives the message back. 8 a minute; at most eight queries.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 1000 }
+                tz: { type: string }
+                location:
+                  type: object
+                  additionalProperties: false
+                  required: [latitude, longitude]
+                  properties:
+                    latitude: { type: number, minimum: -90, maximum: 90 }
+                    longitude: { type: number, minimum: -180, maximum: 180 }
+                busy:
+                  type: array
+                  maxItems: 60
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [start, end]
+                    properties:
+                      start: { type: string, format: date-time }
+                      end: { type: string, format: date-time }
+      responses:
+        "201": { description: "userMessage, message, usage" }
+        "403": { description: "ASSISTANT_OFF" }
+        "429": { description: "ASSISTANT_DAILY_LIMIT, or RATE_LIMITED" }
+        "503": { description: "ASSISTANT_UNAVAILABLE: the model couldn't answer; nothing was used up" }
+    delete:
+      summary: Clear the conversation
+      responses:
+        "200": { description: "cleared" }
+
 components:
   securitySchemes:
     bearer:

@@ -97,6 +97,19 @@ type Config struct {
 	CloudinaryAPIKey    string
 	CloudinaryAPISecret string
 	CloudinaryBaseURL   string
+	// AssistantProvider is the assistant's model: "ollama" runs one on the
+	// developer's machine; "claude" is the Claude API, required where real
+	// people use it. AssistantModel is that provider's model name.
+	AssistantProvider string
+	AssistantModel    string
+	OllamaBaseURL     string
+	AnthropicAPIKey   string
+	// AssistantTimeout bounds one call to the model.
+	AssistantTimeout time.Duration
+	// AssistantDailyLimit is how many questions anyone may ask a day.
+	AssistantDailyLimit int
+	// WeatherBaseURL is Open-Meteo; "off" turns weather off.
+	WeatherBaseURL string
 }
 
 // Load reads the environment and reports every problem at once.
@@ -134,6 +147,13 @@ func Load() (*Config, error) {
 		CloudinaryAPIKey:    os.Getenv("CLOUDINARY_API_KEY"),
 		CloudinaryAPISecret: os.Getenv("CLOUDINARY_API_SECRET"),
 		CloudinaryBaseURL:   getDefault("CLOUDINARY_BASE_URL", "https://api.cloudinary.com"),
+		AssistantProvider:   getDefault("ASSISTANT_PROVIDER", "ollama"),
+		AssistantModel:      os.Getenv("ASSISTANT_MODEL"),
+		OllamaBaseURL:       getDefault("OLLAMA_BASE_URL", "http://127.0.0.1:11434"),
+		AnthropicAPIKey:     os.Getenv("ANTHROPIC_API_KEY"),
+		AssistantTimeout:    durationVar("ASSISTANT_TIMEOUT", 30*time.Second, fail),
+		AssistantDailyLimit: intVar("ASSISTANT_DAILY_LIMIT", 15, fail),
+		WeatherBaseURL:      getDefault("WEATHER_BASE_URL", "https://api.open-meteo.com"),
 		CORSOrigins:         listVar("CORS_ORIGINS"),
 		TrustedProxyHops:    intVar("TRUSTED_PROXY_HOPS", 0, fail),
 		MaxBodyBytes:        int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
@@ -217,6 +237,36 @@ func Load() (*Config, error) {
 	}
 	if cfg.Env.Deployed() && !strings.HasPrefix(cfg.CloudinaryBaseURL, "https://") {
 		fail("CLOUDINARY_BASE_URL must be https in %s", cfg.Env)
+	}
+	switch cfg.AssistantProvider {
+	case "claude":
+		if cfg.AnthropicAPIKey == "" {
+			fail("ANTHROPIC_API_KEY is required when ASSISTANT_PROVIDER=claude")
+		}
+		if cfg.AssistantModel == "" {
+			cfg.AssistantModel = "claude-opus-5-5"
+		}
+	case "ollama":
+		// A model on someone's laptop: never where real people are.
+		if cfg.Env.Deployed() {
+			fail("ASSISTANT_PROVIDER=ollama is not allowed in %s; use claude", cfg.Env)
+		}
+		if cfg.AssistantModel == "" {
+			cfg.AssistantModel = "qwen2.5:3b"
+		}
+	default:
+		fail("ASSISTANT_PROVIDER must be claude or ollama, not %q", cfg.AssistantProvider)
+	}
+	if cfg.AssistantDailyLimit < 1 || cfg.AssistantDailyLimit > 1000 {
+		fail("ASSISTANT_DAILY_LIMIT must be between 1 and 1000")
+	}
+	if cfg.AssistantTimeout < time.Second || cfg.AssistantTimeout > 2*time.Minute {
+		fail("ASSISTANT_TIMEOUT must be between 1s and 2m")
+	}
+	if cfg.WeatherBaseURL == "off" {
+		cfg.WeatherBaseURL = ""
+	} else if cfg.Env.Deployed() && !strings.HasPrefix(cfg.WeatherBaseURL, "https://") {
+		fail("WEATHER_BASE_URL must be https in %s", cfg.Env)
 	}
 	for _, raw := range cfg.CheckoutReturnURLs {
 		parsed, err := url.Parse(raw)

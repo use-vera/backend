@@ -86,6 +86,14 @@ func TestDeployedEnvironmentsRequireEncryptedConnections(t *testing.T) {
 	if !strings.Contains(err.Error(), "CLOUDINARY_CLOUD_NAME") {
 		t.Fatalf("uploads must be configured in production, got %v", err)
 	}
+	if !strings.Contains(err.Error(), "ASSISTANT_PROVIDER=ollama is not allowed") {
+		t.Fatalf("a local model must be refused in production, got %v", err)
+	}
+	t.Setenv("ASSISTANT_PROVIDER", "claude")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "ANTHROPIC_API_KEY") {
+		t.Fatalf("Claude needs its key, got %v", err)
+	}
+	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-example")
 
 	t.Setenv("EMAIL_PROVIDER", "resend")
 	t.Setenv("RESEND_API_KEY", "re_test")

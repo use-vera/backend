@@ -27,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"github.com/use-vera/backend/internal/assistant"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/config"
 	"github.com/use-vera/backend/internal/db"
@@ -108,6 +109,8 @@ type App struct {
 	Cloudinary *FakeCloudinary
 	Feed       *feed.Service
 	Together   *together.Service
+	// Model is the assistant's scripted model.
+	Model *FakeModel
 	// Notify sends notifications; Expo catches their pushes.
 	Notify *notify.Service
 	Expo   *FakeExpo
@@ -205,15 +208,17 @@ func New(t *testing.T) *App {
 	feedHandlers := feed.NewHandlers(feedService, tokens, revocations, limiter)
 	go hub.Run(hubCtx)
 	realtimeHandlers := realtime.NewHandlers(hubCtx, hub, pool, cache, tokens, revocations, limiter, []string{"https://vera.app"})
+	model := &FakeModel{}
+	assistantHandlers := assistant.NewHandlers(assistant.NewService(pool, model, nil, AssistantDailyLimit), tokens, revocations, limiter)
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
 		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService,
-		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService, Together: togetherService,
+		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService, Together: togetherService, Model: model,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes},
 		}),
 	}
 }

@@ -10,7 +10,9 @@ settlement, payout accounts, withdrawals, resale with offers, featured
 days, sales, insights and exports); and social and realtime (the
 notification inbox and push, the realtime socket, direct messages, event
 chat, uploads, the event feed and Together groups). Milestone 7 (the
-assistant and safety) is next.
+assistant and safety) is under way: waitlists hear about resale tickets,
+and Vera's assistant answers (Ollama locally, Claude in production).
+Emergency reports are next.
 
 To try the API, import `api/postman/vera-v2.postman_collection.json` into
 Postman, set `email`, and run "1. Sign in" (the code is in `make worker`'s output).

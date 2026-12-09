@@ -39,6 +39,30 @@ type AddOnVariant struct {
 	SortOrder int32
 }
 
+type AssistantMessage struct {
+	ID        string
+	UserID    string
+	Role      string
+	Content   string
+	Picks     []byte
+	Inputs    []string
+	CreatedAt time.Time
+}
+
+type AssistantSetting struct {
+	UserID           string
+	Enabled          bool
+	SeesLocation     bool
+	SeesWeather      bool
+	SeesFollowing    bool
+	SeesCalendar     bool
+	SeesBudget       bool
+	WeeklyBudgetKobo *int64
+	UsageDay         *time.Time
+	UsageCount       int32
+	UpdatedAt        time.Time
+}
+
 type AuditLog struct {
 	ID          int64
 	OccurredAt  time.Time
