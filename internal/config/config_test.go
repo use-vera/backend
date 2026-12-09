@@ -83,6 +83,9 @@ func TestDeployedEnvironmentsRequireEncryptedConnections(t *testing.T) {
 	if !strings.Contains(err.Error(), "EMAIL_PROVIDER=log is not allowed") {
 		t.Fatalf("the log mailer must be refused in production, got %v", err)
 	}
+	if !strings.Contains(err.Error(), "CLOUDINARY_CLOUD_NAME") {
+		t.Fatalf("uploads must be configured in production, got %v", err)
+	}
 
 	t.Setenv("EMAIL_PROVIDER", "resend")
 	t.Setenv("RESEND_API_KEY", "re_test")
@@ -90,6 +93,9 @@ func TestDeployedEnvironmentsRequireEncryptedConnections(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://vera:vera@db.internal:5432/vera?sslmode=verify-full")
 	t.Setenv("REDIS_URL", "rediss://cache.internal:6379")
 	t.Setenv("PAYSTACK_SECRET_KEY", "sk_live_example")
+	t.Setenv("CLOUDINARY_CLOUD_NAME", "vera")
+	t.Setenv("CLOUDINARY_API_KEY", "123456")
+	t.Setenv("CLOUDINARY_API_SECRET", "example-secret")
 	if _, err := Load(); err != nil {
 		t.Fatalf("Load with TLS: %v", err)
 	}

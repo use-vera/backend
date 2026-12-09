@@ -1964,6 +1964,140 @@ paths:
       responses:
         "200": { description: "message" }
 
+  /v2/uploads:
+    post:
+      summary: Permission to upload one photo or video
+      description: >
+        The app then sends the file straight to Cloudinary: a multipart POST to url with every entry of fields, plus the file as "file". The server named the file, fixed its formats (image: jpg, jpeg, png, webp, heic; video: mp4, mov, webm) and forbade overwriting it; the permission works for 15 minutes. Cloudinary can't limit size, so maxBytes (15 MB for images, 100 MB for videos) is checked when the upload is used, and the app should check it first. Uploads not used within a day can't be used. Uploading is off (UPLOADS_UNAVAILABLE) when Cloudinary isn't set up. 60 an hour.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [purpose, kind]
+              properties:
+                purpose: { type: string, enum: [post_media] }
+                kind: { type: string, enum: [image, video] }
+      responses:
+        "201": { description: "uploadId, url, fields (api_key, timestamp, public_id, allowed_formats, overwrite, signature), expiresAt, maxBytes" }
+        "503": { description: "UPLOADS_UNAVAILABLE" }
+
+  /v2/events/{eventId}/feed:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: An event's feed, newest first
+      description: >
+        Posts from the last 14 days. Anyone signed in can read a published event's feed (its host, a draft's too); canPost says whether you can post, like and comment (the host, door staff and ticket holders). Posts by people you blocked or who blocked you are left out. Live changes arrive on the socket topic "event:<id>" (feed.post.created, feed.post.updated, feed.post.deleted, feed.comment.created, feed.comment.deleted).
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 30, default: 10 } }
+      responses:
+        "200": { description: "canPost, posts (id, eventId, author, caption, media, likeCount, commentCount, likedByMe, createdAt, editedAt, expiresAt), nextCursor" }
+        "404": { description: "EVENT_NOT_FOUND" }
+    post:
+      summary: Post to an event's feed
+      description: >
+        A caption (up to 800 characters), up to 6 uploads (in order), or both. Each upload must be your own, unused and finished; it's checked with Cloudinary before the post is made and can't be used again. clientId makes a retry return the first post (200). 30 an hour.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                caption: { type: string, maxLength: 800 }
+                uploadIds: { type: array, maxItems: 6, items: { type: string, format: uuid } }
+                clientId: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+      responses:
+        "201": { description: "post" }
+        "200": { description: "post (a retry of one already made)" }
+        "400": { description: "VALIDATION_FAILED, UPLOAD_NOT_FOUND, UPLOAD_NOT_FINISHED, UPLOAD_TOO_LARGE, UPLOAD_REJECTED" }
+        "403": { description: "TICKET_REQUIRED" }
+        "404": { description: "EVENT_NOT_FOUND" }
+
+  /v2/posts/{postId}:
+    parameters:
+      - { name: postId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: One post
+      responses:
+        "200": { description: "post" }
+        "404": { description: "POST_NOT_FOUND" }
+    patch:
+      summary: Change your post's caption
+      description: Only the author. A post without photos keeps some words.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [caption]
+              properties:
+                caption: { type: string, maxLength: 800 }
+      responses:
+        "200": { description: "post" }
+    delete:
+      summary: Delete a post
+      description: By its author or the event's host.
+      responses:
+        "200": { description: "deleted" }
+
+  /v2/posts/{postId}/like:
+    parameters:
+      - { name: postId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Like a post
+      description: Liking twice counts once. For people taking part in the event.
+      responses:
+        "200": { description: "likedByMe, likeCount" }
+    delete:
+      summary: Unlike a post
+      responses:
+        "200": { description: "likedByMe, likeCount" }
+
+  /v2/posts/{postId}/comments:
+    parameters:
+      - { name: postId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: A post's comments, oldest first
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 60, default: 30 } }
+      responses:
+        "200": { description: "comments (id, postId, author, body, createdAt), nextCursor" }
+    post:
+      summary: Comment on a post
+      description: Up to 500 characters, for people taking part in the event. The post's author is told (inbox, and a push unless they turned event chat off). 60 a minute.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 500 }
+      responses:
+        "201": { description: "comment" }
+
+  /v2/posts/{postId}/comments/{commentId}:
+    delete:
+      summary: Remove a comment
+      description: By its author, the post's author, or the event's host.
+      parameters:
+        - { name: postId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: commentId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "deleted" }
+        "404": { description: "COMMENT_NOT_FOUND" }
+
 components:
   securitySchemes:
     bearer:

@@ -22,6 +22,7 @@ import (
 	"github.com/use-vera/backend/internal/door"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/featured"
+	"github.com/use-vera/backend/internal/feed"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/jobs"
 	"github.com/use-vera/backend/internal/messaging"
@@ -34,6 +35,7 @@ import (
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/uploads"
 	"github.com/use-vera/backend/internal/wallet"
 )
 
@@ -133,6 +135,9 @@ func run() error {
 	messagingHandlers := messaging.NewHandlers(messagingService, tokens, revocations, limiter)
 	hub.Authorize("conversation", messagingService.MayFollow)
 	hub.Authorize("event", messagingService.MayFollowEvent)
+	uploadsService := uploads.NewService(pool, uploads.NewCloudinary(cfg.CloudinaryCloudName, cfg.CloudinaryAPIKey, cfg.CloudinaryAPISecret, cfg.CloudinaryBaseURL))
+	uploadsHandlers := uploads.NewHandlers(uploadsService, tokens, revocations, limiter)
+	feedHandlers := feed.NewHandlers(feed.NewService(pool, uploadsService, notifyService, publisher), tokens, revocations, limiter)
 	go hub.Run(ctx)
 	realtimeHandlers := realtime.NewHandlers(ctx, hub, pool, cache, tokens, revocations, limiter, cfg.CORSOrigins)
 
@@ -141,7 +146,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

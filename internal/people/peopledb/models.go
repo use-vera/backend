@@ -205,6 +205,43 @@ type EventPageSlug struct {
 	CreatedAt time.Time
 }
 
+type EventPost struct {
+	ID           string
+	EventID      string
+	AuthorID     *string
+	Caption      string
+	ClientID     *string
+	LikeCount    int32
+	CommentCount int32
+	CreatedAt    time.Time
+	EditedAt     *time.Time
+}
+
+type EventPostComment struct {
+	ID        string
+	PostID    string
+	AuthorID  *string
+	Body      string
+	CreatedAt time.Time
+}
+
+type EventPostLike struct {
+	PostID    string
+	UserID    string
+	CreatedAt time.Time
+}
+
+type EventPostMedium struct {
+	PostID     string
+	Position   int32
+	UploadID   string
+	Kind       string
+	Url        string
+	Width      *int32
+	Height     *int32
+	DurationMs *int32
+}
+
 type EventRating struct {
 	EventID   string
 	UserID    string
@@ -537,6 +574,24 @@ type TierSale struct {
 	TierID       string
 	Sold         int32
 	Held         int32
+}
+
+type Upload struct {
+	ID           string
+	UserID       string
+	Purpose      string
+	ResourceType string
+	PublicID     string
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+	CheckedAt    *time.Time
+	SecureUrl    *string
+	Format       *string
+	Bytes        *int64
+	Width        *int32
+	Height       *int32
+	DurationMs   *int32
+	UsedAt       *time.Time
 }
 
 type User struct {

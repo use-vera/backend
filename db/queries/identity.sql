@@ -71,8 +71,8 @@ RETURNING *;
 --   the profile is wiped and the email freed, so the person can sign up
 --   again (the row stays, anonymised, for receipts the law asks us to keep);
 --   follows, blocks, saved events, ratings, reminders, door-staff places and
---   notifications (theirs, and others' about them) go, and their messages
---   are unsent (follows and
+--   notifications (theirs, and others' about them) go, their messages
+--   are unsent, and their feed posts, comments and likes go (follows and
 --   saves through their triggers, so everyone else's counts stay right);
 --   every session ends and loses its push token;
 --   any other codes for the address are dropped.
@@ -117,6 +117,26 @@ WITH code AS (
     -- What they wrote in conversations is unsent: the words go, a marker stays.
     UPDATE messages m SET body = '', event_id = NULL, reply_to_id = NULL, deleted_at = now()
     FROM wiped WHERE m.sender_id = wiped.id AND m.deleted_at IS NULL
+), unposted AS (
+    -- Their feed posts go (with their photos, likes and comments).
+    DELETE FROM event_posts ep USING wiped WHERE ep.author_id = wiped.id
+), uncommented AS (
+    DELETE FROM event_post_comments pc USING wiped WHERE pc.author_id = wiped.id RETURNING pc.post_id
+), unliked AS (
+    DELETE FROM event_post_likes pl USING wiped WHERE pl.user_id = wiped.id RETURNING pl.post_id
+), touched AS (
+    SELECT x.post_id, sum(x.comments)::integer AS comments, sum(x.likes)::integer AS likes
+    FROM (SELECT u.post_id, 1 AS comments, 0 AS likes FROM uncommented u
+          UNION ALL SELECT k.post_id, 0, 1 FROM unliked k) x
+    GROUP BY x.post_id
+), recounted AS (
+    -- Other people's posts lose those comments and likes from their counts.
+    -- Their own posts are left alone: they're being deleted above.
+    UPDATE event_posts p SET
+        comment_count = greatest(p.comment_count - t.comments, 0),
+        like_count    = greatest(p.like_count - t.likes, 0)
+    FROM touched t, wiped
+    WHERE p.id = t.post_id AND p.author_id IS DISTINCT FROM wiped.id
 )
 SELECT EXISTS (SELECT 1 FROM wiped) AS deleted, ARRAY(SELECT id FROM ended)::uuid[] AS ended_sessions;
 

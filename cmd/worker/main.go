@@ -16,6 +16,7 @@ import (
 	"github.com/use-vera/backend/internal/db"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/featured"
+	"github.com/use-vera/backend/internal/feed"
 	"github.com/use-vera/backend/internal/jobs"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
@@ -23,6 +24,7 @@ import (
 	"github.com/use-vera/backend/internal/realtime"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/uploads"
 	"github.com/use-vera/backend/internal/wallet"
 )
 
@@ -84,6 +86,8 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	uploadsService := uploads.NewService(pool, uploads.NewCloudinary(cfg.CloudinaryCloudName, cfg.CloudinaryAPIKey, cfg.CloudinaryAPISecret, cfg.CloudinaryBaseURL))
+	feedService := feed.NewService(pool, uploadsService, notifyService, realtime.NewPublisher())
 	every := func(name string, interval time.Duration, run func(context.Context) (int, error), message string) jobs.Periodic {
 		return jobs.Periodic{Name: name, Every: interval, Run: func(ctx context.Context) error {
 			done, err := run(ctx)
@@ -96,6 +100,8 @@ func run() error {
 	runner, err := jobs.NewRunner(pool, cipher, mailer, notifyService,
 		every("send_reminders", time.Minute, notifyService.SendReminders, "sent event reminders"),
 		every("delete_old_notifications", time.Hour, notifyService.Cleanup, "deleted old notifications"),
+		every("delete_old_posts", time.Hour, feedService.Cleanup, "deleted feed posts past 14 days"),
+		every("delete_stale_uploads", 6*time.Hour, uploadsService.Cleanup, "forgot unused upload permissions"),
 		every("send_receipts", time.Minute, ticketsService.SendReceipts, "sent receipts"),
 		every("notify_waitlists", time.Minute, ticketsService.NotifyWaitlists, "told waitlists seats are back"),
 		every("send_refunds", time.Minute, ticketsService.SendRefunds, "sent refunds to Paystack"),

@@ -34,6 +34,7 @@ import (
 	"github.com/use-vera/backend/internal/door"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/featured"
+	"github.com/use-vera/backend/internal/feed"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/messaging"
@@ -46,6 +47,7 @@ import (
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
+	"github.com/use-vera/backend/internal/uploads"
 	"github.com/use-vera/backend/internal/wallet"
 )
 
@@ -101,6 +103,9 @@ type App struct {
 	Featured *featured.Service
 	// Hub serves sockets; Serve starts a real server to open them against.
 	Hub *realtime.Hub
+	// Cloudinary stands in for Cloudinary: uploads land in it.
+	Cloudinary *FakeCloudinary
+	Feed       *feed.Service
 	// Notify sends notifications; Expo catches their pushes.
 	Notify *notify.Service
 	Expo   *FakeExpo
@@ -184,17 +189,22 @@ func New(t *testing.T) *App {
 	messagingHandlers := messaging.NewHandlers(messagingService, tokens, revocations, limiter)
 	hub.Authorize("conversation", messagingService.MayFollow)
 	hub.Authorize("event", messagingService.MayFollowEvent)
+	cloudinary := newFakeCloudinary(t)
+	uploadsService := uploads.NewService(pool, uploads.NewCloudinary("vera-test", "test-key", fakeCloudinarySecret, cloudinary.server.URL))
+	uploadsHandlers := uploads.NewHandlers(uploadsService, tokens, revocations, limiter)
+	feedService := feed.NewService(pool, uploadsService, notifyService, realtime.NewPublisher())
+	feedHandlers := feed.NewHandlers(feedService, tokens, revocations, limiter)
 	go hub.Run(hubCtx)
 	realtimeHandlers := realtime.NewHandlers(hubCtx, hub, pool, cache, tokens, revocations, limiter, []string{"https://vera.app"})
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
 		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService,
-		Notify: notifyService, Expo: expo, Hub: hub,
+		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes},
 		}),
 	}
 }

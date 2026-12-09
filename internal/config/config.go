@@ -91,6 +91,12 @@ type Config struct {
 	// the Expo project requires it, pushes are refused without it.
 	ExpoBaseURL     string
 	ExpoAccessToken string
+	// Cloudinary holds uploaded photos and videos. Locally it may be left
+	// out (uploading is then off); deployed it is required.
+	CloudinaryCloudName string
+	CloudinaryAPIKey    string
+	CloudinaryAPISecret string
+	CloudinaryBaseURL   string
 }
 
 // Load reads the environment and reports every problem at once.
@@ -124,6 +130,10 @@ func Load() (*Config, error) {
 		CheckoutReturnURLs:  listVar("CHECKOUT_RETURN_URLS"),
 		ExpoBaseURL:         getDefault("EXPO_BASE_URL", "https://exp.host"),
 		ExpoAccessToken:     os.Getenv("EXPO_ACCESS_TOKEN"),
+		CloudinaryCloudName: os.Getenv("CLOUDINARY_CLOUD_NAME"),
+		CloudinaryAPIKey:    os.Getenv("CLOUDINARY_API_KEY"),
+		CloudinaryAPISecret: os.Getenv("CLOUDINARY_API_SECRET"),
+		CloudinaryBaseURL:   getDefault("CLOUDINARY_BASE_URL", "https://api.cloudinary.com"),
 		CORSOrigins:         listVar("CORS_ORIGINS"),
 		TrustedProxyHops:    intVar("TRUSTED_PROXY_HOPS", 0, fail),
 		MaxBodyBytes:        int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
@@ -201,6 +211,12 @@ func Load() (*Config, error) {
 	}
 	if cfg.Env.Deployed() && !strings.HasPrefix(cfg.ExpoBaseURL, "https://") {
 		fail("EXPO_BASE_URL must be https in %s", cfg.Env)
+	}
+	if cfg.Env.Deployed() && (cfg.CloudinaryCloudName == "" || cfg.CloudinaryAPIKey == "" || cfg.CloudinaryAPISecret == "") {
+		fail("CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET are required in %s", cfg.Env)
+	}
+	if cfg.Env.Deployed() && !strings.HasPrefix(cfg.CloudinaryBaseURL, "https://") {
+		fail("CLOUDINARY_BASE_URL must be https in %s", cfg.Env)
 	}
 	for _, raw := range cfg.CheckoutReturnURLs {
 		parsed, err := url.Parse(raw)

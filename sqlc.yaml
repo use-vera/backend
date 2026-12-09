@@ -139,3 +139,21 @@ sql:
         out: internal/messaging/messagingdb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/uploads.sql
+    gen:
+      go:
+        package: uploadsdb
+        out: internal/uploads/uploadsdb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/feed.sql
+    gen:
+      go:
+        package: feeddb
+        out: internal/feed/feeddb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true
