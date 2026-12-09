@@ -194,6 +194,11 @@ func Metrics(budget Budget) func(http.Handler) http.Handler {
 			if elapsed < budget.SlowRequest && stats.Queries() <= allowed {
 				return
 			}
+			// A WebSocket lasts as long as the app stays open; its length
+			// says nothing about speed.
+			if recorder.status == http.StatusSwitchingProtocols {
+				return
+			}
 			route := "unmatched"
 			if routeContext := chi.RouteContext(ctx); routeContext != nil && routeContext.RoutePattern() != "" {
 				route = routeContext.RoutePattern()

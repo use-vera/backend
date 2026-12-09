@@ -182,25 +182,47 @@ WHERE n.actor_id IS NULL OR NOT EXISTS (
     WHERE (b.blocker_id = n.user_id AND b.blocked_id = n.actor_id)
        OR (b.blocker_id = n.actor_id AND b.blocked_id = n.user_id))
 ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
-RETURNING id
+RETURNING id, user_id, kind, title, body, data, actor_id, event_id, created_at
 `
+
+type InsertNotificationsRow struct {
+	ID        string
+	UserID    string
+	Kind      string
+	Title     string
+	Body      string
+	Data      []byte
+	ActorID   *string
+	EventID   *string
+	CreatedAt time.Time
+}
 
 // Adds a batch in one round trip. A row is skipped when its person is gone,
 // when the person and the actor have blocked each other either way, or when
 // its dedupe key was already used for that person.
-func (q *Queries) InsertNotifications(ctx context.Context, batch []byte) ([]string, error) {
+func (q *Queries) InsertNotifications(ctx context.Context, batch []byte) ([]InsertNotificationsRow, error) {
 	rows, err := q.db.Query(ctx, insertNotifications, batch)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var items []string
+	var items []InsertNotificationsRow
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var i InsertNotificationsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.UserID,
+			&i.Kind,
+			&i.Title,
+			&i.Body,
+			&i.Data,
+			&i.ActorID,
+			&i.EventID,
+			&i.CreatedAt,
+		); err != nil {
 			return nil, err
 		}
-		items = append(items, id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

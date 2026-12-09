@@ -1728,6 +1728,30 @@ paths:
       responses:
         "200": { description: "unreadCount (0)" }
 
+  /v2/realtime/ticket:
+    post:
+      summary: A ticket to open the realtime socket
+      description: >
+        Works once, within 30 seconds. Open the socket with GET /v2/realtime?ticket=... (wss in production). Browsers can't send an Authorization header on a WebSocket and access tokens mustn't sit in URLs, hence the ticket. 30 a minute.
+      responses:
+        "200": { description: "ticket, expiresAt, path" }
+
+  /v2/realtime:
+    get:
+      summary: The realtime socket (WebSocket upgrade)
+      description: >
+        Only tells you something changed; every change itself goes through the HTTP endpoints, which stay the source of truth. Delivery is at most once: after reconnecting, or on a "resync" message, refetch what's on screen.
+
+        On connect the server sends {"type":"ready","data":{"userId","topics"}} and you hear your own topic, "user:<id>" (new notifications arrive as {"topic","type":"notification.created","data"}). Send {"type":"subscribe","topic":"..."} or {"type":"unsubscribe","topic":"..."} for other topics (event chat and conversations, as those features land); the answer is "subscribed", "unsubscribed", or an "error" with code UNKNOWN_TOPIC (doesn't exist or not allowed), TOO_MANY_TOPICS (50 per socket) or BAD_MESSAGE. {"type":"ping"} is answered with "pong".
+
+        Close codes: 4001 signed out (checked every minute), 4008 too far behind (reconnect and refetch), 4009 too many sockets (10 per person per server), 1001 server restarting (reconnect). Web pages must come from an allowed origin; apps send no Origin.
+      parameters:
+        - { name: ticket, in: query, required: true, schema: { type: string } }
+      responses:
+        "101": { description: "Switching to WebSocket" }
+        "401": { description: "Missing, used, expired or made-up ticket, or the session has ended" }
+        "403": { description: "A web page from an origin that isn't allowed" }
+
 components:
   securitySchemes:
     bearer:

@@ -19,6 +19,7 @@ import (
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/cursor"
 	"github.com/use-vera/backend/internal/notify/notifydb"
+	"github.com/use-vera/backend/internal/realtime"
 	"github.com/use-vera/backend/internal/secure"
 )
 
@@ -88,17 +89,36 @@ type PushQueue interface {
 	EnqueuePush(ctx context.Context, tx pgx.Tx, notificationIDs []string) error
 }
 
-type Service struct {
-	pool    *pgxpool.Pool
-	queries *notifydb.Queries
-	queue   PushQueue
-	cipher  *secure.FieldCipher
-	expo    *Expo
-	now     func() time.Time
+// Publisher tells open apps about new notifications when tx commits.
+type Publisher interface {
+	Publish(ctx context.Context, tx pgx.Tx, events ...realtime.Event) error
 }
 
-func NewService(pool *pgxpool.Pool, queue PushQueue, cipher *secure.FieldCipher, expo *Expo) *Service {
-	return &Service{pool: pool, queries: notifydb.New(pool), queue: queue, cipher: cipher, expo: expo, now: time.Now}
+type Service struct {
+	pool      *pgxpool.Pool
+	queries   *notifydb.Queries
+	queue     PushQueue
+	publisher Publisher
+	cipher    *secure.FieldCipher
+	expo      *Expo
+	now       func() time.Time
+}
+
+func NewService(pool *pgxpool.Pool, queue PushQueue, publisher Publisher, cipher *secure.FieldCipher, expo *Expo) *Service {
+	return &Service{pool: pool, queries: notifydb.New(pool), queue: queue, publisher: publisher, cipher: cipher, expo: expo, now: time.Now}
+}
+
+// CreatedEvent is what an open app hears when a notification arrives: the
+// inbox item, without the actor's profile (the inbox has that).
+type CreatedEvent struct {
+	ID        string            `json:"id"`
+	Kind      string            `json:"kind"`
+	Title     string            `json:"title"`
+	Body      string            `json:"body"`
+	Data      map[string]string `json:"data"`
+	ActorID   *string           `json:"actorId"`
+	EventID   *string           `json:"eventId"`
+	CreatedAt time.Time         `json:"createdAt"`
 }
 
 // PushTokenContext binds a stored push token to its session, so a sealed
@@ -156,16 +176,32 @@ func (s *Service) Send(ctx context.Context, tx pgx.Tx, notifications ...Notifica
 	if err != nil {
 		return 0, err
 	}
-	ids, err := s.queries.WithTx(tx).InsertNotifications(ctx, encoded)
+	rows, err := s.queries.WithTx(tx).InsertNotifications(ctx, encoded)
 	if err != nil {
 		return 0, fmt.Errorf("notify: storing notifications: %w", err)
 	}
-	if len(ids) > 0 {
-		if err := s.queue.EnqueuePush(ctx, tx, ids); err != nil {
+	if len(rows) == 0 {
+		return 0, nil
+	}
+	ids := make([]string, 0, len(rows))
+	events := make([]realtime.Event, 0, len(rows))
+	for _, row := range rows {
+		ids = append(ids, row.ID)
+		created := CreatedEvent{ID: row.ID, Kind: row.Kind, Title: row.Title, Body: row.Body, ActorID: row.ActorID, EventID: row.EventID, CreatedAt: row.CreatedAt}
+		if err := json.Unmarshal(row.Data, &created.Data); err != nil {
+			return 0, err
+		}
+		events = append(events, realtime.Event{Topic: realtime.UserTopic(row.UserID), Type: "notification.created", Data: created})
+	}
+	if err := s.queue.EnqueuePush(ctx, tx, ids); err != nil {
+		return 0, err
+	}
+	if s.publisher != nil {
+		if err := s.publisher.Publish(ctx, tx, events...); err != nil {
 			return 0, err
 		}
 	}
-	return len(ids), nil
+	return len(rows), nil
 }
 
 // clip shortens text that a person wrote (a name, an event title) to fit,

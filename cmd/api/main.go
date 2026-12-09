@@ -29,6 +29,7 @@ import (
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/people"
 	"github.com/use-vera/backend/internal/ratelimit"
+	"github.com/use-vera/backend/internal/realtime"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
@@ -80,7 +81,8 @@ func run() error {
 
 	tokens := auth.NewTokens(cfg.AccessTokenKey, cfg.AccessTokenTTL)
 	revocations := identity.NewRevocations(cache, cfg.AccessTokenTTL)
-	notifyService := notify.NewService(pool, queue, cipher, notify.NewExpo(cfg.ExpoBaseURL, cfg.ExpoAccessToken))
+	publisher := realtime.NewPublisher()
+	notifyService := notify.NewService(pool, queue, publisher, cipher, notify.NewExpo(cfg.ExpoBaseURL, cfg.ExpoAccessToken))
 	eventsService := events.NewService(pool, events.Fees{Bps: cfg.PlatformFeeBps, FlatKobo: cfg.PlatformFeeFlatKobo})
 	eventsService.SetNotifier(notifyService)
 	paystackClient := paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL)
@@ -123,12 +125,18 @@ func run() error {
 	doorHandlers := door.NewHandlers(door.NewService(pool, cfg.TicketKey), tokens, revocations, limiter)
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
+	// Sockets: one listener per instance hands published events to the
+	// sockets open here.
+	hub := realtime.NewHub(pool)
+	go hub.Run(ctx)
+	realtimeHandlers := realtime.NewHandlers(ctx, hub, pool, cache, tokens, revocations, limiter, cfg.CORSOrigins)
+
 	httpServer := &http.Server{
 		Addr: fmt.Sprintf(":%d", cfg.Port),
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,
@@ -153,7 +161,9 @@ func run() error {
 	}
 
 	// Let in-flight requests finish before the process exits.
-	slog.Info("api shutting down")
+	slog.Info("api shutting down", "sockets", hub.Connections())
+	// Sockets have left the HTTP server, so its shutdown doesn't reach them.
+	hub.Shutdown()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	return httpServer.Shutdown(shutdownCtx)

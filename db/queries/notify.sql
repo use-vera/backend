@@ -13,7 +13,7 @@ WHERE n.actor_id IS NULL OR NOT EXISTS (
     WHERE (b.blocker_id = n.user_id AND b.blocked_id = n.actor_id)
        OR (b.blocker_id = n.actor_id AND b.blocked_id = n.user_id))
 ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
-RETURNING id;
+RETURNING id, user_id, kind, title, body, data, actor_id, event_id, created_at;
 
 -- name: Inbox :many
 -- One page of the inbox, newest first, with who did it and how many are unread.

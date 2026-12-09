@@ -41,6 +41,7 @@ import (
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/people"
 	"github.com/use-vera/backend/internal/ratelimit"
+	"github.com/use-vera/backend/internal/realtime"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
 	"github.com/use-vera/backend/internal/tickets"
@@ -97,6 +98,8 @@ type App struct {
 	Tickets  *tickets.Service
 	Wallet   *wallet.Service
 	Featured *featured.Service
+	// Hub serves sockets; Serve starts a real server to open them against.
+	Hub *realtime.Hub
 	// Notify sends notifications; Expo catches their pushes.
 	Notify *notify.Service
 	Expo   *FakeExpo
@@ -129,7 +132,7 @@ func New(t *testing.T) *App {
 	box := &Outbox{messages: map[string]mail.Message{}}
 
 	expo := newFakeExpo(t)
-	notifyService := notify.NewService(pool, box, cipher, notify.NewExpo(expo.server.URL, ""))
+	notifyService := notify.NewService(pool, box, realtime.NewPublisher(), cipher, notify.NewExpo(expo.server.URL, ""))
 	eventsService := events.NewService(pool, events.Fees{Bps: 500, FlatKobo: 10000})
 	eventsService.SetNotifier(notifyService)
 	fake := newFakePaystack(t)
@@ -172,15 +175,21 @@ func New(t *testing.T) *App {
 	doorHandlers := door.NewHandlers(door.NewService(pool, ticketKey), tokens, revocations, limiter)
 	walletHandlers := wallet.NewHandlers(walletService, tokens, revocations, limiter)
 	featuredHandlers := featured.NewHandlers(featuredService, tokens, revocations, limiter)
+	hubCtx, stopHub := context.WithCancel(context.Background())
+	t.Cleanup(stopHub)
+	hub := realtime.NewHub(pool)
+	hub.SessionCheckEvery = 200 * time.Millisecond
+	go hub.Run(hubCtx)
+	realtimeHandlers := realtime.NewHandlers(hubCtx, hub, pool, cache, tokens, revocations, limiter, []string{"https://vera.app"})
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
 		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService,
-		Notify: notifyService, Expo: expo,
+		Notify: notifyService, Expo: expo, Hub: hub,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes},
 		}),
 	}
 }
@@ -392,3 +401,23 @@ func (a *App) CallWith(method, path, token string, body any, headers map[string]
 }
 
 var addressCounter atomic.Int64
+
+// Serve runs the API on a real local server, for tests that open sockets,
+// with the read and write timeouts production servers have.
+// It waits until the hub is hearing published events.
+func (a *App) Serve() string {
+	a.t.Helper()
+	server := httptest.NewUnstartedServer(a.handler)
+	// Far tighter than production's 15 and 30 seconds, so a socket that
+	// didn't clear the server's deadlines fails quickly here.
+	server.Config.ReadTimeout = time.Second
+	server.Config.WriteTimeout = time.Second
+	server.Start()
+	a.t.Cleanup(server.Close)
+	select {
+	case <-a.Hub.Listening():
+	case <-time.After(5 * time.Second):
+		a.t.Fatal("the realtime hub never started listening")
+	}
+	return server.URL
+}

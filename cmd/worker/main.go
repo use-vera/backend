@@ -20,6 +20,7 @@ import (
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/paystack"
+	"github.com/use-vera/backend/internal/realtime"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets"
 	"github.com/use-vera/backend/internal/wallet"
@@ -64,7 +65,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	notifyService := notify.NewService(pool, queue, cipher, notify.NewExpo(cfg.ExpoBaseURL, cfg.ExpoAccessToken))
+	notifyService := notify.NewService(pool, queue, realtime.NewPublisher(), cipher, notify.NewExpo(cfg.ExpoBaseURL, cfg.ExpoAccessToken))
 	eventsService := events.NewService(pool, events.Fees{Bps: cfg.PlatformFeeBps, FlatKobo: cfg.PlatformFeeFlatKobo})
 	eventsService.SetNotifier(notifyService)
 	paystackClient := paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL)
