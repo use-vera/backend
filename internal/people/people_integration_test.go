@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/use-vera/backend/internal/testapp"
 )
@@ -206,5 +207,89 @@ func TestSearchingForPeople(t *testing.T) {
 	a.Pool.QueryRow(context.Background(), "SELECT count(*) FROM users WHERE id = $1", target.UserID).Scan(&stored)
 	if stored != 1 {
 		t.Fatal("sanity: target missing")
+	}
+}
+
+func TestSuggestedHosts(t *testing.T) {
+	a := testapp.New(t)
+	// A city of its own, so other tests' hosts don't crowd the list.
+	city := fmt.Sprintf("Testville %d", time.Now().UnixNano())
+	viewer := a.SignUp("Viewer")
+	near := a.SignUp("Near Host")
+	blocked := a.SignUp("Blocked Host")
+	a.Call("PATCH", "/me", viewer.Access, map[string]any{"city": city}).Expect(t, 200, "")
+	host := func(who testapp.SignedIn) {
+		start := time.Now().Add(5 * 24 * time.Hour)
+		a.Call("POST", "/events", who.Access, map[string]any{
+			"name": "Night by " + who.UserID[:6], "address": "1 Street", "city": city, "latitude": 6.45, "longitude": 3.39,
+			"startsAt": start.UTC().Format(time.RFC3339), "endsAt": start.Add(3 * time.Hour).UTC().Format(time.RFC3339), "publish": true,
+			"tiers": []map[string]any{{"name": "RSVP", "priceKobo": 0, "quantity": 10}},
+		}).Expect(t, 201, "")
+	}
+	host(near)
+	host(blocked)
+	a.Call("POST", "/people/"+viewer.UserID+"/block", blocked.Access, nil).Expect(t, 200, "")
+
+	suggested := func() []map[string]any {
+		r := a.Call("GET", "/people/suggested?limit=5", viewer.Access, nil).Expect(t, 200, "")
+		if r.Queries > 3 {
+			t.Fatalf("suggestions took %d queries", r.Queries)
+		}
+		var out []map[string]any
+		for _, item := range r.Data["items"].([]any) {
+			out = append(out, item.(map[string]any))
+			if item.(map[string]any)["id"] == blocked.UserID || item.(map[string]any)["id"] == viewer.UserID {
+				t.Fatalf("suggested someone across a block, or themselves: %v", item)
+			}
+		}
+		return out
+	}
+	// Hosts in the viewer's city come first, saying why.
+	first := suggested()[0]
+	if first["id"] != near.UserID || first["reason"] != "Hosting near you" || first["upcomingEventsCount"] != float64(1) {
+		t.Fatalf("first suggestion: %v", first)
+	}
+	a.Call("POST", "/people/"+near.UserID+"/follow", viewer.Access, nil).Expect(t, 200, "")
+	for _, item := range suggested() {
+		if item["id"] == near.UserID {
+			t.Fatal("someone already followed is still suggested")
+		}
+	}
+}
+
+func TestAProfileShowsEvents(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	fan := a.SignUp("Fan")
+	friend := a.SignUp("Friend")
+	stranger := a.SignUp("Stranger")
+	start := time.Now().Add(5 * 24 * time.Hour)
+	created := a.Call("POST", "/events", host.Access, map[string]any{
+		"name": "Profile Night", "address": "1 Street", "city": "Lagos", "latitude": 6.45, "longitude": 3.39,
+		"startsAt": start.UTC().Format(time.RFC3339), "endsAt": start.Add(3 * time.Hour).UTC().Format(time.RFC3339), "publish": true,
+		"tiers": []map[string]any{{"name": "RSVP", "priceKobo": 0, "quantity": 10}},
+	}).Expect(t, 201, "")
+	eventID := created.Data["event"].(map[string]any)["id"].(string)
+	a.Call("POST", "/events/"+eventID+"/checkout", fan.Access, map[string]any{
+		"dateId": created.Data["date"].(map[string]any)["id"], "tierId": created.Data["tiers"].([]any)[0].(map[string]any)["id"],
+	}).Expect(t, 201, "")
+	a.Call("PATCH", "/me/preferences", fan.Access, map[string]any{"shareActivity": true}).Expect(t, 200, "")
+	a.Call("POST", "/people/"+fan.UserID+"/follow", friend.Access, nil).Expect(t, 200, "")
+
+	hosting := a.Call("GET", "/people/"+host.UserID, stranger.Access, nil).Expect(t, 200, "")
+	if hosting.Queries > 3 {
+		t.Fatalf("a profile took %d queries", hosting.Queries)
+	}
+	if events := hosting.Data["hosting"].([]any); len(events) != 1 || events[0].(map[string]any)["id"] != eventID {
+		t.Fatalf("hosting: %v", hosting.Data["hosting"])
+	}
+	// A follower sees where they're going; someone else doesn't.
+	seen := a.Call("GET", "/people/"+fan.UserID, friend.Access, nil).Expect(t, 200, "").Data["activity"].(map[string]any)
+	if going := seen["going"].([]any); len(going) != 1 || going[0].(map[string]any)["id"] != eventID || seen["beenToCount"] != float64(0) {
+		t.Fatalf("a follower's view: %v", seen)
+	}
+	hidden := a.Call("GET", "/people/"+fan.UserID, stranger.Access, nil).Expect(t, 200, "").Data["activity"].(map[string]any)
+	if len(hidden["going"].([]any)) != 0 || hidden["beenToCount"] != nil || hidden["visible"] != false {
+		t.Fatalf("a stranger's view: %v", hidden)
 	}
 }

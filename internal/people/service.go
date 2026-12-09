@@ -4,6 +4,7 @@ package people
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -57,8 +58,8 @@ type Mutuals struct {
 	Names []string `json:"names"`
 }
 
-// Profile is the header of someone's profile page. The events they host, are
-// going to and have been to join it as those milestones land.
+// Profile is someone's profile page: who they are, the events they host,
+// and (when the viewer may see it) where they're going and have been.
 type Profile struct {
 	Person         Card         `json:"person"`
 	Bio            string       `json:"bio"`
@@ -68,11 +69,17 @@ type Profile struct {
 	FollowersCount int32        `json:"followersCount"`
 	FollowingCount int32        `json:"followingCount"`
 	Mutuals        Mutuals      `json:"mutuals"`
+	// Hosting is their upcoming events, each at its next date.
+	Hosting json.RawMessage `json:"hosting"`
 	// Activity says whether this viewer may see where the person goes, and
-	// whether the person shares it with followers at all.
+	// whether the person shares it with followers at all. Going and BeenTo
+	// are empty, and BeenToCount null, when it isn't visible.
 	Activity struct {
-		Visible bool `json:"visible"`
-		Sharing bool `json:"sharing"`
+		Visible     bool            `json:"visible"`
+		Sharing     bool            `json:"sharing"`
+		Going       json.RawMessage `json:"going"`
+		BeenTo      json.RawMessage `json:"beenTo"`
+		BeenToCount *int32          `json:"beenToCount"`
 	} `json:"activity"`
 }
 
@@ -112,6 +119,11 @@ func (s *Service) Profile(ctx context.Context, viewer auth.Principal, ref Ref) (
 	// Blocking them hides it too: you see enough to unblock, nothing more.
 	profile.Activity.Sharing = row.ShareActivity
 	profile.Activity.Visible = isMe || (row.ShareActivity && row.IsFollowing && !row.BlockedByYou)
+	profile.Hosting, profile.Activity.Going, profile.Activity.BeenTo = row.Hosting, row.Going, row.BeenTo
+	if profile.Activity.Visible {
+		count := row.BeenToCount
+		profile.Activity.BeenToCount = &count
+	}
 	return profile, nil
 }
 
@@ -203,6 +215,35 @@ func (s *Service) Unblock(ctx context.Context, viewer auth.Principal, targetID s
 type BlockedPerson struct {
 	Card
 	BlockedAt time.Time `json:"blockedAt"`
+}
+
+// SuggestedHost is someone worth following for a person who's new.
+type SuggestedHost struct {
+	Card
+	FollowersCount      int32  `json:"followersCount"`
+	UpcomingEventsCount int32  `json:"upcomingEventsCount"`
+	Reason              string `json:"reason"`
+}
+
+// Suggested lists hosts with events still to come, those in the viewer's
+// city first, then the most followed. One query.
+func (s *Service) Suggested(ctx context.Context, viewer auth.Principal, limit int32) ([]SuggestedHost, error) {
+	rows, err := s.queries.SuggestedHosts(ctx, peopledb.SuggestedHostsParams{ViewerID: viewer.UserID, RowLimit: limit})
+	if err != nil {
+		return nil, err
+	}
+	hosts := make([]SuggestedHost, 0, len(rows))
+	for _, row := range rows {
+		reason := "Popular on Vera"
+		if row.InMyCity {
+			reason = "Hosting near you"
+		}
+		hosts = append(hosts, SuggestedHost{
+			Card:           Card{ID: row.ID, FullName: row.FullName, Handle: row.Handle, AvatarURL: row.AvatarUrl},
+			FollowersCount: row.FollowersCount, UpcomingEventsCount: row.UpcomingEvents, Reason: reason,
+		})
+	}
+	return hosts, nil
 }
 
 func (s *Service) Blocked(ctx context.Context, viewer auth.Principal) ([]BlockedPerson, error) {

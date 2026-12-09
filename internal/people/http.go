@@ -43,6 +43,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Get("/me/blocks", h.listBlocked)
 
 		r.With(h.limiter.Middleware(limitSearch, principalKey)).Get("/people/search", h.search)
+		r.Get("/people/suggested", h.suggested)
 		r.Get("/people/{ref}", h.profile)
 		r.Get("/people/{userID}/followers", h.followers)
 		r.Get("/people/{userID}/following", h.following)
@@ -257,4 +258,22 @@ func (h *Handlers) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"items": people})
+}
+
+func (h *Handlers) suggested(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	limit, err := limitParam(r, 12, 20)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	hosts, err := h.service.Suggested(r.Context(), p, limit)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": hosts})
 }

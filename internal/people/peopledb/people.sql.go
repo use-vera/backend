@@ -114,12 +114,70 @@ func (q *Queries) FollowState(ctx context.Context, arg FollowStateParams) (Follo
 }
 
 const getProfile = `-- name: GetProfile :one
+WITH person AS (
+    SELECT u.id, u.email, u.full_name, u.handle, u.avatar_url, u.bio, u.title, u.city, u.phone_encrypted, u.marketing_opt_in, u.terms_accepted_at, u.onboarding_completed_at, u.is_admin, u.last_sign_in_at, u.deleted_at, u.purge_after, u.created_at, u.updated_at, u.theme, u.weekly_digest, u.share_activity, u.preferred_categories, u.push_reminders, u.push_resale, u.push_event_chat, u.push_social, u.push_watches, u.pending_email, u.followers_count, u.following_count,
+        EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = u.id) AS is_following,
+        EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = $1 AND b.blocked_id = u.id) AS blocked_by_you
+    FROM users u
+    WHERE u.deleted_at IS NULL
+      AND (u.id = $2::uuid OR u.handle = $3::citext)
+      AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = u.id AND b.blocked_id = $1)
+)
 SELECT
     u.id, u.full_name, u.handle, u.avatar_url, u.bio, u.title, u.city,
     u.share_activity, u.preferred_categories, u.followers_count, u.following_count,
-    EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = u.id) AS is_following,
+    u.is_following,
     EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = u.id AND f.following_id = $1) AS follows_you,
-    EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = $1 AND b.blocked_id = u.id) AS blocked_by_you,
+    u.blocked_by_you,
+    -- Their upcoming events, each at its next date. Public, but not to
+    -- someone the viewer blocked: you see enough to unblock, nothing more.
+    COALESCE((SELECT jsonb_agg(c.card ORDER BY c.starts_at) FROM (
+        SELECT jsonb_build_object(
+            'id', e.id, 'status', e.status, 'name', e.name, 'imageUrl', e.image_url,
+            'startsAt', d.starts_at, 'endsAt', d.ends_at, 'dateId', d.id, 'repeats', e.recurrence <> 'none',
+            'timezone', e.timezone, 'venueName', v.name, 'address', e.address, 'city', e.city,
+            'isPaid', e.is_paid, 'priceFromKobo', e.price_from_kobo, 'currency', e.currency) AS card, d.starts_at
+        FROM events e
+        JOIN LATERAL (SELECT x.id, x.starts_at, x.ends_at FROM event_occurrences x
+                      WHERE x.event_id = e.id AND x.status = 'scheduled' AND x.ends_at > now()
+                      ORDER BY x.starts_at LIMIT 1) d ON true
+        LEFT JOIN venues v ON v.id = e.venue_id
+        WHERE e.organizer_id = u.id AND e.status = 'published' AND NOT u.blocked_by_you
+        ORDER BY d.starts_at LIMIT 10) c), '[]')::jsonb AS hosting,
+    -- Dates they hold a ticket for, still to come, while the viewer may see it.
+    COALESCE((SELECT jsonb_agg(c.card ORDER BY c.starts_at) FROM (
+        SELECT DISTINCT ON (d.id) jsonb_build_object(
+            'id', e.id, 'status', e.status, 'name', e.name, 'imageUrl', e.image_url,
+            'startsAt', d.starts_at, 'endsAt', d.ends_at, 'dateId', d.id, 'repeats', e.recurrence <> 'none',
+            'timezone', e.timezone, 'venueName', v.name, 'address', e.address, 'city', e.city,
+            'isPaid', e.is_paid, 'priceFromKobo', e.price_from_kobo, 'currency', e.currency) AS card, d.starts_at
+        FROM tickets k
+        JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+        JOIN events e ON e.id = k.event_id AND e.status = 'published'
+        LEFT JOIN venues v ON v.id = e.venue_id
+        WHERE k.holder_id = u.id AND k.status = 'valid' AND (u.id = $1::uuid OR (u.share_activity AND u.is_following AND NOT u.blocked_by_you))
+          AND NOT EXISTS (SELECT 1 FROM blocks b
+                  WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)
+                     OR (b.blocker_id = $1::uuid AND b.blocked_id = e.organizer_id))
+        ORDER BY d.id, d.starts_at LIMIT 10) c), '[]')::jsonb AS going,
+    -- Dates they were checked in at, newest first.
+    COALESCE((SELECT jsonb_agg(c.card ORDER BY c.starts_at DESC) FROM (
+        SELECT DISTINCT ON (d.id) jsonb_build_object(
+            'id', e.id, 'status', e.status, 'name', e.name, 'imageUrl', e.image_url,
+            'startsAt', d.starts_at, 'endsAt', d.ends_at, 'dateId', d.id, 'repeats', e.recurrence <> 'none',
+            'timezone', e.timezone, 'venueName', v.name, 'address', e.address, 'city', e.city,
+            'isPaid', e.is_paid, 'priceFromKobo', e.price_from_kobo, 'currency', e.currency) AS card, d.starts_at
+        FROM tickets k
+        JOIN event_occurrences d ON d.id = k.date_id
+        JOIN events e ON e.id = k.event_id
+        LEFT JOIN venues v ON v.id = e.venue_id
+        WHERE k.holder_id = u.id AND k.status = 'used' AND (u.id = $1::uuid OR (u.share_activity AND u.is_following AND NOT u.blocked_by_you))
+          AND NOT EXISTS (SELECT 1 FROM blocks b
+                  WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)
+                     OR (b.blocker_id = $1::uuid AND b.blocked_id = e.organizer_id))
+        ORDER BY d.id, d.starts_at DESC LIMIT 10) c), '[]')::jsonb AS been_to,
+    (CASE WHEN (u.id = $1::uuid OR (u.share_activity AND u.is_following AND NOT u.blocked_by_you)) THEN
+        (SELECT count(DISTINCT k.date_id) FROM tickets k WHERE k.holder_id = u.id AND k.status = 'used') ELSE 0 END)::integer AS been_to_count,
     (SELECT count(*) FROM follows theirs
         JOIN follows mine ON mine.follower_id = $1 AND mine.following_id = theirs.follower_id
         WHERE theirs.following_id = u.id)::integer AS mutual_count,
@@ -129,10 +187,7 @@ SELECT
         WHERE theirs.following_id = u.id
         ORDER BY theirs.created_at DESC
         LIMIT 3)::text[] AS mutual_names
-FROM users u
-WHERE u.deleted_at IS NULL
-  AND (u.id = $2::uuid OR u.handle = $3::citext)
-  AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = u.id AND b.blocked_id = $1)
+FROM person u
 `
 
 type GetProfileParams struct {
@@ -156,13 +211,19 @@ type GetProfileRow struct {
 	IsFollowing         bool
 	FollowsYou          bool
 	BlockedByYou        bool
+	Hosting             []byte
+	Going               []byte
+	BeenTo              []byte
+	BeenToCount         int32
 	MutualCount         int32
 	MutualNames         []string
 }
 
-// The whole profile header in one round trip: who they are, how the viewer
-// relates to them, the counts and up to three mutual followers. Someone who
-// has blocked the viewer doesn't exist for them, here and in every query below.
+// The whole profile in one round trip: who they are, how the viewer relates
+// to them, the counts, up to three mutual followers, the events they host,
+// and (when the viewer may see it) where they're going and have been.
+// Someone who has blocked the viewer doesn't exist for them, here and in
+// every query below; events of hosts either side of a block are left out.
 func (q *Queries) GetProfile(ctx context.Context, arg GetProfileParams) (GetProfileRow, error) {
 	row := q.db.QueryRow(ctx, getProfile, arg.ViewerID, arg.ID, arg.Handle)
 	var i GetProfileRow
@@ -181,6 +242,10 @@ func (q *Queries) GetProfile(ctx context.Context, arg GetProfileParams) (GetProf
 		&i.IsFollowing,
 		&i.FollowsYou,
 		&i.BlockedByYou,
+		&i.Hosting,
+		&i.Going,
+		&i.BeenTo,
+		&i.BeenToCount,
 		&i.MutualCount,
 		&i.MutualNames,
 	)
@@ -429,6 +494,69 @@ func (q *Queries) SearchPeople(ctx context.Context, arg SearchPeopleParams) ([]S
 			&i.Handle,
 			&i.AvatarUrl,
 			&i.Title,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const suggestedHosts = `-- name: SuggestedHosts :many
+WITH me AS (SELECT u.id, u.city FROM users u WHERE u.id = $2::uuid)
+SELECT h.id, h.full_name, h.handle, h.avatar_url, h.followers_count,
+    count(*)::integer AS upcoming_events,
+    bool_or(me.city <> '' AND lower(e.city) = lower(me.city))::boolean AS in_my_city
+FROM events e
+JOIN users h ON h.id = e.organizer_id AND h.deleted_at IS NULL
+CROSS JOIN me
+WHERE e.status = 'published' AND e.series_ends_at > now() AND h.id <> me.id
+  AND NOT EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = me.id AND f.following_id = h.id)
+  AND NOT EXISTS (SELECT 1 FROM blocks b
+                  WHERE (b.blocker_id = h.id AND b.blocked_id = me.id) OR (b.blocker_id = me.id AND b.blocked_id = h.id))
+GROUP BY h.id
+ORDER BY in_my_city DESC, h.followers_count DESC, upcoming_events DESC, h.id
+LIMIT $1
+`
+
+type SuggestedHostsParams struct {
+	RowLimit int32
+	ViewerID string
+}
+
+type SuggestedHostsRow struct {
+	ID             string
+	FullName       string
+	Handle         *string
+	AvatarUrl      string
+	FollowersCount int32
+	UpcomingEvents int32
+	InMyCity       bool
+}
+
+// Hosts worth following for someone new: people with events still to come,
+// those hosting in the viewer's city first, then the most followed. Never
+// the viewer, anyone they already follow, or anyone either side of a block.
+func (q *Queries) SuggestedHosts(ctx context.Context, arg SuggestedHostsParams) ([]SuggestedHostsRow, error) {
+	rows, err := q.db.Query(ctx, suggestedHosts, arg.RowLimit, arg.ViewerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []SuggestedHostsRow
+	for rows.Next() {
+		var i SuggestedHostsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.FullName,
+			&i.Handle,
+			&i.AvatarUrl,
+			&i.FollowersCount,
+			&i.UpcomingEvents,
+			&i.InMyCity,
 		); err != nil {
 			return nil, err
 		}

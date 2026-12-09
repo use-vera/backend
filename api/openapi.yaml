@@ -441,6 +441,16 @@ paths:
       responses:
         "200": { description: Removed }
 
+  /v2/people/suggested:
+    get:
+      summary: Hosts worth following
+      description: >
+        For someone new (onboarding's people step, search before typing): people with events still to come, those hosting in your city first, then the most followed. Never you, anyone you follow, or anyone either side of a block. Each has id, fullName, handle, avatarUrl, followersCount, upcomingEventsCount and reason ("Hosting near you" or "Popular on Vera"). One query.
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 20, default: 12 } }
+      responses:
+        "200": { description: "items" }
+
   /v2/people/search:
     get:
       summary: Find people by name or handle
@@ -456,12 +466,19 @@ paths:
       summary: A person's profile
       description: >
         By id or by @handle. Someone who has blocked the viewer is answered
-        exactly like someone who doesn't exist.
+        exactly like someone who doesn't exist. Besides the header: hosting
+        (their upcoming events, each at its next date, up to 10; empty if
+        you blocked them) and, when activity.visible (it's you, or they share
+        where they go and you follow them), activity.going (dates they hold
+        tickets for), activity.beenTo (dates they were checked in at, newest
+        first) and activity.beenToCount; otherwise those are empty and
+        beenToCount is null. Events are cards like Discover's; hosts either
+        side of a block are left out. One query.
       parameters:
         - { name: ref, in: path, required: true, schema: { type: string }, description: "A user id, or a handle with or without @" }
       responses:
         "200":
-          description: The profile header
+          description: The profile
           content:
             application/json:
               schema: { $ref: "#/components/schemas/PublicProfile" }
@@ -2572,8 +2589,8 @@ components:
     PublicProfile:
       type: object
       description: >
-        The profile page header. The events someone hosts, is going to and
-        has been to are added by the events and tickets milestones.
+        The profile page: the header, the events someone hosts, and where
+        they're going and have been when the viewer may see it.
       properties:
         success: { type: boolean, const: true }
         data:
@@ -2597,11 +2614,35 @@ components:
               properties:
                 count: { type: integer }
                 names: { type: array, maxItems: 3, items: { type: string } }
+            hosting: { type: array, items: { $ref: "#/components/schemas/EventCard" } }
             activity:
               type: object
               properties:
                 visible: { type: boolean, description: Whether this viewer may see where the person goes. }
                 sharing: { type: boolean }
+                going: { type: array, items: { $ref: "#/components/schemas/EventCard" } }
+                beenTo: { type: array, items: { $ref: "#/components/schemas/EventCard" } }
+                beenToCount: { type: [integer, "null"] }
+
+    EventCard:
+      type: object
+      description: An event at one date, as lists show it.
+      properties:
+        id: { type: string, format: uuid }
+        status: { type: string }
+        name: { type: string }
+        imageUrl: { type: string }
+        startsAt: { type: string, format: date-time }
+        endsAt: { type: string, format: date-time }
+        dateId: { type: [string, "null"], format: uuid }
+        repeats: { type: boolean }
+        timezone: { type: string }
+        venueName: { type: [string, "null"] }
+        address: { type: string }
+        city: { type: string }
+        isPaid: { type: boolean }
+        priceFromKobo: { type: integer }
+        currency: { type: string }
 
     ConnectionPage:
       type: object
