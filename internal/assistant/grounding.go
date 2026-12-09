@@ -84,6 +84,11 @@ var (
 	copiedNote = regexp.MustCompile(`(?i)\s*\((?:showed|shown|held|holding|watching|picks?|saved|booked)\s*:[^)]*\)`)
 	mdLink     = regexp.MustCompile(`\[([^\]]+)\]\([^)]*\)`)
 	webAddress = regexp.MustCompile(`(?i)\(?\bhttps?://\S+\)?`)
+	// Phone and account numbers, and web addresses without http: hosts
+	// write event descriptions, and their words must not become Vera telling
+	// people where to send money.
+	longNumber = regexp.MustCompile(`\+?\d(?:[\s-]?\d){7,}`)
+	bareDomain = regexp.MustCompile(`(?i)\b(?:[a-z0-9-]+\.)+(?:com|ng|net|org|io|co|app|xyz|info|biz|me|link|shop|store|online|site)\b(?:/[\w\-/]*)?`)
 	rawID      = regexp.MustCompile(`(?i)\(?\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b\)?`)
 	emphasis   = regexp.MustCompile(`\*\*|__`)
 	listMarker = regexp.MustCompile(`(?m)^\s*(?:[-*•]|\d+[.)])\s+`)
@@ -106,6 +111,8 @@ func cleanReply(text string) string {
 	text = mdLink.ReplaceAllString(text, "$1")
 	text = webAddress.ReplaceAllString(text, "")
 	text = rawID.ReplaceAllString(text, "")
+	text = longNumber.ReplaceAllString(text, "")
+	text = bareDomain.ReplaceAllString(text, "")
 	text = emphasis.ReplaceAllString(text, "")
 	text = listMarker.ReplaceAllString(text, "")
 	text = spaceDot.ReplaceAllString(text, "$1")
@@ -151,7 +158,9 @@ func (t *turn) known() map[string]Pick {
 	out := map[string]Pick{}
 	for _, past := range t.history {
 		for _, pick := range message(past.ID, past.Role, past.Content, past.Picks, past.Inputs, past.CreatedAt).Picks {
-			out[normalise(pick.Name)] = pick
+			if !t.hidden[pick.EventID] {
+				out[normalise(pick.Name)] = pick
+			}
 		}
 	}
 	for _, id := range t.order {

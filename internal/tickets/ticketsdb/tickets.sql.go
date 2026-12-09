@@ -211,8 +211,11 @@ func (q *Queries) Attended(ctx context.Context, arg AttendedParams) (string, err
 const cancelDates = `-- name: CancelDates :one
 WITH target_dates AS (
     UPDATE event_occurrences d SET status = 'cancelled', cancelled_at = now()
-    WHERE d.event_id = $1::uuid AND d.status = 'scheduled'
-      AND (d.id = $2::uuid OR ($2::uuid IS NULL AND d.ends_at > now()))
+    -- Only a date that hasn't ended: one that's over has been paid for and
+    -- may already be settled and withdrawn, so refunding it would come out
+    -- of money that's gone.
+    WHERE d.event_id = $1::uuid AND d.status = 'scheduled' AND d.ends_at > now()
+      AND (d.id = $2::uuid OR $2::uuid IS NULL)
     RETURNING d.id
 ), event_cancelled AS (
     UPDATE events SET status = 'cancelled', cancelled_at = now(), cancellation_reason = $3::text, updated_at = now()
@@ -350,6 +353,9 @@ SELECT e.id AS event_id, e.status AS event_status, e.organizer_id, e.name AS eve
     p.id AS promo_id, p.discount_type, p.discount_value, p.applies_to, p.max_uses, p.uses AS promo_uses, p.per_user_limit,
     p.ends_at AS promo_ends_at, p.active AS promo_active,
     (SELECT count(*) FROM orders o WHERE o.promo_code_id = p.id AND o.buyer_id = u.id AND o.status IN ('pending', 'paid'))::integer AS promo_uses_by_buyer,
+    -- Checkouts this buyer has open for the date, so one account can't hold
+    -- half the room.
+    (SELECT count(*) FROM orders o WHERE o.buyer_id = u.id AND o.date_id = d.id AND o.status = 'pending' AND o.expires_at > now())::integer AS open_checkouts,
     COALESCE((
         SELECT jsonb_agg(jsonb_build_object('variantId', v.id, 'addOnId', a.id, 'name', a.name, 'variant', v.name,
             'priceKobo', a.price_kobo, 'maxPerTicket', a.max_per_ticket))
@@ -405,6 +411,7 @@ type CheckoutContextRow struct {
 	PromoEndsAt         *time.Time
 	PromoActive         *bool
 	PromoUsesByBuyer    int32
+	OpenCheckouts       int32
 	AddOns              []byte
 }
 
@@ -455,6 +462,7 @@ func (q *Queries) CheckoutContext(ctx context.Context, arg CheckoutContextParams
 		&i.PromoEndsAt,
 		&i.PromoActive,
 		&i.PromoUsesByBuyer,
+		&i.OpenCheckouts,
 		&i.AddOns,
 	)
 	return i, err
@@ -573,12 +581,27 @@ WITH target AS (
     JOIN order_add_ons a ON a.order_id = t.id AND a.variant_id = s.variant_id
     JOIN add_on_variants v ON v.id = a.variant_id
     FOR UPDATE OF s
+), promo_row AS (
+    -- An order revived after it expired or was cancelled gave its promo use
+    -- back; it must win it again, within the code's limits.
+    SELECT p.id, p.uses, p.max_uses, p.per_user_limit FROM promo_codes p
+    JOIN target t ON p.id = t.promo_code_id AND t.status <> 'pending'
+    FOR UPDATE OF p
 ), ok AS (
     SELECT CASE WHEN t.status = 'pending' THEN true ELSE
         EXISTS (SELECT 1 FROM seat_row r WHERE r.sold + r.held + t.quantity <= r.capacity)
         AND (SELECT count(*) FROM addon_rows r WHERE r.sold + r.held + r.quantity <= r.stock)
             = (SELECT count(*) FROM order_add_ons a WHERE a.order_id = t.id)
+        AND (t.promo_code_id IS NULL OR EXISTS (
+            SELECT 1 FROM promo_row r
+            WHERE (r.max_uses = 0 OR r.uses < r.max_uses)
+              AND (SELECT count(*) FROM orders o2
+                   WHERE o2.promo_code_id = r.id AND o2.buyer_id = t.buyer_id AND o2.id <> t.id
+                     AND o2.status IN ('pending', 'paid')) < r.per_user_limit))
     END AS go FROM target t
+), promo_reused AS (
+    UPDATE promo_codes p SET uses = p.uses + 1
+    FROM promo_row r WHERE p.id = r.id AND (SELECT go FROM ok)
 ), seats AS (
     UPDATE tier_sales ts SET
         held = ts.held - CASE WHEN t.status = 'pending' THEN t.quantity ELSE 0 END,

@@ -98,10 +98,18 @@ func (s *Service) CompleteOnboarding(ctx context.Context, principal auth.Princip
 
 func ownedSubject(email, userID string) string { return email + "/" + userID }
 
-// RequestEmailChange sends a code to the new address. It doesn't say whether
-// another account uses that address: that is only revealed to someone who
-// proves they can read its inbox, when they enter the code.
+// RequestEmailChange sends a code to the new address and another to the
+// address in use now; the change needs both. It doesn't say whether another
+// account uses the new address: that is only revealed to someone who proves
+// they can read its inbox, when they enter the code.
 func (s *Service) RequestEmailChange(ctx context.Context, principal auth.Principal, newEmail string) (CodeReceipt, error) {
+	user, err := s.queries.GetUser(ctx, principal.UserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return CodeReceipt{}, errSession
+	}
+	if err != nil {
+		return CodeReceipt{}, err
+	}
 	changed, err := s.queries.SetPendingEmail(ctx, identitydb.SetPendingEmailParams{ID: principal.UserID, PendingEmail: &newEmail})
 	if err != nil {
 		return CodeReceipt{}, err
@@ -109,16 +117,38 @@ func (s *Service) RequestEmailChange(ctx context.Context, principal auth.Princip
 	if changed == 0 {
 		return CodeReceipt{}, apierr.BadRequest("EMAIL_UNCHANGED", "That's already your email.")
 	}
-	return s.issueCode(ctx, newEmail, purposeEmailChange, ownedSubject(newEmail, principal.UserID), mail.EmailChangeCode)
+	receipt, err := s.issueCode(ctx, newEmail, purposeEmailChange, ownedSubject(newEmail, principal.UserID), mail.EmailChangeCode)
+	if err != nil {
+		return CodeReceipt{}, err
+	}
+	toCurrent := func(to, code string, minutes int) mail.Message {
+		return mail.EmailChangeCurrentCode(to, newEmail, code, minutes)
+	}
+	if _, err := s.issueCode(ctx, user.Email, purposeEmailChangeCurrent, ownedSubject(user.Email, principal.UserID), toCurrent); err != nil {
+		return CodeReceipt{}, err
+	}
+	return receipt, nil
 }
 
 func (s *Service) CancelEmailChange(ctx context.Context, principal auth.Principal) error {
 	return s.queries.ClearPendingEmail(ctx, principal.UserID)
 }
 
-// ConfirmEmailChange switches the sign-in email once the code sent to the new
-// address checks out, and tells the old address it happened.
-func (s *Service) ConfirmEmailChange(ctx context.Context, principal auth.Principal, newEmail, code string) (Profile, error) {
+// ConfirmEmailChange switches the sign-in email once the codes sent to the
+// new address and to the current one both check out, tells the old address
+// it happened, and signs out every other device.
+func (s *Service) ConfirmEmailChange(ctx context.Context, principal auth.Principal, newEmail, code, currentCode string) (Profile, error) {
+	current, err := s.queries.GetUser(ctx, principal.UserID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Profile{}, errSession
+	}
+	if err != nil {
+		return Profile{}, err
+	}
+	currentHash, err := s.checkCode(ctx, current.Email, purposeEmailChangeCurrent, ownedSubject(current.Email, principal.UserID), currentCode)
+	if err != nil {
+		return Profile{}, currentCodeError(err)
+	}
 	storedHash, err := s.checkCode(ctx, newEmail, purposeEmailChange, ownedSubject(newEmail, principal.UserID), code)
 	if err != nil {
 		return Profile{}, err
@@ -145,6 +175,12 @@ func (s *Service) ConfirmEmailChange(ctx context.Context, principal auth.Princip
 	if used == 0 {
 		return Profile{}, errCodeExpired
 	}
+	if used, err = queries.DeleteEmailCode(ctx, identitydb.DeleteEmailCodeParams{Email: previous.Email, Purpose: purposeEmailChangeCurrent, CodeHash: currentHash}); err != nil {
+		return Profile{}, err
+	}
+	if used == 0 {
+		return Profile{}, currentCodeError(errCodeExpired)
+	}
 
 	user, err := queries.ConfirmEmailChange(ctx, identitydb.ConfirmEmailChangeParams{ID: principal.UserID, PendingEmail: &newEmail})
 	var pgErr *pgconn.PgError
@@ -169,7 +205,20 @@ func (s *Service) ConfirmEmailChange(ctx context.Context, principal auth.Princip
 	if err := tx.Commit(ctx); err != nil {
 		return Profile{}, err
 	}
+	// Whoever else was signed in signs in again, with the new address.
+	if _, err := s.RevokeOtherSessions(ctx, principal); err != nil {
+		return Profile{}, err
+	}
 	return s.profileOf(user)
+}
+
+// currentCodeError names the field for the current address's code, so the
+// app can tell which of the two codes was wrong.
+func currentCodeError(err error) error {
+	if e, ok := apierr.From(err); ok && e.Status == 400 {
+		return apierr.BadRequest(e.Code, e.Message+" (the code sent to your current email)").WithDetails(map[string]string{"field": "currentCode"})
+	}
+	return err
 }
 
 // ---- deleting the account ----

@@ -23,7 +23,10 @@ WITH input AS (
     FROM fresh f, event_occurrences d, events e
     WHERE k.id = f.ticket_id AND k.date_id = $4::uuid AND k.status = 'valid' AND k.barcode_version = f.version
       AND d.id = k.date_id AND d.status = 'scheduled' AND e.id = d.event_id
-      AND f.scanned_at >= d.starts_at - make_interval(mins => e.door_opens_minutes) AND f.scanned_at <= d.ends_at + $5::interval
+      -- The date must be the device's event's: a phone registered to one
+      -- event can't spend another event's tickets.
+      AND e.id = $5::uuid
+      AND f.scanned_at >= d.starts_at - make_interval(mins => e.door_opens_minutes) AND f.scanned_at <= d.ends_at + $6::interval
     RETURNING k.id
 ), first_scans AS (
     -- If one batch scanned the same ticket twice, the earliest scan is the one that let them in.
@@ -60,6 +63,7 @@ type ApplyScansParams struct {
 	DeviceID string
 	UserID   string
 	DateID   string
+	EventID  string
 	Late     time.Duration
 }
 
@@ -82,6 +86,7 @@ func (q *Queries) ApplyScans(ctx context.Context, arg ApplyScansParams) ([]Apply
 		arg.DeviceID,
 		arg.UserID,
 		arg.DateID,
+		arg.EventID,
 		arg.Late,
 	)
 	if err != nil {

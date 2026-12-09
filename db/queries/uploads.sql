@@ -22,5 +22,35 @@ FROM jsonb_to_recordset(sqlc.arg('checked')::jsonb)
 WHERE u.id = c.id AND u.user_id = sqlc.arg('user_id')::uuid AND u.used_at IS NULL;
 
 -- name: DeleteStaleUploads :execrows
--- Permissions never used. (The files, if any were sent, stay in Cloudinary.)
-DELETE FROM uploads WHERE used_at IS NULL AND created_at < now() - interval '2 days';
+-- Permissions never used; any file that was sent goes in the trash.
+WITH stale AS (
+    DELETE FROM uploads WHERE used_at IS NULL AND created_at < now() - interval '2 days'
+    RETURNING public_id, resource_type
+)
+INSERT INTO cloudinary_trash (public_id, resource_type)
+SELECT public_id, resource_type FROM stale
+ON CONFLICT (public_id) DO NOTHING;
+
+-- name: TrashUpload :exec
+-- A file that failed its check: the permission is spent and the file goes.
+WITH spent AS (
+    DELETE FROM uploads WHERE id = sqlc.arg('id')::uuid AND user_id = sqlc.arg('user_id')::uuid AND used_at IS NULL
+    RETURNING public_id, resource_type
+)
+INSERT INTO cloudinary_trash (public_id, resource_type)
+SELECT public_id, resource_type FROM spent
+ON CONFLICT (public_id) DO NOTHING;
+
+-- name: TrashBatch :many
+-- Files to delete next, a batch of one kind at a time, oldest first. Each
+-- try is counted; after many failures a file is left for a person to look at.
+UPDATE cloudinary_trash t SET attempts = t.attempts + 1
+WHERE t.public_id IN (
+    SELECT x.public_id FROM cloudinary_trash x
+    WHERE x.resource_type = sqlc.arg('resource_type')::text AND x.attempts < 10
+    ORDER BY x.created_at LIMIT 100
+    FOR UPDATE SKIP LOCKED)
+RETURNING t.public_id;
+
+-- name: EmptyTrash :exec
+DELETE FROM cloudinary_trash WHERE public_id = ANY (sqlc.arg('public_ids')::text[]);

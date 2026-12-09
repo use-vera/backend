@@ -89,7 +89,7 @@ func run() error {
 		return err
 	}
 	togetherService := together.NewService(together.Options{
-		Pool: pool, Paystack: paystackClient, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs,
+		Pool: pool, Paystack: paystackClient, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs, SettleAfter: cfg.SettleAfter,
 	})
 	uploadsService := uploads.NewService(pool, uploads.NewCloudinary(cfg.CloudinaryCloudName, cfg.CloudinaryAPIKey, cfg.CloudinaryAPISecret, cfg.CloudinaryBaseURL))
 	feedService := feed.NewService(pool, uploadsService, notifyService, realtime.NewPublisher())
@@ -110,7 +110,9 @@ func run() error {
 		every("delete_old_notifications", time.Hour, notifyService.Cleanup, "deleted old notifications"),
 		every("delete_old_posts", time.Hour, feedService.Cleanup, "deleted feed posts past 14 days"),
 		every("delete_stale_uploads", 6*time.Hour, uploadsService.Cleanup, "forgot unused upload permissions"),
+		every("empty_cloudinary_trash", 10*time.Minute, uploadsService.EmptyTrash, "deleted files from Cloudinary"),
 		every("together_refunds", 5*time.Minute, togetherService.SendRefunds, "refunded Together paybacks"),
+		every("settle_paybacks", 5*time.Minute, togetherService.SettlePaybacks, "made Together paybacks available"),
 		every("send_receipts", time.Minute, ticketsService.SendReceipts, "sent receipts"),
 		every("notify_waitlists", time.Minute, ticketsService.NotifyWaitlists, "told waitlists seats are back"),
 		every("notify_waitlist_resales", time.Minute, ticketsService.NotifyWaitlistResales, "told waitlists about resale tickets"),

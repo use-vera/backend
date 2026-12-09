@@ -282,6 +282,8 @@ JOIN users u ON u.id = n.user_id AND u.deleted_at IS NULL
 JOIN sessions s ON s.user_id = n.user_id
     AND s.revoked_at IS NULL AND s.expires_at > now() AND s.push_token_encrypted IS NOT NULL
 WHERE n.id = ANY ($1::uuid[])
+  -- Not phones it already reached on an earlier try.
+  AND NOT EXISTS (SELECT 1 FROM notification_pushes p WHERE p.notification_id = n.id AND p.session_id = s.id)
   AND CASE n.topic
         WHEN 'reminders'  THEN u.push_reminders
         WHEN 'resale'     THEN u.push_resale
@@ -336,6 +338,19 @@ func (q *Queries) PushTargets(ctx context.Context, ids []string) ([]PushTargetsR
 		return nil, err
 	}
 	return items, nil
+}
+
+const recordPushes = `-- name: RecordPushes :exec
+INSERT INTO notification_pushes (notification_id, session_id)
+SELECT p.notification_id, p.session_id
+FROM jsonb_to_recordset($1::jsonb) AS p (notification_id uuid, session_id uuid)
+ON CONFLICT DO NOTHING
+`
+
+// The phones one batch reached, so a retry skips them.
+func (q *Queries) RecordPushes(ctx context.Context, reached []byte) error {
+	_, err := q.db.Exec(ctx, recordPushes, reached)
+	return err
 }
 
 const unreadCount = `-- name: UnreadCount :one

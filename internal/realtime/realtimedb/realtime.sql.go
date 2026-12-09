@@ -21,26 +21,35 @@ func (q *Queries) Publish(ctx context.Context, payloads []string) error {
 	return err
 }
 
-const sessionLive = `-- name: SessionLive :one
+const socketState = `-- name: SocketState :one
 SELECT EXISTS (
     SELECT 1 FROM sessions s JOIN users u ON u.id = s.user_id AND u.deleted_at IS NULL
     WHERE s.id = $1 AND s.user_id = $2
       AND s.revoked_at IS NULL AND s.expires_at > now()
-)
+) AS live,
+ARRAY(
+    SELECT b.blocked_id FROM blocks b WHERE b.blocker_id = $2::uuid
+    UNION
+    SELECT b.blocker_id FROM blocks b WHERE b.blocked_id = $2::uuid
+)::text[] AS blocked
 `
 
-type SessionLiveParams struct {
+type SocketStateParams struct {
 	SessionID string
 	UserID    string
 }
 
-// Whether a socket may stay open: its session not ended or expired, and
-// the account not deleted. Asked of the database, not the Redis list of
-// revocations, because that list forgets a session once its access
-// tokens can no longer be used, and a socket outlives them.
-func (q *Queries) SessionLive(ctx context.Context, arg SessionLiveParams) (bool, error) {
-	row := q.db.QueryRow(ctx, sessionLive, arg.SessionID, arg.UserID)
-	var exists bool
-	err := row.Scan(&exists)
-	return exists, err
+type SocketStateRow struct {
+	Live    bool
+	Blocked []string
+}
+
+// What an open socket re-checks every minute: whether its session is still
+// live, and who its owner has blocked or been blocked by, so things those
+// people write aren't delivered to it.
+func (q *Queries) SocketState(ctx context.Context, arg SocketStateParams) (SocketStateRow, error) {
+	row := q.db.QueryRow(ctx, socketState, arg.SessionID, arg.UserID)
+	var i SocketStateRow
+	err := row.Scan(&i.Live, &i.Blocked)
+	return i, err
 }

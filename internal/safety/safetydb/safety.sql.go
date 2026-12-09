@@ -261,6 +261,8 @@ func (q *Queries) EmergencyDetail(ctx context.Context, arg EmergencyDetailParams
 const emergencyForScoring = `-- name: EmergencyForScoring :one
 SELECT m.id, m.event_id, m.date_id, m.status, m.category, m.detected_at, m.alerted_at,
     e.name AS event_name, e.emergency_threshold, e.emergency_auto_alerts,
+    -- After a false alarm on a date, alerts there are sent by people only.
+    EXISTS (SELECT 1 FROM emergencies x WHERE x.date_id = m.date_id AND x.false_alarm) AS false_alarm_earlier,
     COALESCE((SELECT jsonb_agg(jsonb_build_object(
                 'userId', r.user_id, 'category', r.category, 'latitude', r.latitude, 'longitude', r.longitude,
                 'createdAt', r.created_at, 'updatedAt', r.updated_at))
@@ -282,6 +284,7 @@ type EmergencyForScoringRow struct {
 	EventName           string
 	EmergencyThreshold  int16
 	EmergencyAutoAlerts bool
+	FalseAlarmEarlier   bool
 	Reports             []byte
 }
 
@@ -300,6 +303,7 @@ func (q *Queries) EmergencyForScoring(ctx context.Context, id string) (Emergency
 		&i.EventName,
 		&i.EmergencyThreshold,
 		&i.EmergencyAutoAlerts,
+		&i.FalseAlarmEarlier,
 		&i.Reports,
 	)
 	return i, err

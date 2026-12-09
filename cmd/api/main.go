@@ -89,6 +89,7 @@ func run() error {
 	revocations := identity.NewRevocations(cache, cfg.AccessTokenTTL)
 	publisher := realtime.NewPublisher()
 	notifyService := notify.NewService(pool, queue, publisher, cipher, notify.NewExpo(cfg.ExpoBaseURL, cfg.ExpoAccessToken))
+	events.SetImageCloud(cfg.CloudinaryCloudName)
 	eventsService := events.NewService(pool, events.Fees{Bps: cfg.PlatformFeeBps, FlatKobo: cfg.PlatformFeeFlatKobo})
 	eventsService.SetNotifier(notifyService)
 	paystackClient := paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL)

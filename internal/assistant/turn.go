@@ -44,10 +44,14 @@ type turn struct {
 	useFollowing bool
 
 	history []assistantdb.AssistantMessagesPageRow
-	seen    map[string]*found
-	order   []string
-	picks   []Pick
-	reads   int
+	// hidden are earlier cards' events whose host is now blocked.
+	hidden map[string]bool
+	// answered counts the model's replies, for whether the message is given back.
+	answered *int
+	seen     map[string]*found
+	order    []string
+	picks    []Pick
+	reads    int
 }
 
 // context gathers what she knows for this reply, as lines for the model
@@ -223,6 +227,7 @@ func (t *turn) run(ctx context.Context, question string, contextLines []string) 
 		if err != nil {
 			return "", nil, unavailable()
 		}
+		*t.answered++
 		if out.Refused {
 			return "I can't help with that one. Ask me about going out and I'll find you something.", nil, nil
 		}

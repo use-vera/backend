@@ -337,6 +337,23 @@ func (s *Service) MarkAllRead(ctx context.Context, principal auth.Principal) err
 
 // Deliver pushes stored notifications to every phone that should get them.
 // Phones Expo says are gone lose their token. It runs in the worker.
+// recordPushes notes the phones a batch reached.
+func (s *Service) recordPushes(ctx context.Context, notificationIDs, sessionIDs []string) error {
+	type reached struct {
+		NotificationID string `json:"notification_id"`
+		SessionID      string `json:"session_id"`
+	}
+	rows := make([]reached, len(notificationIDs))
+	for i := range notificationIDs {
+		rows[i] = reached{NotificationID: notificationIDs[i], SessionID: sessionIDs[i]}
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	return s.queries.RecordPushes(ctx, encoded)
+}
+
 func (s *Service) Deliver(ctx context.Context, notificationIDs []string) error {
 	targets, err := s.queries.PushTargets(ctx, notificationIDs)
 	if err != nil {
@@ -344,6 +361,7 @@ func (s *Service) Deliver(ctx context.Context, notificationIDs []string) error {
 	}
 	messages := make([]PushMessage, 0, len(targets))
 	sessions := make([]string, 0, len(targets))
+	notifications := make([]string, 0, len(targets))
 	for _, target := range targets {
 		token, err := s.cipher.Decrypt(target.TokenEncrypted, PushTokenContext(target.SessionID))
 		if err != nil {
@@ -372,6 +390,7 @@ func (s *Service) Deliver(ctx context.Context, notificationIDs []string) error {
 			Sound: "default", Badge: &badge, ChannelID: "default",
 		})
 		sessions = append(sessions, target.SessionID)
+		notifications = append(notifications, target.NotificationID)
 	}
 
 	var gone []string
@@ -388,6 +407,10 @@ func (s *Service) Deliver(ctx context.Context, notificationIDs []string) error {
 			if result.Unregistered {
 				gone = append(gone, sessions[start+i])
 			}
+		}
+		// Expo took this batch: a retry of the job won't send it again.
+		if err := s.recordPushes(ctx, notifications[start:end], sessions[start:end]); err != nil {
+			failed = errors.Join(failed, err)
 		}
 	}
 	if len(gone) > 0 {

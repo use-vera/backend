@@ -94,6 +94,10 @@ func TestDeployedEnvironmentsRequireEncryptedConnections(t *testing.T) {
 		t.Fatalf("Claude needs its key, got %v", err)
 	}
 	t.Setenv("ANTHROPIC_API_KEY", "sk-ant-example")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "TRUSTED_PROXY_HOPS") {
+		t.Fatalf("deployed without trusted proxy hops should fail, got %v", err)
+	}
+	t.Setenv("TRUSTED_PROXY_HOPS", "1")
 
 	t.Setenv("EMAIL_PROVIDER", "resend")
 	t.Setenv("RESEND_API_KEY", "re_test")

@@ -62,16 +62,84 @@ func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (str
 }
 
 const deleteStaleUploads = `-- name: DeleteStaleUploads :execrows
-DELETE FROM uploads WHERE used_at IS NULL AND created_at < now() - interval '2 days'
+WITH stale AS (
+    DELETE FROM uploads WHERE used_at IS NULL AND created_at < now() - interval '2 days'
+    RETURNING public_id, resource_type
+)
+INSERT INTO cloudinary_trash (public_id, resource_type)
+SELECT public_id, resource_type FROM stale
+ON CONFLICT (public_id) DO NOTHING
 `
 
-// Permissions never used. (The files, if any were sent, stay in Cloudinary.)
+// Permissions never used; any file that was sent goes in the trash.
 func (q *Queries) DeleteStaleUploads(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteStaleUploads)
 	if err != nil {
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const emptyTrash = `-- name: EmptyTrash :exec
+DELETE FROM cloudinary_trash WHERE public_id = ANY ($1::text[])
+`
+
+func (q *Queries) EmptyTrash(ctx context.Context, publicIds []string) error {
+	_, err := q.db.Exec(ctx, emptyTrash, publicIds)
+	return err
+}
+
+const trashBatch = `-- name: TrashBatch :many
+UPDATE cloudinary_trash t SET attempts = t.attempts + 1
+WHERE t.public_id IN (
+    SELECT x.public_id FROM cloudinary_trash x
+    WHERE x.resource_type = $1::text AND x.attempts < 10
+    ORDER BY x.created_at LIMIT 100
+    FOR UPDATE SKIP LOCKED)
+RETURNING t.public_id
+`
+
+// Files to delete next, a batch of one kind at a time, oldest first. Each
+// try is counted; after many failures a file is left for a person to look at.
+func (q *Queries) TrashBatch(ctx context.Context, resourceType string) ([]string, error) {
+	rows, err := q.db.Query(ctx, trashBatch, resourceType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var public_id string
+		if err := rows.Scan(&public_id); err != nil {
+			return nil, err
+		}
+		items = append(items, public_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const trashUpload = `-- name: TrashUpload :exec
+WITH spent AS (
+    DELETE FROM uploads WHERE id = $1::uuid AND user_id = $2::uuid AND used_at IS NULL
+    RETURNING public_id, resource_type
+)
+INSERT INTO cloudinary_trash (public_id, resource_type)
+SELECT public_id, resource_type FROM spent
+ON CONFLICT (public_id) DO NOTHING
+`
+
+type TrashUploadParams struct {
+	ID     string
+	UserID string
+}
+
+// A file that failed its check: the permission is spent and the file goes.
+func (q *Queries) TrashUpload(ctx context.Context, arg TrashUploadParams) error {
+	_, err := q.db.Exec(ctx, trashUpload, arg.ID, arg.UserID)
+	return err
 }
 
 const uploadsToUse = `-- name: UploadsToUse :many

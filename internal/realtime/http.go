@@ -127,12 +127,12 @@ func (h *Handlers) connect(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, r, errBadTicket)
 		return
 	}
-	live, err := h.queries.SessionLive(r.Context(), realtimedb.SessionLiveParams{SessionID: sessionID, UserID: userID})
+	state, err := h.queries.SocketState(r.Context(), realtimedb.SocketStateParams{SessionID: sessionID, UserID: userID})
 	if err != nil {
 		httpx.Error(w, r, err)
 		return
 	}
-	if !live {
+	if !state.Live {
 		httpx.Error(w, r, errBadTicket)
 		return
 	}
@@ -163,6 +163,7 @@ func (h *Handlers) connect(w http.ResponseWriter, r *http.Request) {
 		hub: h.hub, conn: conn, userID: userID, sessionID: sessionID,
 		send: make(chan []byte, sendBuffer), topics: map[string]struct{}{}, done: make(chan struct{}),
 	}
+	c.setBlocked(state.Blocked)
 	if !h.hub.add(c) {
 		conn.Close(closeTooMany, "Too many open connections.")
 		return

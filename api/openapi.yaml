@@ -69,7 +69,10 @@ paths:
       description: |
         Sends a 6-digit code that works once, for 10 minutes. The answer is
         the same whether or not the email has an account. An inbox may ask
-        again after 30 seconds, up to 5 times an hour.
+        again after 30 seconds: up to 5 times an hour from any one network
+        (an IPv6 /64 counts as one), and 30 times a day in all
+        (OTP_SEND_LIMIT, with Retry-After). Someone asking for codes to your
+        email from elsewhere doesn't use up yours.
       security: []
       requestBody:
         required: true
@@ -306,9 +309,11 @@ paths:
     post:
       summary: Start changing the sign-in email
       description: >
-        Emails a code to the new address. Whether another account uses that
-        address is only said once the code is entered, so this can't be used
-        to find out who is on Vera.
+        Emails a code to the new address and another to the address in use
+        now; the change needs both, so a stolen session alone can't move the
+        account. Whether another account uses the new address is only said
+        once its code is entered, so this can't be used to find out who is on
+        Vera.
       requestBody:
         required: true
         content:
@@ -335,7 +340,11 @@ paths:
   /v2/me/email/confirm:
     post:
       summary: Finish changing the sign-in email
-      description: The old address is told the email changed.
+      description: >
+        Needs the code sent to the new address (code) and the one sent to the
+        current address (currentCode); a wrong currentCode names that field.
+        The old address is told the email changed, and every other device is
+        signed out.
       requestBody:
         required: true
         content:
@@ -343,10 +352,11 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [email, code]
+              required: [email, code, currentCode]
               properties:
                 email: { type: string, format: email }
                 code: { type: string, pattern: "^\\d{6}$" }
+                currentCode: { type: string, pattern: "^\\d{6}$" }
       responses:
         "200":
           description: The profile with its new email
@@ -565,8 +575,8 @@ paths:
     get:
       summary: The event page
       description: >
-        Works signed out. A draft exists only for its organizer and door
-        staff; everyone else gets EVENT_NOT_FOUND. A token that is sent must
+        Works signed out. A draft exists only for its organizer; everyone
+        else, door staff included, gets EVENT_NOT_FOUND. A token that is sent must
         be valid.
       security: [{}, { bearer: [] }]
       parameters:
@@ -619,22 +629,6 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/EventPage" }
         "400": { description: EVENT_IN_PAST or TIERS_REQUIRED }
-
-  /v2/events/{eventId}/dates/{dateId}/cancel:
-    post:
-      summary: Call off one date of an event (organizer only)
-      description: Refused while anyone holds a ticket for that date; refunds arrive with the door milestone.
-      parameters:
-        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
-        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
-      responses:
-        "200":
-          description: The event page
-          content:
-            application/json:
-              schema: { $ref: "#/components/schemas/EventPage" }
-        "404": { description: DATE_NOT_FOUND }
-        "409": { description: DATE_HAS_SALES }
 
   /v2/events/{eventId}/staff:
     parameters:
@@ -856,7 +850,8 @@ paths:
         Send only what changes. Every block is checked against its type's
         fields: unknown fields, text over its limit and pictures not uploaded
         through Vera are refused. A new slug is claimed for good; old ones
-        keep working.
+        keep working. An event can take up to 5 addresses
+        (TOO_MANY_ADDRESSES); going back to one it has used is always fine.
       requestBody:
         required: true
         content:
@@ -943,7 +938,10 @@ paths:
         for 30 minutes and return a Paystack checkout (3 queries plus
         Paystack). Prices and Vera's fee are worked out on the server. Seats
         can't be oversold. Send an Idempotency-Key header to make retries
-        return the same order.
+        return the same order. One buyer may have 3 unpaid checkouts open
+        for a date at once (TOO_MANY_CHECKOUTS). An order paid after it
+        expired or was cancelled gets its tickets only if its promo code can
+        still be used; otherwise it's refunded.
       parameters:
         - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: Idempotency-Key, in: header, schema: { type: string, pattern: "^[A-Za-z0-9_-]{8,100}$" } }
@@ -1346,7 +1344,9 @@ paths:
     post:
       summary: Call off one date (organizer)
       description: >
-        The same as cancelling, for one date.
+        The same as cancelling, for one date that hasn't ended: once a date is
+        over it has been paid for and may be settled, so it can't be called
+        off (DATE_NOT_FOUND).
       parameters:
         - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -1742,9 +1742,9 @@ paths:
       description: >
         Only tells you something changed; every change itself goes through the HTTP endpoints, which stay the source of truth. Delivery is at most once: after reconnecting, or on a "resync" message, refetch what's on screen.
 
-        On connect the server sends {"type":"ready","data":{"userId","topics"}} and you hear your own topic, "user:<id>" (new notifications arrive as {"topic","type":"notification.created","data"}). Send {"type":"subscribe","topic":"..."} or {"type":"unsubscribe","topic":"..."} for other topics (event chat and conversations, as those features land); the answer is "subscribed", "unsubscribed", or an "error" with code UNKNOWN_TOPIC (doesn't exist or not allowed), TOO_MANY_TOPICS (50 per socket) or BAD_MESSAGE. {"type":"ping"} is answered with "pong".
+        On connect the server sends {"type":"ready","data":{"userId","topics"}} and you hear your own topic, "user:<id>" (new notifications arrive as {"topic","type":"notification.created","data"}). Send {"type":"subscribe","topic":"..."} or {"type":"unsubscribe","topic":"..."} for other topics (conversation:<id>, event:<id>, and safety:<id> for an event's host and door staff); the answer is "subscribed", "unsubscribed", or an "error" with code UNKNOWN_TOPIC (doesn't exist or not allowed), TOO_MANY_TOPICS (50 per socket) or BAD_MESSAGE. {"type":"ping"} is answered with "pong". Access is checked again every minute: a topic you may no longer follow (you left the group, lost your ticket, were removed as staff) ends with {"type":"unsubscribed","topic","code":"ACCESS_ENDED"}. Events carry "from" when a person wrote them, and nothing written by someone either side of a block with you is delivered.
 
-        Close codes: 4001 signed out (checked every minute), 4008 too far behind (reconnect and refetch), 4009 too many sockets (10 per person per server), 1001 server restarting (reconnect). Web pages must come from an allowed origin; apps send no Origin.
+        Close codes: 4001 signed out (checked every minute), 4008 too far behind (reconnect and refetch), 4009 too many sockets (10 per person per server), 1008 more than 60 subscribe requests a minute, 1001 server restarting (reconnect). Web pages must come from an allowed origin; apps send no Origin.
       parameters:
         - { name: ticket, in: query, required: true, schema: { type: string } }
       responses:
@@ -1916,7 +1916,7 @@ paths:
     post:
       summary: Send to an event's chat
       description: >
-        Text up to 2,000 characters, optionally replying to a message in this chat. Event cards aren't allowed here. mentions lists people by id (up to 50); only people who can read the chat are kept, and they're told in their inbox (with a push unless they turned event chat off). mentionsEveryone tells the whole chat (up to 2,000 people); only the host may use it, 5 times an hour. clientId works as for conversations. 60 a minute.
+        Text up to 2,000 characters, optionally replying to a message in this chat. Event cards aren't allowed here. mentions lists people by id (up to 10); only people who can read the chat are kept, and they're told in their inbox (with a push unless they turned event chat off), at most once every 10 minutes per sender. mentionsEveryone tells the whole chat (up to 2,000 people); only the host may use it, 5 times an hour. clientId works as for conversations. 60 a minute.
       parameters:
         - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
       requestBody:
@@ -1931,7 +1931,7 @@ paths:
                 body: { type: string, minLength: 1, maxLength: 2000 }
                 replyToId: { type: string, format: uuid }
                 clientId: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
-                mentions: { type: array, maxItems: 50, items: { type: string, format: uuid } }
+                mentions: { type: array, maxItems: 10, items: { type: string, format: uuid } }
                 mentionsEveryone: { type: boolean }
       responses:
         "201": { description: "message" }
@@ -2243,7 +2243,7 @@ paths:
     post:
       summary: Pay the owner back (the friend)
       description: >
-        Once you've accepted the ticket, while the date is on. You pay the ticket's price plus Paystack's fee; Vera takes nothing, and the owner can withdraw it straight away. Asking again returns the same payment. Open authorizationUrl, then call verify (the webhook also settles it). 30 an hour.
+        Once you've accepted the ticket, while the date is on. You pay the ticket's price plus Paystack's fee; Vera takes nothing. The owner sees it as pending, and can withdraw it 24 hours after the date ends, like a sale. Asking again returns the same payment. Open authorizationUrl, then call verify (the webhook also settles it). 30 an hour.
       parameters:
         - { name: shareId, in: path, required: true, schema: { type: string, format: uuid } }
       requestBody:
@@ -2379,7 +2379,7 @@ paths:
                 longitude: { type: number, minimum: -180, maximum: 180 }
                 accuracyM: { type: number, exclusiveMinimum: 0 }
       responses:
-        "201": { description: "received, emergencyId" }
+        "201": { description: "received, emergencyId. An automatic alert needs at least three different people reporting, and after a false alarm on a date the host or staff send alerts there by hand." }
         "400": { description: "VALIDATION_FAILED, LOCATION_TOO_VAGUE" }
         "409": { description: "NOT_CHECKED_IN, REPORTING_OFF, OUTSIDE_VENUE" }
 

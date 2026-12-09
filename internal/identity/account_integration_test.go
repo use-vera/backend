@@ -106,20 +106,37 @@ func TestChangingTheSignInEmail(t *testing.T) {
 	ada := a.SignUp("Ada")
 	bola := a.SignUp("Bola")
 	next := testapp.NewEmail()
+	// Ada is also signed in on another phone.
+	a.Call("POST", "/auth/code", "", map[string]any{"email": ada.Email}).Expect(t, 200, "")
+	otherPhone := a.Call("POST", "/auth/code/verify", "", map[string]any{"email": ada.Email, "code": a.Outbox.Code(t, ada.Email)}).Expect(t, 200, "")
+	otherAccess, _, _ := testapp.Session(otherPhone.Data)
+	a.Pool.Exec(context.Background(), "DELETE FROM email_codes WHERE email = $1", ada.Email)
 
 	a.Call("POST", "/me/email/change", ada.Access, map[string]any{"email": ada.Email}).Expect(t, 400, "EMAIL_UNCHANGED")
 
+	// A code goes to the new address, and another to the one in use now.
 	a.Call("POST", "/me/email/change", ada.Access, map[string]any{"email": next}).Expect(t, 200, "")
-	code := a.Outbox.Code(t, next)
+	code, current := a.Outbox.Code(t, next), a.Outbox.Code(t, ada.Email)
 	me := a.Call("GET", "/me", ada.Access, nil).Expect(t, 200, "")
 	if me.Data["user"].(map[string]any)["pendingEmail"] != next {
 		t.Fatal("the new address should be pending")
 	}
 
-	// Bola can't use the code sent for Ada's change, even naming the same address.
-	a.Call("POST", "/me/email/confirm", bola.Access, map[string]any{"email": next, "code": code}).Expect(t, 400, "OTP_INVALID")
+	// Bola can't use the codes sent for Ada's change, even naming the same
+	// address: she was sent no code for her own current email.
+	a.Call("POST", "/me/email/confirm", bola.Access, map[string]any{"email": next, "code": code, "currentCode": current}).Expect(t, 400, "OTP_EXPIRED")
+	// Someone holding only Ada's session, without her current inbox, can't move the account.
+	wrong := "000000"
+	if current == wrong {
+		wrong = "111111"
+	}
+	refused := a.Call("POST", "/me/email/confirm", ada.Access, map[string]any{"email": next, "code": code, "currentCode": wrong}).Expect(t, 400, "OTP_INVALID")
+	if refused.Data != nil && refused.Data["field"] != nil && refused.Data["field"] != "currentCode" {
+		t.Fatalf("refusal: %v", refused.Data)
+	}
+	a.Call("POST", "/me/email/confirm", ada.Access, map[string]any{"email": next, "code": code}).Expect(t, 400, "VALIDATION_FAILED")
 
-	confirmed := a.Call("POST", "/me/email/confirm", ada.Access, map[string]any{"email": next, "code": code}).Expect(t, 200, "")
+	confirmed := a.Call("POST", "/me/email/confirm", ada.Access, map[string]any{"email": next, "code": code, "currentCode": current}).Expect(t, 200, "")
 	user := confirmed.Data["user"].(map[string]any)
 	if user["email"] != next || user["pendingEmail"] != nil {
 		t.Fatalf("email not switched: %v", user)
@@ -127,6 +144,9 @@ func TestChangingTheSignInEmail(t *testing.T) {
 	if notice := a.Outbox.Last(t, ada.Email); notice.Subject != "Your Vera email was changed" {
 		t.Fatalf("the old address should be told, got %q", notice.Subject)
 	}
+	// Every other device is signed out; this one stays.
+	a.Call("GET", "/me", otherAccess, nil).Expect(t, 401, "UNAUTHORIZED")
+	a.Call("GET", "/me", ada.Access, nil).Expect(t, 200, "")
 
 	// The new address signs in to the same account; the old one no longer does.
 	a.Call("POST", "/auth/code", "", map[string]any{"email": next}).Expect(t, 200, "")
@@ -136,15 +156,20 @@ func TestChangingTheSignInEmail(t *testing.T) {
 	}
 
 	// An address another account uses is only refused after its inbox is proven.
-	a.Pool.Exec(context.Background(), "DELETE FROM email_codes WHERE email = $1", bola.Email)
+	a.Pool.Exec(context.Background(), "DELETE FROM email_codes WHERE email = ANY($1)", []string{bola.Email, next})
 	a.Call("POST", "/me/email/change", ada.Access, map[string]any{"email": bola.Email}).Expect(t, 200, "")
-	a.Call("POST", "/me/email/confirm", ada.Access, map[string]any{"email": bola.Email, "code": a.Outbox.Code(t, bola.Email)}).Expect(t, 409, "EMAIL_TAKEN")
+	a.Call("POST", "/me/email/confirm", ada.Access, map[string]any{
+		"email": bola.Email, "code": a.Outbox.Code(t, bola.Email), "currentCode": a.Outbox.Code(t, next),
+	}).Expect(t, 409, "EMAIL_TAKEN")
 
-	// Cancelling makes an outstanding code useless.
+	// Cancelling makes outstanding codes useless.
 	other := testapp.NewEmail()
+	a.Pool.Exec(context.Background(), "DELETE FROM email_codes WHERE email = $1", next)
 	a.Call("POST", "/me/email/change", ada.Access, map[string]any{"email": other}).Expect(t, 200, "")
 	a.Call("DELETE", "/me/email/change", ada.Access, nil).Expect(t, 200, "")
-	a.Call("POST", "/me/email/confirm", ada.Access, map[string]any{"email": other, "code": a.Outbox.Code(t, other)}).Expect(t, 400, "OTP_EXPIRED")
+	a.Call("POST", "/me/email/confirm", ada.Access, map[string]any{
+		"email": other, "code": a.Outbox.Code(t, other), "currentCode": a.Outbox.Code(t, next),
+	}).Expect(t, 400, "OTP_EXPIRED")
 }
 
 func TestDeletingAnAccount(t *testing.T) {

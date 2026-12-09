@@ -75,13 +75,27 @@ func TestCodeRules(t *testing.T) {
 		}
 	})
 
-	t.Run("five sends an hour", func(t *testing.T) {
+	t.Run("five sends an hour from one network, thirty a day in all", func(t *testing.T) {
 		email := testapp.NewEmail()
-		for i := 0; i < 5; i++ {
-			a.Call("POST", "/auth/code", "", map[string]any{"email": email}).Expect(t, 200, "")
+		from := func(network string) testapp.Response {
+			r := a.CallWith("POST", "/auth/code", "", map[string]any{"email": email}, map[string]string{"X-Forwarded-For": network})
 			a.Pool.Exec(context.Background(), "UPDATE email_codes SET last_sent_at = now() - interval '1 minute' WHERE email = $1", email)
+			return r
 		}
-		a.Call("POST", "/auth/code", "", map[string]any{"email": email}).Expect(t, 429, "OTP_SEND_LIMIT")
+		for i := 0; i < 5; i++ {
+			from("203.0.113.7").Expect(t, 200, "")
+		}
+		from("203.0.113.7").Expect(t, 429, "OTP_SEND_LIMIT")
+		// Someone else asking for codes to this email doesn't lock its owner out.
+		from("198.51.100.20").Expect(t, 200, "")
+		// Addresses in one IPv6 /64 are one network.
+		for i := 1; i <= 5; i++ {
+			from(fmt.Sprintf("2001:db8:aa:bb::%d", i)).Expect(t, 200, "")
+		}
+		from("2001:db8:aa:bb::99").Expect(t, 429, "OTP_SEND_LIMIT")
+		// The inbox's daily ceiling holds whatever the network.
+		a.Pool.Exec(context.Background(), "UPDATE email_codes SET sends_in_window = 30 WHERE email = $1", email)
+		from("192.0.2.200").Expect(t, 429, "OTP_SEND_LIMIT")
 	})
 
 	t.Run("a code works once", func(t *testing.T) {

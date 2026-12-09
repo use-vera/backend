@@ -347,10 +347,11 @@ WITH paid AS (
     WHERE id = $3::uuid AND status = 'open'
     RETURNING id, owner_id, amount_kobo, fee_kobo, processor_fee_kobo, currency, group_id
 ), txn AS (SELECT gen_random_uuid() AS id)
-INSERT INTO ledger_entries (txn_id, from_account, to_account, to_user, amount_kobo, currency, kind, event_id, together_share_id)
-SELECT txn.id, x.from_account, x.to_account, x.to_user, x.amount, p.currency, x.kind, g.event_id, p.id
+INSERT INTO ledger_entries (txn_id, from_account, to_account, to_user, amount_kobo, currency, kind, event_id, date_id, together_share_id)
+SELECT txn.id, x.from_account, x.to_account, x.to_user, x.amount, p.currency, x.kind, g.event_id,
+    CASE WHEN x.to_account = 'pending' THEN g.date_id END, p.id
 FROM paid p JOIN together_groups g ON g.id = p.group_id, txn, LATERAL (VALUES
-    ('outside', 'available', p.owner_id, p.amount_kobo, 'payback'),
+    ('outside', 'pending', p.owner_id, p.amount_kobo, 'payback'),
     ('outside', 'vera', NULL::uuid, p.fee_kobo, 'fee'),
     ('vera', 'paystack_fees', NULL::uuid, p.processor_fee_kobo, 'processor_fee')
 ) AS x(from_account, to_account, to_user, amount, kind)
@@ -363,8 +364,9 @@ type MarkSharePaidParams struct {
 	ShareID          string
 }
 
-// Paid: the ticket's price goes into the owner's wallet, ready to withdraw;
-// the fee the friend paid on top is Vera's, and Vera pays Paystack's charge.
+// Paid: the ticket's price goes into the owner's wallet as pending, and
+// settles like a sale once the date is over; the fee the friend paid on top
+// is Vera's, and Vera pays Paystack's charge.
 func (q *Queries) MarkSharePaid(ctx context.Context, arg MarkSharePaidParams) error {
 	_, err := q.db.Exec(ctx, markSharePaid, arg.PaidAt, arg.ProcessorFeeKobo, arg.ShareID)
 	return err
@@ -391,13 +393,16 @@ const markShareRefunded = `-- name: MarkShareRefunded :exec
 WITH done AS (
     UPDATE together_shares SET status = 'refunded', refunded_at = now(), updated_at = now()
     WHERE id = $1::uuid AND status IN ('paid', 'refund_due')
-    RETURNING id, status, owner_id, amount_kobo, fee_kobo, processor_fee_kobo, currency, group_id,
+    RETURNING id, status, owner_id, amount_kobo, fee_kobo, processor_fee_kobo, currency, group_id, settled_at,
         ($2::boolean) AS was_paid
 ), txn AS (SELECT gen_random_uuid() AS id)
-INSERT INTO ledger_entries (txn_id, from_account, from_user, to_account, amount_kobo, currency, kind, event_id, together_share_id)
-SELECT txn.id, x.from_account, x.from_user, x.to_account, x.amount, d.currency, x.kind, g.event_id, d.id
+INSERT INTO ledger_entries (txn_id, from_account, from_user, to_account, amount_kobo, currency, kind, event_id, date_id, together_share_id)
+SELECT txn.id, x.from_account, x.from_user, x.to_account, x.amount, d.currency, x.kind, g.event_id,
+    CASE WHEN x.from_account = 'pending' THEN g.date_id END, d.id
 FROM done d JOIN together_groups g ON g.id = d.group_id, txn, LATERAL (VALUES
-    ('available', d.owner_id, 'outside', CASE WHEN d.was_paid THEN d.amount_kobo ELSE 0 END, 'payback_refund'),
+    -- Out of pending until the payback has settled, then out of available.
+    (CASE WHEN d.settled_at IS NULL THEN 'pending' ELSE 'available' END, d.owner_id, 'outside',
+        CASE WHEN d.was_paid THEN d.amount_kobo ELSE 0 END, 'payback_refund'),
     ('vera', NULL::uuid, 'outside', CASE WHEN d.was_paid THEN d.fee_kobo ELSE 0 END, 'refund'),
     -- A payment that never counted: Vera bears what Paystack kept.
     ('vera', NULL::uuid, 'paystack_fees', CASE WHEN d.was_paid THEN 0 ELSE COALESCE(d.processor_fee_kobo, 0) END, 'processor_fee')
@@ -662,6 +667,36 @@ func (q *Queries) SetSharePayment(ctx context.Context, arg SetSharePaymentParams
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const settlePaybacks = `-- name: SettlePaybacks :one
+WITH due AS (
+    SELECT s.id, s.owner_id, s.amount_kobo, s.currency, g.event_id, g.date_id FROM together_shares s
+    JOIN together_groups g ON g.id = s.group_id
+    JOIN event_occurrences d ON d.id = g.date_id AND d.status = 'scheduled'
+    WHERE s.status = 'paid' AND s.settled_at IS NULL AND d.ends_at + $1::interval < now()
+    ORDER BY d.ends_at
+    LIMIT 500
+    FOR UPDATE OF s SKIP LOCKED
+), marked AS (
+    UPDATE together_shares s SET settled_at = now() FROM due WHERE s.id = due.id RETURNING s.id
+), moved AS (
+    INSERT INTO ledger_entries (txn_id, from_account, from_user, to_account, to_user, amount_kobo, currency, kind, event_id, date_id, together_share_id)
+    SELECT gen_random_uuid(), 'pending', due.owner_id, 'available', due.owner_id, due.amount_kobo, due.currency, 'settlement',
+        due.event_id, due.date_id, due.id
+    FROM due WHERE due.amount_kobo > 0
+    RETURNING 1
+)
+SELECT (SELECT count(*) FROM marked)::integer AS shares
+`
+
+// Moves paybacks from pending to available once their date has been over
+// for a while, the same as sales. Dates called off are refunded instead.
+func (q *Queries) SettlePaybacks(ctx context.Context, delay time.Duration) (int32, error) {
+	row := q.db.QueryRow(ctx, settlePaybacks, delay)
+	var shares int32
+	err := row.Scan(&shares)
+	return shares, err
 }
 
 const shareCheck = `-- name: ShareCheck :one

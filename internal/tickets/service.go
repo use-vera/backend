@@ -36,6 +36,8 @@ const (
 	maxPerOrder = 10
 	// How long seats are held while someone pays, as in the first backend.
 	holdFor = 30 * time.Minute
+	// Unpaid checkouts one buyer may have open for one date at a time.
+	maxOpenCheckouts = 3
 )
 
 var (

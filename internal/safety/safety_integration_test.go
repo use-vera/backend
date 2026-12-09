@@ -64,12 +64,12 @@ func TestReportingAnEmergency(t *testing.T) {
 	a := testapp.New(t)
 	host := a.SignUp("Host")
 	door := a.SignUp("Door")
-	ada, bayo, chidi := a.SignUp("Ada"), a.SignUp("Bayo"), a.SignUp("Chidi")
+	ada, bayo, chidi, dayo := a.SignUp("Ada"), a.SignUp("Bayo"), a.SignUp("Chidi"), a.SignUp("Dayo")
 	late := a.SignUp("Late")
 	stranger := a.SignUp("Stranger")
 	n := tonight(t, a, host)
 	a.Call("POST", "/events/"+n.eventID+"/staff", host.Access, map[string]any{"userId": door.UserID}).Expect(t, 200, "")
-	for _, fan := range []testapp.SignedIn{ada, bayo, chidi} {
+	for _, fan := range []testapp.SignedIn{ada, bayo, chidi, dayo} {
 		arrive(t, a, n, door, fan, true)
 	}
 	arrive(t, a, n, door, late, false)
@@ -103,14 +103,21 @@ func TestReportingAnEmergency(t *testing.T) {
 		t.Fatalf("the crowd saw it before the alert: %v", alert)
 	}
 
-	// A second person nearby crosses the threshold: everyone at the date is told, once.
-	if second := a.Call("POST", reports, bayo.Access, fire("fire", 0.0001)).Expect(t, 201, ""); second.Data["emergencyId"] != emergencyID || second.Queries > 8 {
-		t.Fatalf("the second report started another emergency or took %d queries: %v", second.Queries, second.Data)
+	// Two people can cross the score, but an automatic alert needs three.
+	if second := a.Call("POST", reports, bayo.Access, fire("fire", 0.0001)).Expect(t, 201, ""); second.Data["emergencyId"] != emergencyID {
+		t.Fatalf("the second report started another emergency: %v", second.Data)
+	}
+	if a.SendAlerts() != 0 {
+		t.Fatal("two people alerted the crowd")
+	}
+	// A third person nearby: everyone at the date is told, once.
+	if third := a.Call("POST", reports, chidi.Access, fire("fire", 0)).Expect(t, 201, ""); third.Queries > 8 {
+		t.Fatalf("the alerting report took %d queries", third.Queries)
 	}
 	if sent := a.SendAlerts(); sent != 1 {
 		t.Fatalf("queued %d alerts", sent)
 	}
-	for _, who := range []testapp.SignedIn{ada, bayo, chidi, host, door} {
+	for _, who := range []testapp.SignedIn{ada, bayo, chidi, dayo, host, door} {
 		if !slices.Contains(kinds(t, a, who), "emergency_alert") {
 			t.Fatal("someone at the event wasn't alerted")
 		}
@@ -129,14 +136,14 @@ func TestReportingAnEmergency(t *testing.T) {
 	}
 
 	// More reports don't alert again.
-	a.Call("POST", reports, chidi.Access, fire("fire", 0)).Expect(t, 201, "")
+	a.Call("POST", reports, dayo.Access, fire("fire", 0)).Expect(t, 201, "")
 	if a.SendAlerts() != 0 {
 		t.Fatal("the crowd was alerted twice")
 	}
 	detail := a.Call("GET", "/events/"+n.eventID+"/emergencies/"+emergencyID, door.Access, nil).Expect(t, 200, "").Data
 	broadcasts := detail["broadcasts"].([]any)
-	if len(detail["reports"].([]any)) != 3 || detail["status"] != "alerted" || len(broadcasts) != 1 ||
-		broadcasts[0].(map[string]any)["recipientCount"] != float64(5) {
+	if len(detail["reports"].([]any)) != 4 || detail["status"] != "alerted" || len(broadcasts) != 1 ||
+		broadcasts[0].(map[string]any)["recipientCount"] != float64(6) {
 		t.Fatalf("detail: %v", detail)
 	}
 	a.Call("GET", "/events/"+n.eventID+"/emergencies/"+emergencyID, ada.Access, nil).Expect(t, 404, "EMERGENCY_NOT_FOUND")
@@ -154,8 +161,8 @@ func TestReportingAnEmergency(t *testing.T) {
 		t.Fatalf("settings: %v", set)
 	}
 
-	// Resolved, it's over for the crowd; a new report starts afresh.
-	a.Call("POST", "/events/"+n.eventID+"/emergencies/"+emergencyID+"/resolve", door.Access, map[string]any{"note": "Kitchen fire, out."}).Expect(t, 200, "")
+	// Resolved as a false alarm, it's over for the crowd; a new report starts afresh.
+	a.Call("POST", "/events/"+n.eventID+"/emergencies/"+emergencyID+"/resolve", door.Access, map[string]any{"falseAlarm": true, "note": "Smoke machine."}).Expect(t, 200, "")
 	a.Call("POST", "/events/"+n.eventID+"/emergencies/"+emergencyID+"/resolve", door.Access, map[string]any{}).Expect(t, 404, "EMERGENCY_NOT_FOUND")
 	if a.Call("GET", "/events/"+n.eventID+"/emergency", chidi.Access, nil).Expect(t, 200, "").Data["alert"] != nil {
 		t.Fatal("a resolved emergency still shows")
@@ -163,14 +170,21 @@ func TestReportingAnEmergency(t *testing.T) {
 	if again := a.Call("POST", reports, ada.Access, fire("medical", 0)).Expect(t, 201, ""); again.Data["emergencyId"] == emergencyID {
 		t.Fatal("a report joined a resolved emergency")
 	}
+	// After a false alarm, the same crowd reporting again can't set off another automatic alert.
+	for _, who := range []testapp.SignedIn{bayo, chidi, dayo} {
+		a.Call("POST", reports, who.Access, fire("medical", 0)).Expect(t, 201, "")
+	}
+	if a.SendAlerts() != 0 {
+		t.Fatal("reports after a false alarm alerted the crowd again")
+	}
 }
 
 func TestStaffAlertWhenAutomaticAlertsAreOff(t *testing.T) {
 	a := testapp.New(t)
 	host := a.SignUp("Host")
-	ada, bayo := a.SignUp("Ada"), a.SignUp("Bayo")
+	ada, bayo, cleo := a.SignUp("Ada"), a.SignUp("Bayo"), a.SignUp("Cleo")
 	n := tonight(t, a, host)
-	for _, fan := range []testapp.SignedIn{ada, bayo} {
+	for _, fan := range []testapp.SignedIn{ada, bayo, cleo} {
 		arrive(t, a, n, host, fan, true)
 	}
 	reports := "/events/" + n.eventID + "/emergency-reports"
@@ -178,6 +192,7 @@ func TestStaffAlertWhenAutomaticAlertsAreOff(t *testing.T) {
 
 	id := a.Call("POST", reports, ada.Access, fire("crowd_crush", 0)).Expect(t, 201, "").Data["emergencyId"].(string)
 	a.Call("POST", reports, bayo.Access, fire("crowd_crush", 0)).Expect(t, 201, "")
+	a.Call("POST", reports, cleo.Access, fire("crowd_crush", 0)).Expect(t, 201, "")
 	if a.SendAlerts() != 0 {
 		t.Fatal("alerted with automatic alerts off")
 	}

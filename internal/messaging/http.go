@@ -1,6 +1,7 @@
 package messaging
 
 import (
+	"fmt"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -405,8 +406,8 @@ func (h *Handlers) sendEvent(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "clientId is 1 to 64 letters, digits, - or _.").WithDetails(map[string]string{"field": "clientId"}))
 		return
 	}
-	if len(body.Mentions) > 50 {
-		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "A message can mention up to 50 people.").WithDetails(map[string]string{"field": "mentions"}))
+	if len(body.Mentions) > maxMentions {
+		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", fmt.Sprintf("A message can mention up to %d people.", maxMentions)).WithDetails(map[string]string{"field": "mentions"}))
 		return
 	}
 	mentions := make([]string, 0, len(body.Mentions))

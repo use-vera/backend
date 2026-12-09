@@ -624,7 +624,7 @@ LEFT JOIN LATERAL (
     WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
     ORDER BY d.starts_at LIMIT 1) nx ON true
 WHERE (e.organizer_id = $1::uuid
-       OR EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = $1::uuid))
+       OR (e.status <> 'draft' AND EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = $1::uuid)))
   AND CASE WHEN $2::boolean THEN e.series_ends_at > now() ELSE e.series_ends_at <= now() END
   AND ($3::timestamptz IS NULL
        OR ($2::boolean

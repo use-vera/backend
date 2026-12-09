@@ -18,6 +18,9 @@ type Message struct {
 	Subject string `json:"subject"`
 	HTML    string `json:"html"`
 	Text    string `json:"text"`
+	// IdempotencyKey makes a retried send go once: the provider drops a
+	// second request with the same key. The worker sets it per job.
+	IdempotencyKey string `json:"-"`
 }
 
 type Mailer interface {
@@ -63,6 +66,9 @@ func (m *ResendMailer) Send(ctx context.Context, message Message) error {
 	}
 	request.Header.Set("Authorization", "Bearer "+m.APIKey)
 	request.Header.Set("Content-Type", "application/json")
+	if message.IdempotencyKey != "" {
+		request.Header.Set("Idempotency-Key", message.IdempotencyKey)
+	}
 
 	response, err := m.Client.Do(request)
 	if err != nil {

@@ -348,26 +348,31 @@ func (q *Queries) HomeViewer(ctx context.Context, id string) (HomeViewerRow, err
 }
 
 const mapPins = `-- name: MapPins :many
-WITH matching AS (
-    SELECT DISTINCT ON (o.event_id) o.id AS date_id, o.event_id, o.starts_at, o.ends_at
-    FROM event_occurrences o
-    JOIN events e ON e.id = o.event_id
-    WHERE o.status = 'scheduled' AND e.status = 'published'
-      AND o.ends_at > $2::timestamptz AND o.starts_at < $3::timestamptz
-      AND (NOT $4::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
-      AND (NOT $5::boolean OR NOT e.is_paid)
-      AND ($6::bigint IS NULL OR e.price_from_kobo <= $6::bigint)
-      AND ($7::text IS NULL OR EXISTS (
+WITH near AS (
+    SELECT e.id FROM events e
+    WHERE e.status = 'published' AND e.series_ends_at > $2::timestamptz
+      AND (NOT $3::boolean OR NOT e.is_paid)
+      AND ($4::bigint IS NULL OR e.price_from_kobo <= $4::bigint)
+      AND ($5::text IS NULL OR EXISTS (
           SELECT 1 FROM event_categories ec JOIN categories c ON c.id = ec.category_id
-          WHERE ec.event_id = e.id AND c.slug = $7::text))
+          WHERE ec.event_id = e.id AND c.slug = $5::text))
       AND ST_DWithin(e.location,
-          ST_SetSRID(ST_MakePoint($8::float8, $9::float8), 4326)::geography,
-          $10::float8)
-      AND ($11::uuid IS NULL OR NOT EXISTS (
+          ST_SetSRID(ST_MakePoint($6::float8, $7::float8), 4326)::geography,
+          $8::float8)
+      AND ($9::uuid IS NULL OR NOT EXISTS (
           SELECT 1 FROM blocks b
-          WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $11::uuid)
-             OR (b.blocker_id = $11::uuid AND b.blocked_id = e.organizer_id)))
-    ORDER BY o.event_id, o.starts_at
+          WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $9::uuid)
+             OR (b.blocker_id = $9::uuid AND b.blocked_id = e.organizer_id)))
+), matching AS (
+    SELECT f.date_id, n.id AS event_id, f.starts_at, f.ends_at
+    FROM near n
+    JOIN LATERAL (
+        SELECT o.id AS date_id, o.starts_at, o.ends_at FROM event_occurrences o
+        WHERE o.event_id = n.id AND o.status = 'scheduled'
+          AND o.ends_at > $2::timestamptz AND o.starts_at < $10::timestamptz
+          AND (NOT $11::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
+        ORDER BY o.starts_at
+        LIMIT 1) f ON true
 )
 SELECT m.date_id, m.starts_at, m.ends_at, e.id, e.name, e.image_url, e.latitude, e.longitude,
     e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
@@ -383,8 +388,6 @@ LIMIT $1
 type MapPinsParams struct {
 	RowLimit   int32
 	WindowFrom time.Time
-	WindowTo   time.Time
-	LiveOnly   bool
 	FreeOnly   bool
 	PriceMax   *int64
 	Category   *string
@@ -392,6 +395,8 @@ type MapPinsParams struct {
 	Lat        float64
 	RadiusM    float64
 	ViewerID   *string
+	WindowTo   time.Time
+	LiveOnly   bool
 }
 
 type MapPinsRow struct {
@@ -412,13 +417,14 @@ type MapPinsRow struct {
 }
 
 // Events around a point, each at its first date in the window, with
-// whether that date is happening now or sold out.
+// whether that date is happening now or sold out. Each nearby event's first
+// date is found through the dates index, one look-up per event: the
+// planner can badly misjudge how many events are near a point, and a plan
+// built on that guess (scanning every date once per event) is slow.
 func (q *Queries) MapPins(ctx context.Context, arg MapPinsParams) ([]MapPinsRow, error) {
 	rows, err := q.db.Query(ctx, mapPins,
 		arg.RowLimit,
 		arg.WindowFrom,
-		arg.WindowTo,
-		arg.LiveOnly,
 		arg.FreeOnly,
 		arg.PriceMax,
 		arg.Category,
@@ -426,6 +432,8 @@ func (q *Queries) MapPins(ctx context.Context, arg MapPinsParams) ([]MapPinsRow,
 		arg.Lat,
 		arg.RadiusM,
 		arg.ViewerID,
+		arg.WindowTo,
+		arg.LiveOnly,
 	)
 	if err != nil {
 		return nil, err

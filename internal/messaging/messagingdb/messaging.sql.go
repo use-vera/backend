@@ -75,6 +75,14 @@ const editMessage = `-- name: EditMessage :one
 UPDATE messages m SET body = $1::text, edited_at = now()
 WHERE m.id = $2::uuid AND m.conversation_id = $3::uuid
   AND m.sender_id = $4::uuid AND m.deleted_at IS NULL AND m.body <> ''
+  AND NOT EXISTS (
+      SELECT 1 FROM conversations c
+      JOIN conversation_members other ON other.conversation_id = c.id AND other.user_id <> $4::uuid
+      JOIN users ou ON ou.id = other.user_id
+      WHERE c.id = m.conversation_id AND c.kind = 'direct' AND (ou.deleted_at IS NOT NULL OR EXISTS (
+          SELECT 1 FROM blocks b
+          WHERE (b.blocker_id = other.user_id AND b.blocked_id = $4::uuid)
+             OR (b.blocker_id = $4::uuid AND b.blocked_id = other.user_id))))
 RETURNING m.id
 `
 
@@ -85,7 +93,9 @@ type EditMessageParams struct {
 	SenderID       string
 }
 
-// Only the sender, only text, and never once unsent.
+// Only the sender, only text, and never once unsent; and not in a direct
+// conversation closed by a block or a deleted account, where the other
+// person can't answer back.
 func (q *Queries) EditMessage(ctx context.Context, arg EditMessageParams) (string, error) {
 	row := q.db.QueryRow(ctx, editMessage,
 		arg.Body,
@@ -414,15 +424,23 @@ LEFT JOIN users rs ON rs.id = r.sender_id
 LEFT JOIN events e ON e.id = m.event_id AND e.status <> 'draft'
 WHERE m.conversation_id = $1::uuid
   AND ($2::uuid IS NULL OR m.id = $2::uuid)
-  AND ($3::timestamptz IS NULL
-       OR (m.created_at, m.id) < ($3::timestamptz, $4::uuid))
+  -- In group and event chats, what people either side of a block with the
+  -- viewer wrote isn't shown. A direct conversation keeps its history.
+  AND ($3::uuid IS NULL OR m.sender_id IS NULL
+       OR EXISTS (SELECT 1 FROM conversations c WHERE c.id = m.conversation_id AND c.kind = 'direct')
+       OR NOT EXISTS (SELECT 1 FROM blocks b
+                      WHERE (b.blocker_id = m.sender_id AND b.blocked_id = $3::uuid)
+                         OR (b.blocker_id = $3::uuid AND b.blocked_id = m.sender_id)))
+  AND ($4::timestamptz IS NULL
+       OR (m.created_at, m.id) < ($4::timestamptz, $5::uuid))
 ORDER BY m.created_at DESC, m.id DESC
-LIMIT $5
+LIMIT $6
 `
 
 type MessagesPageParams struct {
 	ConversationID string
 	MessageID      *string
+	ViewerID       *string
 	BeforeAt       *time.Time
 	BeforeID       *string
 	RowLimit       int32
@@ -457,6 +475,7 @@ func (q *Queries) MessagesPage(ctx context.Context, arg MessagesPageParams) ([]M
 	rows, err := q.db.Query(ctx, messagesPage,
 		arg.ConversationID,
 		arg.MessageID,
+		arg.ViewerID,
 		arg.BeforeAt,
 		arg.BeforeID,
 		arg.RowLimit,
@@ -509,7 +528,11 @@ SELECT e.id AS event_id, e.name, e.image_url, e.starts_at, e.ends_at, c.id AS co
 FROM events e
 LEFT JOIN conversations c ON c.event_id = e.id
 LEFT JOIN messages lm ON lm.id = (
-    SELECT m.id FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+    SELECT m.id FROM messages m WHERE m.conversation_id = c.id
+      AND (m.sender_id IS NULL OR NOT EXISTS (SELECT 1 FROM blocks b
+           WHERE (b.blocker_id = m.sender_id AND b.blocked_id = $1::uuid)
+              OR (b.blocker_id = $1::uuid AND b.blocked_id = m.sender_id)))
+    ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
 LEFT JOIN users ls ON ls.id = lm.sender_id
 WHERE e.id IN (
         SELECT ev.id FROM events ev WHERE ev.organizer_id = $1::uuid

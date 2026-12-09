@@ -375,7 +375,7 @@ LEFT JOIN LATERAL (
     WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
     ORDER BY d.starts_at LIMIT 1) nx ON true
 WHERE (e.organizer_id = sqlc.arg('user_id')::uuid
-       OR EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = sqlc.arg('user_id')::uuid))
+       OR (e.status <> 'draft' AND EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = sqlc.arg('user_id')::uuid)))
   AND CASE WHEN sqlc.arg('upcoming')::boolean THEN e.series_ends_at > now() ELSE e.series_ends_at <= now() END
   AND (sqlc.narg('after_at')::timestamptz IS NULL
        OR (sqlc.arg('upcoming')::boolean

@@ -53,6 +53,8 @@ JOIN users u ON u.id = n.user_id AND u.deleted_at IS NULL
 JOIN sessions s ON s.user_id = n.user_id
     AND s.revoked_at IS NULL AND s.expires_at > now() AND s.push_token_encrypted IS NOT NULL
 WHERE n.id = ANY (sqlc.arg('ids')::uuid[])
+  -- Not phones it already reached on an earlier try.
+  AND NOT EXISTS (SELECT 1 FROM notification_pushes p WHERE p.notification_id = n.id AND p.session_id = s.id)
   AND CASE n.topic
         WHEN 'reminders'  THEN u.push_reminders
         WHEN 'resale'     THEN u.push_resale
@@ -62,6 +64,13 @@ WHERE n.id = ANY (sqlc.arg('ids')::uuid[])
         ELSE true
       END
 ORDER BY n.created_at, s.id;
+
+-- name: RecordPushes :exec
+-- The phones one batch reached, so a retry skips them.
+INSERT INTO notification_pushes (notification_id, session_id)
+SELECT p.notification_id, p.session_id
+FROM jsonb_to_recordset(sqlc.arg('reached')::jsonb) AS p (notification_id uuid, session_id uuid)
+ON CONFLICT DO NOTHING;
 
 -- name: ForgetPushTokens :exec
 -- Expo said these phones no longer take pushes.

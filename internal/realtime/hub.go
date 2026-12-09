@@ -108,6 +108,7 @@ func (h *Hub) listen(ctx context.Context) error {
 func (h *Hub) dispatch(payload []byte) {
 	var head struct {
 		Topic string `json:"topic"`
+		From  string `json:"from"`
 	}
 	if err := json.Unmarshal(payload, &head); err != nil || head.Topic == "" {
 		slog.Warn("realtime: dropping an event without a topic")
@@ -116,8 +117,30 @@ func (h *Hub) dispatch(payload []byte) {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for c := range h.topics[head.Topic] {
+		if head.From != "" && c.blocks(head.From) {
+			continue
+		}
 		c.enqueue(payload)
 	}
+}
+
+// following reports whether a socket already follows a topic.
+func (h *Hub) following(c *client, topic string) bool {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	_, ok := c.topics[topic]
+	return ok
+}
+
+// topicsOf is a copy of the topics a socket follows.
+func (h *Hub) topicsOf(c *client) []string {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	topics := make([]string, 0, len(c.topics))
+	for topic := range c.topics {
+		topics = append(topics, topic)
+	}
+	return topics
 }
 
 func (h *Hub) broadcastResync() {

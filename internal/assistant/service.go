@@ -37,6 +37,8 @@ const (
 	maxToolReads = 4
 	// Search near the person within this distance.
 	nearRadiusM = 50000
+	// The longest a reply may take, all model calls included.
+	replyBudget = 80 * time.Second
 )
 
 var lagos = mustZone("Africa/Lagos")
@@ -300,13 +302,18 @@ func (s *Service) Ask(ctx context.Context, viewer auth.Principal, q Question) (a
 	if err != nil {
 		return Answer{}, err
 	}
+	// Give the message back only when the model never answered: once it has
+	// worked on the question (or the asker hung up), it has cost what a
+	// message costs, so dropping the connection can't make questions free.
+	answered := 0
+	asked := ctx
 	defer func() {
-		if err != nil {
-			// Detached: the request may have been cancelled, and the
-			// message should still come back.
-			_ = s.queries.ReleaseAssistantMessage(context.WithoutCancel(ctx), assistantdb.ReleaseAssistantMessageParams{UserID: viewer.UserID, Day: day})
+		if err != nil && answered == 0 && asked.Err() == nil {
+			_ = s.queries.ReleaseAssistantMessage(context.WithoutCancel(asked), assistantdb.ReleaseAssistantMessageParams{UserID: viewer.UserID, Day: day})
 		}
 	}()
+	ctx, cancel := context.WithTimeout(ctx, replyBudget)
+	defer cancel()
 
 	history, err := s.queries.AssistantMessagesPage(ctx, assistantdb.AssistantMessagesPageParams{UserID: viewer.UserID, RowLimit: historyForModel})
 	if err != nil {
@@ -316,10 +323,14 @@ func (s *Service) Ask(ctx context.Context, viewer auth.Principal, q Question) (a
 	for i, j := 0, len(history)-1; i < j; i, j = i+1, j-1 {
 		history[i], history[j] = history[j], history[i]
 	}
+	hidden, err := s.hiddenEvents(ctx, viewer, history)
+	if err != nil {
+		return Answer{}, err
+	}
 
 	t := &turn{
 		service: s, viewer: viewer, now: now, zone: q.Zone, city: claimed.City,
-		useFollowing: claimed.SeesFollowing, seen: map[string]*found{}, history: history,
+		useFollowing: claimed.SeesFollowing, seen: map[string]*found{}, history: history, hidden: hidden, answered: &answered,
 	}
 	if claimed.SeesLocation && q.Location != nil {
 		t.near = q.Location
@@ -356,6 +367,26 @@ func (s *Service) Ask(ctx context.Context, viewer auth.Principal, q Question) (a
 	}
 	answer.Usage = s.usage(int(claimed.UsageCount))
 	return answer, nil
+}
+
+// hiddenEvents are events from earlier cards whose host is now blocked
+// either way. Only asked when there are earlier cards.
+func (s *Service) hiddenEvents(ctx context.Context, viewer auth.Principal, history []assistantdb.AssistantMessagesPageRow) (map[string]bool, error) {
+	var ids []string
+	for _, past := range history {
+		for _, pick := range message(past.ID, past.Role, past.Content, past.Picks, past.Inputs, past.CreatedAt).Picks {
+			ids = append(ids, pick.EventID)
+		}
+	}
+	hidden := map[string]bool{}
+	if len(ids) == 0 {
+		return hidden, nil
+	}
+	rows, err := s.queries.AssistantHiddenEvents(ctx, assistantdb.AssistantHiddenEventsParams{EventIds: ids, ViewerID: viewer.UserID})
+	for _, id := range rows {
+		hidden[id] = true
+	}
+	return hidden, err
 }
 
 // whyNot says why a message couldn't be taken: she's off, or today's are used.

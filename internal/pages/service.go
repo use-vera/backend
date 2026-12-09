@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,14 +31,16 @@ var reservedSlugs = map[string]bool{
 }
 
 var (
-	slugPattern   = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
-	slugJunk      = regexp.MustCompile(`[^a-z0-9\s-]`)
-	slugSpaces    = regexp.MustCompile(`[\s-]+`)
-	errPageNone   = apierr.New(404, "PAGE_NOT_FOUND", "We couldn't find that page.")
-	errNotHost    = apierr.Forbidden("Only the event's organizer can edit its page.")
-	errEventGone  = apierr.New(404, "EVENT_NOT_FOUND", "We couldn't find that event.")
-	errSlugTaken  = apierr.Conflict("SLUG_TAKEN", "That address is taken.")
-	errSlugLocked = apierr.Conflict("SLUG_RESERVED", "That address is reserved.")
+	slugPattern  = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
+	slugJunk     = regexp.MustCompile(`[^a-z0-9\s-]`)
+	slugSpaces   = regexp.MustCompile(`[\s-]+`)
+	errPageNone  = apierr.New(404, "PAGE_NOT_FOUND", "We couldn't find that page.")
+	errNotHost   = apierr.Forbidden("Only the event's organizer can edit its page.")
+	errEventGone = apierr.New(404, "EVENT_NOT_FOUND", "We couldn't find that event.")
+	errSlugTaken = apierr.Conflict("SLUG_TAKEN", "That address is taken.")
+	// Addresses one event may ever take.
+	maxSlugsPerEvent = 5
+	errSlugLocked    = apierr.Conflict("SLUG_RESERVED", "That address is reserved.")
 )
 
 // toSlug turns a name into an address: "Lagos Jazz Night!" becomes "lagos-jazz-night".
@@ -228,6 +231,16 @@ func (s *Service) Save(ctx context.Context, organizer auth.Principal, eventID st
 	if slug != current.Slug {
 		if err := checkSlug(slug); err != nil {
 			return nil, err
+		}
+		// Every address an event takes stays its own, so an event may take
+		// only a few: one draft can't sit on hundreds of names.
+		reused := slices.ContainsFunc(row.PreviousSlugs, func(old string) bool { return strings.EqualFold(old, slug) })
+		taken := len(row.PreviousSlugs)
+		if current.Slug != "" {
+			taken++
+		}
+		if !reused && taken >= maxSlugsPerEvent {
+			return nil, apierr.Conflict("TOO_MANY_ADDRESSES", fmt.Sprintf("An event can use up to %d addresses. Go back to one it has used.", maxSlugsPerEvent))
 		}
 		owner, err := queries.ClaimSlug(ctx, pagesdb.ClaimSlugParams{Slug: slug, EventID: eventID})
 		if err != nil {

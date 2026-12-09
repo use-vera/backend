@@ -114,6 +114,13 @@ type CheckInScan struct {
 	ReceivedAt   time.Time
 }
 
+type CloudinaryTrash struct {
+	PublicID     string
+	ResourceType string
+	CreatedAt    time.Time
+	Attempts     int32
+}
+
 type Conversation struct {
 	ID            string
 	Kind          string
@@ -437,6 +444,12 @@ type Notification struct {
 	InInbox   bool
 }
 
+type NotificationPush struct {
+	NotificationID string
+	SessionID      string
+	PushedAt       time.Time
+}
+
 type Order struct {
 	ID               string
 	BuyerID          string
@@ -686,6 +699,7 @@ type TogetherShare struct {
 	RefundedAt       *time.Time
 	CreatedAt        time.Time
 	UpdatedAt        time.Time
+	SettledAt        *time.Time
 }
 
 type Upload struct {

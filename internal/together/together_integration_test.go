@@ -56,6 +56,11 @@ func available(t *testing.T, a *testapp.App, who testapp.SignedIn) float64 {
 	return a.Call("GET", "/me/wallet", who.Access, nil).Expect(t, 200, "").Data["availableKobo"].(float64)
 }
 
+func pending(t *testing.T, a *testapp.App, who testapp.SignedIn) float64 {
+	t.Helper()
+	return a.Call("GET", "/me/wallet", who.Access, nil).Expect(t, 200, "").Data["pendingKobo"].(float64)
+}
+
 func inboxKinds(t *testing.T, a *testapp.App, who testapp.SignedIn) map[string]int {
 	t.Helper()
 	kinds := map[string]int{}
@@ -205,6 +210,7 @@ func TestAFriendPaysTheOwnerBack(t *testing.T) {
 		t.Fatalf("payment: %v / %v", payment, again)
 	}
 
+	beforePending := pending(t, a, owner)
 	// Asking before paying changes nothing.
 	a.Call("POST", "/together/shares/"+shareID+"/verify", friend.Access, nil).Expect(t, 200, "")
 	if available(t, a, owner) != before {
@@ -216,8 +222,9 @@ func TestAFriendPaysTheOwnerBack(t *testing.T) {
 	if paid["status"] != "paid" {
 		t.Fatalf("after paying: %v", paid)
 	}
-	if got := available(t, a, owner); got != before+price {
-		t.Fatalf("owner's available %v, want %v", got, before+price)
+	// It waits like a sale: pending until the date has been over a while.
+	if got, held := available(t, a, owner), pending(t, a, owner); got != before || held != beforePending+price {
+		t.Fatalf("owner's available %v (want %v), pending %v (want %v)", got, before, held, beforePending+price)
 	}
 	if inboxKinds(t, a, owner)["together_paid"] != 1 {
 		t.Fatal("the owner wasn't told")
@@ -226,7 +233,7 @@ func TestAFriendPaysTheOwnerBack(t *testing.T) {
 	// The webhook arriving as well pays nothing twice.
 	body, signature := a.Paystack.Webhook(reference)
 	a.Raw("POST", "/webhooks/paystack", body, map[string]string{"x-paystack-signature": signature}).Expect(t, 200, "")
-	if got := available(t, a, owner); got != before+price {
+	if got := pending(t, a, owner); got != beforePending+price {
 		t.Fatalf("a repeated confirmation paid again: %v", got)
 	}
 	a.Call("POST", "/together/shares/"+shareID+"/pay", friend.Access, map[string]any{}).Expect(t, 409, "ALREADY_PAID")
@@ -235,11 +242,23 @@ func TestAFriendPaysTheOwnerBack(t *testing.T) {
 	var in, out int64
 	a.Pool.QueryRow(context.Background(), `SELECT
 		COALESCE(sum(amount_kobo) FILTER (WHERE from_account = 'outside'), 0),
-		COALESCE(sum(amount_kobo) FILTER (WHERE to_account IN ('available', 'vera')) , 0) - COALESCE(sum(amount_kobo) FILTER (WHERE from_account = 'vera'), 0)
+		COALESCE(sum(amount_kobo) FILTER (WHERE to_account IN ('pending', 'vera')) , 0) - COALESCE(sum(amount_kobo) FILTER (WHERE from_account = 'vera'), 0)
 		+ COALESCE(sum(amount_kobo) FILTER (WHERE to_account = 'paystack_fees'), 0)
 		FROM ledger_entries WHERE together_share_id = $1`, shareID).Scan(&in, &out)
 	if in != price+fee || out != in {
 		t.Fatalf("ledger: in %d, accounted %d, want %d", in, out, price+fee)
+	}
+
+	// Once the date has been over a while, the payback can be withdrawn.
+	if _, err := a.Pool.Exec(context.Background(),
+		"UPDATE event_occurrences SET starts_at = now() - interval '3 hours', ends_at = now() - interval '1 hour' WHERE id = (SELECT date_id FROM together_groups WHERE id = $1)", id); err != nil {
+		t.Fatal(err)
+	}
+	if settled, err := a.Together.SettlePaybacks(context.Background()); err != nil || settled < 1 {
+		t.Fatalf("settled %d (%v)", settled, err)
+	}
+	if got, held := available(t, a, owner), pending(t, a, owner); got != before+price || held != beforePending {
+		t.Fatalf("after settling: available %v (want %v), pending %v (want %v)", got, before+price, held, beforePending)
 	}
 }
 
@@ -301,7 +320,7 @@ func TestACalledOffDateRefundsPaybacks(t *testing.T) {
 	a.Call("POST", "/together/"+id+"/invites", owner.Access, map[string]any{"userIds": []string{other.UserID}}).Expect(t, 200, "")
 	a.Call("POST", "/together/"+id+"/respond", other.Access, map[string]any{"accept": true}).Expect(t, 200, "")
 	openID := shares(group(a.Call("POST", "/together/"+id+"/tickets", owner.Access, map[string]any{"ticketId": tickets[1], "userId": other.UserID}).Expect(t, 201, "")))[1]["id"].(string)
-	before := available(t, a, owner)
+	before := pending(t, a, owner)
 
 	a.Pool.Exec(context.Background(), "UPDATE event_occurrences SET status = 'cancelled', cancelled_at = now() WHERE id = $1", e.dateID)
 	if _, err := a.Together.SendRefunds(context.Background()); err != nil {
@@ -311,8 +330,9 @@ func TestACalledOffDateRefundsPaybacks(t *testing.T) {
 	if got := a.Paystack.RefundedFor(reference); got != int64(price+fee) {
 		t.Fatalf("refunded %d, want the friend's whole payment %d", got, price+fee)
 	}
-	if got := available(t, a, owner); got != before-price {
-		t.Fatalf("owner's available %v, want %v", got, before-price)
+	// The payback hadn't settled, so it comes back out of pending.
+	if got := pending(t, a, owner); got != before-price {
+		t.Fatalf("owner's pending %v, want %v", got, before-price)
 	}
 	var paidStatus, openStatus string
 	a.Pool.QueryRow(context.Background(), "SELECT status FROM together_shares WHERE id = $1", paidID).Scan(&paidStatus)

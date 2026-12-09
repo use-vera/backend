@@ -95,6 +95,24 @@ func text(field string, raw *string, minLength, maxLength int) (*string, error) 
 
 // Posters must live on Vera's image host, like profile pictures: any other
 // URL would point every viewer's app at a server someone else controls.
+// imageCloud is Vera's Cloudinary account. Set once at start-up; empty
+// (local development without Cloudinary) allows any Cloudinary picture.
+var imageCloud string
+
+// SetImageCloud names Vera's Cloudinary account, so pictures from anyone
+// else's (which they could swap after review) are refused. Call it once at
+// start-up.
+func SetImageCloud(name string) { imageCloud = name }
+
+// IsVeraImage allows only pictures stored in Vera's own Cloudinary account.
+func IsVeraImage(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Scheme != "https" || parsed.Host != "res.cloudinary.com" || len(raw) > 600 {
+		return false
+	}
+	return imageCloud == "" || strings.HasPrefix(parsed.Path, "/"+imageCloud+"/")
+}
+
 func cleanImageURL(raw *string) (*string, error) {
 	if raw == nil {
 		return nil, nil
@@ -103,8 +121,7 @@ func cleanImageURL(raw *string) (*string, error) {
 	if value == "" {
 		return &value, nil
 	}
-	parsed, err := url.Parse(value)
-	if err != nil || parsed.Scheme != "https" || parsed.Host != "res.cloudinary.com" || len(value) > 600 {
+	if !IsVeraImage(value) {
 		return nil, invalid("imageUrl", "That picture isn't hosted by Vera.")
 	}
 	return &value, nil

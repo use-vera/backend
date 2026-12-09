@@ -95,6 +95,10 @@ SELECT u.id, u.full_name, u.handle, u.avatar_url, u.title, f.created_at AS follo
     EXISTS (SELECT 1 FROM follows v WHERE v.follower_id = sqlc.arg('viewer_id') AND v.following_id = u.id) AS viewer_follows
 FROM follows f JOIN users u ON u.id = f.follower_id
 WHERE f.following_id = sqlc.arg('user_id') AND u.deleted_at IS NULL
+  -- Nobody either side of a block with the viewer is listed.
+  AND NOT EXISTS (SELECT 1 FROM blocks b
+                  WHERE (b.blocker_id = u.id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)
+                     OR (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = u.id))
   AND (sqlc.narg('before_at')::timestamptz IS NULL
        OR (f.created_at, f.follower_id) < (sqlc.narg('before_at')::timestamptz, sqlc.narg('before_id')::uuid))
   AND (sqlc.narg('pattern')::text IS NULL
@@ -107,6 +111,10 @@ SELECT u.id, u.full_name, u.handle, u.avatar_url, u.title, f.created_at AS follo
     EXISTS (SELECT 1 FROM follows v WHERE v.follower_id = sqlc.arg('viewer_id') AND v.following_id = u.id) AS viewer_follows
 FROM follows f JOIN users u ON u.id = f.following_id
 WHERE f.follower_id = sqlc.arg('user_id') AND u.deleted_at IS NULL
+  -- Nobody either side of a block with the viewer is listed.
+  AND NOT EXISTS (SELECT 1 FROM blocks b
+                  WHERE (b.blocker_id = u.id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)
+                     OR (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = u.id))
   AND (sqlc.narg('before_at')::timestamptz IS NULL
        OR (f.created_at, f.following_id) < (sqlc.narg('before_at')::timestamptz, sqlc.narg('before_id')::uuid))
   AND (sqlc.narg('pattern')::text IS NULL

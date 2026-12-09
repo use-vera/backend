@@ -59,6 +59,9 @@ type Options struct {
 	Tickets    Tickets
 	Notifier   Notifier
 	ReturnURLs []string
+	// SettleAfter is how long after a date ends its paybacks can be
+	// withdrawn, as for sales.
+	SettleAfter time.Duration
 }
 
 type Service struct {
@@ -68,13 +71,14 @@ type Service struct {
 	tickets    Tickets
 	notifier   Notifier
 	returnURLs []string
+	settle     time.Duration
 	now        func() time.Time
 }
 
 func NewService(o Options) *Service {
 	return &Service{
 		pool: o.Pool, queries: togetherdb.New(o.Pool), paystack: o.Paystack, tickets: o.Tickets,
-		notifier: o.Notifier, returnURLs: o.ReturnURLs, now: time.Now,
+		notifier: o.Notifier, returnURLs: o.ReturnURLs, settle: o.SettleAfter, now: time.Now,
 	}
 }
 
@@ -580,6 +584,13 @@ func (s *Service) Confirm(ctx context.Context, txn paystack.Transaction) error {
 // SendRefunds closes unpaid shares for dates called off and gives friends
 // their money back for paid ones (and for payments that couldn't count).
 // The worker runs it every few minutes.
+// SettlePaybacks makes paybacks withdrawable once their date has been over
+// for the settlement delay. The worker runs it.
+func (s *Service) SettlePaybacks(ctx context.Context) (int, error) {
+	n, err := s.queries.SettlePaybacks(ctx, s.settle)
+	return int(n), err
+}
+
 func (s *Service) SendRefunds(ctx context.Context) (int, error) {
 	if _, err := s.queries.CancelOpenShares(ctx); err != nil {
 		return 0, err

@@ -120,6 +120,9 @@ WITH input AS (
     FROM fresh f, event_occurrences d, events e
     WHERE k.id = f.ticket_id AND k.date_id = sqlc.arg('date_id')::uuid AND k.status = 'valid' AND k.barcode_version = f.version
       AND d.id = k.date_id AND d.status = 'scheduled' AND e.id = d.event_id
+      -- The date must be the device's event's: a phone registered to one
+      -- event can't spend another event's tickets.
+      AND e.id = sqlc.arg('event_id')::uuid
       AND f.scanned_at >= d.starts_at - make_interval(mins => e.door_opens_minutes) AND f.scanned_at <= d.ends_at + sqlc.arg('late')::interval
     RETURNING k.id
 ), first_scans AS (

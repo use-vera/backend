@@ -104,3 +104,35 @@ func (c *Cloudinary) Lookup(ctx context.Context, resourceType, publicID string) 
 	}
 	return file, nil
 }
+
+// Delete removes up to 100 uploaded files of one kind (Admin API DELETE
+// /v1_1/<cloud>/resources/<resource_type>/upload?public_ids[]=...). Files
+// already gone count as deleted.
+func (c *Cloudinary) Delete(ctx context.Context, resourceType string, publicIDs []string) error {
+	if len(publicIDs) == 0 {
+		return nil
+	}
+	if len(publicIDs) > 100 {
+		return fmt.Errorf("cloudinary: deleting %d files at once; the limit is 100", len(publicIDs))
+	}
+	query := url.Values{}
+	for _, id := range publicIDs {
+		query.Add("public_ids[]", id)
+	}
+	endpoint := fmt.Sprintf("%s/v1_1/%s/resources/%s/upload?%s", c.baseURL, url.PathEscape(c.cloud), url.PathEscape(resourceType), query.Encode())
+	request, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return err
+	}
+	request.SetBasicAuth(c.key, c.secret)
+	response, err := c.http.Do(request)
+	if err != nil {
+		return fmt.Errorf("cloudinary: deleting files: %w", err)
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<20))
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("cloudinary: deleting files failed with status %d", response.StatusCode)
+	}
+	return nil
+}

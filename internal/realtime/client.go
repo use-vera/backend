@@ -17,6 +17,9 @@ import (
 const (
 	maxSocketsPerUser  = 10
 	maxTopicsPerSocket = 50
+	// Subscribe requests a socket may make a minute; each one asks the
+	// database. Past this the socket is closed.
+	maxSubscribesPerMinute = 60
 	// A client only sends small control messages.
 	maxIncoming = 4 << 10
 	// Events waiting for a slow socket. Past this it's closed; the app
@@ -29,6 +32,7 @@ const (
 	closeSessionEnds = websocket.StatusCode(4001)
 	closeTooSlow     = websocket.StatusCode(4008)
 	closeTooMany     = websocket.StatusCode(4009)
+	closeAbuse       = websocket.StatusPolicyViolation
 )
 
 var uuidLike = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
@@ -42,6 +46,31 @@ type client struct {
 	topics    map[string]struct{} // guarded by hub.mu
 	closeOnce sync.Once
 	done      chan struct{}
+
+	// blocked is everyone the owner has blocked or been blocked by: what
+	// they write isn't delivered here. Refreshed with each session check.
+	blockedMu sync.RWMutex
+	blocked   map[string]bool
+
+	// Subscribe requests in the current minute (only serve touches these).
+	subscribeWindow time.Time
+	subscribes      int
+}
+
+func (c *client) setBlocked(ids []string) {
+	blocked := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		blocked[id] = true
+	}
+	c.blockedMu.Lock()
+	c.blocked = blocked
+	c.blockedMu.Unlock()
+}
+
+func (c *client) blocks(userID string) bool {
+	c.blockedMu.RLock()
+	defer c.blockedMu.RUnlock()
+	return c.blocked[userID]
 }
 
 // enqueue hands an event to the socket without ever blocking the hub.
@@ -121,6 +150,17 @@ func (c *client) handle(ctx context.Context, m message) {
 		c.hub.unsubscribe(c, topic)
 		c.reply(reply{Type: "unsubscribed", Topic: topic})
 	case "subscribe":
+		if now := time.Now(); now.Sub(c.subscribeWindow) > time.Minute {
+			c.subscribeWindow, c.subscribes = now, 0
+		}
+		if c.subscribes++; c.subscribes > maxSubscribesPerMinute {
+			c.close(closeAbuse, "Too many subscribe requests.")
+			return
+		}
+		if c.hub.following(c, topic) {
+			c.reply(reply{Type: "subscribed", Topic: topic})
+			return
+		}
 		kind, id, ok := splitTopic(topic)
 		authorize, known := c.hub.authorizer(kind)
 		if !ok || !known || !uuidLike.MatchString(id) {
@@ -178,8 +218,10 @@ func (c *client) writeLoop(ctx context.Context) {
 	}
 }
 
-// watchSession closes the socket soon after its session ends: signing out,
-// signing out everywhere, or deleting the account.
+// watchSession closes the socket soon after its session ends (signing out,
+// signing out everywhere, or deleting the account), keeps its list of
+// blocked people current, and drops topics its owner may no longer follow
+// (they left a group, lost their ticket, or were removed as staff).
 func (c *client) watchSession(ctx context.Context, queries *realtimedb.Queries) {
 	ticker := time.NewTicker(c.hub.SessionCheckEvery)
 	defer ticker.Stop()
@@ -191,17 +233,45 @@ func (c *client) watchSession(ctx context.Context, queries *realtimedb.Queries) 
 			return
 		case <-ticker.C:
 			checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			live, err := queries.SessionLive(checkCtx, realtimedb.SessionLiveParams{SessionID: c.sessionID, UserID: c.userID})
+			state, err := queries.SocketState(checkCtx, realtimedb.SocketStateParams{SessionID: c.sessionID, UserID: c.userID})
 			cancel()
 			if err != nil {
 				// A database blip doesn't end a socket; the next check runs.
 				slog.Warn("realtime: checking a socket's session", "error", err)
 				continue
 			}
-			if !live {
+			if !state.Live {
 				c.close(closeSessionEnds, "Signed out.")
 				return
 			}
+			c.setBlocked(state.Blocked)
+			c.recheckTopics(ctx)
+		}
+	}
+}
+
+// recheckTopics asks again whether the owner may follow each topic, and
+// drops the ones they may not any more.
+func (c *client) recheckTopics(ctx context.Context) {
+	for _, topic := range c.hub.topicsOf(c) {
+		if topic == UserTopic(c.userID) {
+			continue
+		}
+		kind, id, ok := splitTopic(topic)
+		authorize, known := c.hub.authorizer(kind)
+		if !ok || !known {
+			continue
+		}
+		checkCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		allowed, err := authorize(checkCtx, c.userID, id)
+		cancel()
+		if err != nil {
+			slog.Warn("realtime: rechecking a subscription", "kind", kind, "error", err)
+			continue
+		}
+		if !allowed {
+			c.hub.unsubscribe(c, topic)
+			c.reply(reply{Type: "unsubscribed", Topic: topic, Code: "ACCESS_ENDED"})
 		}
 	}
 }

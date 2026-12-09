@@ -4,6 +4,7 @@ package feed_test
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -252,5 +253,37 @@ func TestDeletingAnAccountRemovesTheirPostsCommentsAndLikes(t *testing.T) {
 	left := a.Call("GET", "/posts/"+fans, fan.Access, nil).Expect(t, 200, "").Data["post"].(map[string]any)
 	if left["likeCount"] != float64(0) || left["commentCount"] != float64(1) {
 		t.Fatalf("counts after deletion: %v", left)
+	}
+}
+
+func TestFilesLeaveCloudinaryWhenTheyreNotNeeded(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	fan := a.SignUp("Fan")
+	e := hostEvent(t, a, host, true)
+	attend(t, a, e, fan)
+	publicIDOf := func(permission map[string]any) string {
+		return permission["fields"].(map[string]any)["public_id"].(string)
+	}
+
+	// A file that fails its check is removed, not left as free storage.
+	tooBig := a.Call("POST", "/uploads", fan.Access, map[string]any{"purpose": "post_media", "kind": "image"}).Expect(t, 201, "").Data
+	a.Cloudinary.Upload(tooBig, "image", "jpg", 16<<20)
+	post(t, a, fan, e, map[string]any{"uploadIds": []string{tooBig["uploadId"].(string)}}).Expect(t, 400, "UPLOAD_TOO_LARGE")
+
+	// A deleted post's photo goes too.
+	photo := a.Call("POST", "/uploads", fan.Access, map[string]any{"purpose": "post_media", "kind": "image"}).Expect(t, 201, "").Data
+	a.Cloudinary.Upload(photo, "image", "jpg", 1<<20)
+	id := post(t, a, fan, e, map[string]any{"uploadIds": []string{photo["uploadId"].(string)}}).Expect(t, 201, "").Data["post"].(map[string]any)["id"].(string)
+	a.Call("DELETE", "/posts/"+id, fan.Access, nil).Expect(t, 200, "")
+
+	if _, err := a.Uploads.EmptyTrash(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	deleted := a.Cloudinary.Deleted()
+	for _, want := range []string{publicIDOf(tooBig), publicIDOf(photo)} {
+		if !slices.Contains(deleted, want) {
+			t.Fatalf("%s wasn't deleted from Cloudinary (deleted: %v)", want, deleted)
+		}
 	}
 }

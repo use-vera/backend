@@ -262,7 +262,8 @@ func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (P
 	case row.IsStaff:
 		role = "staff"
 	}
-	if row.Status == "draft" && role == "guest" {
+	// A draft is the host's alone; door staff see the event once it's published.
+	if row.Status == "draft" && role != "organizer" {
 		return Page{}, errNotFound
 	}
 

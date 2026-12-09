@@ -117,6 +117,41 @@ func (q *Queries) AssistantEventDetails(ctx context.Context, arg AssistantEventD
 	return i, err
 }
 
+const assistantHiddenEvents = `-- name: AssistantHiddenEvents :many
+SELECT e.id FROM events e
+WHERE e.id = ANY($1::uuid[])
+  AND EXISTS (SELECT 1 FROM blocks b
+              WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $2::uuid)
+                 OR (b.blocker_id = $2::uuid AND b.blocked_id = e.organizer_id))
+`
+
+type AssistantHiddenEventsParams struct {
+	EventIds []string
+	ViewerID string
+}
+
+// Of the events shown in earlier replies, the ones whose host the person
+// has blocked (or who blocked them) since: their old cards don't come back.
+func (q *Queries) AssistantHiddenEvents(ctx context.Context, arg AssistantHiddenEventsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, assistantHiddenEvents, arg.EventIds, arg.ViewerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const assistantMessagesPage = `-- name: AssistantMessagesPage :many
 SELECT id, role, content, picks, inputs, created_at FROM assistant_messages
 WHERE user_id = $1

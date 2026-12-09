@@ -99,6 +99,9 @@ func (w *sendEmailWorker) Work(ctx context.Context, job *river.Job[SendEmailArgs
 	if err := json.Unmarshal([]byte(opened), &message); err != nil {
 		return river.JobCancel(fmt.Errorf("jobs: decoding email payload: %w", err))
 	}
+	// A send that timed out after Resend took it is retried; the key makes
+	// the retry a no-op there instead of a second email.
+	message.IdempotencyKey = fmt.Sprintf("vera-email-%d", job.ID)
 	return w.mailer.Send(ctx, message)
 }
 

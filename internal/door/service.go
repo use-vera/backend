@@ -179,6 +179,11 @@ func (s *Service) explain(ctx context.Context, staff auth.Principal, dateID stri
 		return Scan{}, err
 	}
 	if row.Allowed == nil || !*row.Allowed {
+		if code != nil {
+			// A typed code from another event reads as unknown, so codes
+			// can't be tried out at one door to find valid ones elsewhere.
+			return Scan{Reason: "unknown_ticket"}, nil
+		}
 		return Scan{}, errNotStaff
 	}
 	early, late := events.Minutes(row.DoorOpensMinutes), staysOpen()
@@ -365,7 +370,7 @@ func (s *Service) Upload(ctx context.Context, user auth.Principal, eventID, date
 	}
 	encoded, _ := json.Marshal(rows) // plain structs; can't fail
 	applied, err := s.queries.ApplyScans(ctx, doordb.ApplyScansParams{
-		Scans: encoded, DeviceID: deviceID, UserID: user.UserID, DateID: dateID, Late: staysOpen(),
+		Scans: encoded, DeviceID: deviceID, UserID: user.UserID, DateID: dateID, EventID: eventID, Late: staysOpen(),
 	})
 	if err != nil {
 		return nil, err

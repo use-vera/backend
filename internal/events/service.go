@@ -260,8 +260,9 @@ func buildSchedule(startsAt, endsAt time.Time, zoneName string, recurrence *Recu
 	return sc, err
 }
 
-// access loads who the caller is to an event. Someone who can't see a
-// draft gets "not found", so drafts can't be discovered by guessing ids.
+// access loads who the caller is to an event. A draft is its host's alone:
+// anyone else, door staff included, gets "not found", so drafts can't be
+// discovered by guessing ids.
 func (s *Service) access(ctx context.Context, queries *eventsdb.Queries, eventID, userID string) (eventsdb.EventAccessRow, error) {
 	row, err := queries.EventAccess(ctx, eventsdb.EventAccessParams{ID: eventID, ViewerID: userID})
 	if errors.Is(err, pgx.ErrNoRows) {
@@ -270,7 +271,7 @@ func (s *Service) access(ctx context.Context, queries *eventsdb.Queries, eventID
 	if err != nil {
 		return row, err
 	}
-	if row.Status == "draft" && row.OrganizerID != userID && !row.IsStaff {
+	if row.Status == "draft" && row.OrganizerID != userID {
 		return row, errNotFound
 	}
 	return row, nil
@@ -608,6 +609,8 @@ func (s *Service) AddStaff(ctx context.Context, organizer auth.Principal, eventI
 		if _, err := s.notifier.Send(ctx, tx, notify.Notification{
 			UserID: userID, ActorID: organizer.UserID, EventID: eventID, Kind: notify.KindDoorStaffAdded,
 			Title: result.EventName, Body: result.OrganizerName + " added you to the door team. You can check tickets in.",
+			// Once per event: removing and re-adding someone can't be used to buzz them.
+			DedupeKey: "door_staff:" + eventID,
 		}); err != nil {
 			return err
 		}

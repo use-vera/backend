@@ -5,6 +5,7 @@ package ratelimit
 import (
 	"context"
 	"net/http"
+	"net/netip"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -60,7 +61,22 @@ func (l *Limiter) Allow(ctx context.Context, rule Rule, key string) (Result, err
 // limits guard sign-in, codes and payments, where an outage must not become
 // an open door for guessing.
 func (l *Limiter) ByIP(rule Rule) func(http.Handler) http.Handler {
-	return l.Middleware(rule, func(r *http.Request) string { return httpx.ClientIP(r.Context()) })
+	return l.Middleware(rule, func(r *http.Request) string { return Network(httpx.ClientIP(r.Context())) })
+}
+
+// Network is the address a limit counts against. An IPv6 network hands out
+// a whole /64 to one customer, so each address in it would otherwise get
+// its own allowance; IPv4 addresses count as themselves.
+func Network(ip string) string {
+	addr, err := netip.ParseAddr(ip)
+	if err != nil || addr.Is4() || addr.Is4In6() {
+		return ip
+	}
+	prefix, err := addr.Prefix(64)
+	if err != nil {
+		return ip
+	}
+	return prefix.String()
 }
 
 // Middleware limits a route by whatever key keyOf returns (an address, an

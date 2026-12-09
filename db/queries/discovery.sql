@@ -93,14 +93,13 @@ LIMIT sqlc.arg('row_limit');
 
 -- name: MapPins :many
 -- Events around a point, each at its first date in the window, with
--- whether that date is happening now or sold out.
-WITH matching AS (
-    SELECT DISTINCT ON (o.event_id) o.id AS date_id, o.event_id, o.starts_at, o.ends_at
-    FROM event_occurrences o
-    JOIN events e ON e.id = o.event_id
-    WHERE o.status = 'scheduled' AND e.status = 'published'
-      AND o.ends_at > sqlc.arg('window_from')::timestamptz AND o.starts_at < sqlc.arg('window_to')::timestamptz
-      AND (NOT sqlc.arg('live_only')::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
+-- whether that date is happening now or sold out. Each nearby event's first
+-- date is found through the dates index, one look-up per event: the
+-- planner can badly misjudge how many events are near a point, and a plan
+-- built on that guess (scanning every date once per event) is slow.
+WITH near AS (
+    SELECT e.id FROM events e
+    WHERE e.status = 'published' AND e.series_ends_at > sqlc.arg('window_from')::timestamptz
       AND (NOT sqlc.arg('free_only')::boolean OR NOT e.is_paid)
       AND (sqlc.narg('price_max')::bigint IS NULL OR e.price_from_kobo <= sqlc.narg('price_max')::bigint)
       AND (sqlc.narg('category')::text IS NULL OR EXISTS (
@@ -113,7 +112,16 @@ WITH matching AS (
           SELECT 1 FROM blocks b
           WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
              OR (b.blocker_id = sqlc.narg('viewer_id')::uuid AND b.blocked_id = e.organizer_id)))
-    ORDER BY o.event_id, o.starts_at
+), matching AS (
+    SELECT f.date_id, n.id AS event_id, f.starts_at, f.ends_at
+    FROM near n
+    JOIN LATERAL (
+        SELECT o.id AS date_id, o.starts_at, o.ends_at FROM event_occurrences o
+        WHERE o.event_id = n.id AND o.status = 'scheduled'
+          AND o.ends_at > sqlc.arg('window_from')::timestamptz AND o.starts_at < sqlc.arg('window_to')::timestamptz
+          AND (NOT sqlc.arg('live_only')::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
+        ORDER BY o.starts_at
+        LIMIT 1) f ON true
 )
 SELECT m.date_id, m.starts_at, m.ends_at, e.id, e.name, e.image_url, e.latitude, e.longitude,
     e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,

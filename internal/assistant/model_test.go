@@ -157,6 +157,14 @@ func TestRepliesAreCleaned(t *testing.T) {
 			t.Errorf("cleanReply(%q) = %q, want %q", in, got, want)
 		}
 	}
+	for in, want := range map[string]string{
+		"Pay 0803 123 4567 or 0123456789 at tickets-cheap.ng/pay. Doors at 8.": "Pay or at. Doors at 8.",
+		"Tickets from ₦20,000 on Fri 12 Dec.":                                  "Tickets from ₦20,000 on Fri 12 Dec.",
+	} {
+		if got := cleanReply(in); got != want {
+			t.Errorf("cleanReply(%q) = %q, want %q", in, got, want)
+		}
+	}
 	if got := withoutClaims("It's on Friday. I've held two tickets for you. Doors at 8."); got != "It's on Friday. Doors at 8." {
 		t.Errorf("withoutClaims: %q", got)
 	}

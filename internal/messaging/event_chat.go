@@ -3,6 +3,7 @@ package messaging
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -21,6 +22,13 @@ var errEventChatNotFound = apierr.New(404, "EVENT_CHAT_NOT_FOUND", "That chat do
 
 // EventTopic is where an event's chat (and later its feed) is published.
 func EventTopic(eventID string) string { return "event:" + eventID }
+
+const (
+	// People one message may mention by name.
+	maxMentions = 10
+	// How long each person is spared further mention pushes from one sender.
+	mentionQuietFor = 10 * time.Minute
+)
 
 // MayFollowEvent is the realtime authorizer for event topics.
 func (s *Service) MayFollowEvent(ctx context.Context, userID, eventID string) (bool, error) {
@@ -65,7 +73,7 @@ func (s *Service) EventChat(ctx context.Context, viewer auth.Principal, eventID,
 	if access.ConversationID == nil {
 		return chat, nil // nothing said yet
 	}
-	params := messagingdb.MessagesPageParams{ConversationID: *access.ConversationID, RowLimit: limit + 1}
+	params := messagingdb.MessagesPageParams{ConversationID: *access.ConversationID, RowLimit: limit + 1, ViewerID: &viewer.UserID}
 	if rawCursor != "" {
 		at, id, err := cursor.Decode(rawCursor)
 		if err != nil {
@@ -156,19 +164,26 @@ func (s *Service) SendEvent(ctx context.Context, sender auth.Principal, eventID 
 		}
 	}
 	if len(recipients) > 0 {
+		// Each person hears about one sender's mentions at most once every
+		// ten minutes, so mentioning people over and over can't flood them.
+		// "Everyone" is the host's and has its own limit.
+		dedupe := fmt.Sprintf("mention:%s:%s:%d", eventID, sender.UserID, time.Now().Unix()/int64(mentionQuietFor.Seconds()))
+		if in.MentionsEveryone {
+			dedupe = "mention:" + message.ID
+		}
 		notifications := make([]notify.Notification, 0, len(recipients))
 		for _, userID := range recipients {
 			notifications = append(notifications, notify.Notification{
 				UserID: userID, ActorID: sender.UserID, EventID: eventID, Kind: notify.KindEventChatMention,
 				Title: result.EventName, Body: message.Sender.FullName + ": " + preview(message.Body),
-				Data: map[string]string{"messageId": message.ID},
+				Data: map[string]string{"messageId": message.ID}, DedupeKey: dedupe,
 			})
 		}
 		if _, err := s.notifier.Send(ctx, tx, notifications...); err != nil {
 			return Message{}, false, err
 		}
 	}
-	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: EventTopic(eventID), Type: "chat.message.created", Data: message}); err != nil {
+	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: EventTopic(eventID), Type: "chat.message.created", Data: message, From: sender.UserID}); err != nil {
 		return Message{}, false, err
 	}
 	return message, false, tx.Commit(ctx)

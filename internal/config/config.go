@@ -288,6 +288,10 @@ func Load() (*Config, error) {
 	}
 	if cfg.TrustedProxyHops < 0 {
 		fail("TRUSTED_PROXY_HOPS cannot be negative")
+	} else if cfg.Env.Deployed() && cfg.TrustedProxyHops == 0 {
+		// Behind a load balancer with no hops trusted, every caller looks
+		// like the balancer, and per-address limits would block everyone at once.
+		fail("TRUSTED_PROXY_HOPS must be at least 1 in %s (the load balancer in front of the API)", cfg.Env)
 	}
 	if cfg.AccessTokenTTL > time.Hour {
 		fail("ACCESS_TOKEN_TTL above 1h defeats short-lived tokens")

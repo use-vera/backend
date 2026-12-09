@@ -286,7 +286,14 @@ func TestDoorStaff(t *testing.T) {
 	// Adding twice is fine.
 	a.Call("POST", "/events/"+id+"/staff", host.Access, map[string]any{"userId": door.UserID}).Expect(t, 200, "")
 
-	// Staff can see the draft and know their role, but not manage it.
+	// A draft is the host's alone, even from their staff.
+	a.Call("GET", "/events/"+id, door.Access, nil).Expect(t, 404, "EVENT_NOT_FOUND")
+	if items := a.Call("GET", "/me/hosting", door.Access, nil).Expect(t, 200, "").Data["items"].([]any); len(items) != 0 {
+		t.Fatalf("a draft showed in staff's hosting list: %v", items)
+	}
+	a.Call("POST", "/events/"+id+"/publish", host.Access, nil).Expect(t, 200, "")
+
+	// Published, staff see it and know their role, but can't manage it.
 	page := a.Call("GET", "/events/"+id, door.Access, nil).Expect(t, 200, "")
 	if data(page, "viewer")["role"] != "staff" || page.Data["manage"] != nil {
 		t.Fatalf("staff view: %v", page.Data["viewer"])
@@ -306,7 +313,9 @@ func TestDoorStaff(t *testing.T) {
 	if len(removed.Data["items"].([]any)) != 0 {
 		t.Fatal("staff not removed")
 	}
-	a.Call("GET", "/events/"+id, door.Access, nil).Expect(t, 404, "EVENT_NOT_FOUND")
+	if page := a.Call("GET", "/events/"+id, door.Access, nil).Expect(t, 200, ""); data(page, "viewer")["role"] != "guest" {
+		t.Fatalf("removed staff still has a role: %v", page.Data["viewer"])
+	}
 }
 
 func TestSavingEvents(t *testing.T) {

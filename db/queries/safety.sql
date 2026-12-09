@@ -45,6 +45,8 @@ SELECT emergency_id FROM filed;
 -- An open emergency, locked, with its event's settings and every report.
 SELECT m.id, m.event_id, m.date_id, m.status, m.category, m.detected_at, m.alerted_at,
     e.name AS event_name, e.emergency_threshold, e.emergency_auto_alerts,
+    -- After a false alarm on a date, alerts there are sent by people only.
+    EXISTS (SELECT 1 FROM emergencies x WHERE x.date_id = m.date_id AND x.false_alarm) AS false_alarm_earlier,
     COALESCE((SELECT jsonb_agg(jsonb_build_object(
                 'userId', r.user_id, 'category', r.category, 'latitude', r.latitude, 'longitude', r.longitude,
                 'createdAt', r.created_at, 'updatedAt', r.updated_at))

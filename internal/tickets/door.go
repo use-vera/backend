@@ -269,6 +269,11 @@ func (s *Service) SendRefunds(ctx context.Context) (int, error) {
 			continue
 		}
 		if err := s.recordRefund(ctx, r.ID, r.OrderID, r.AmountKobo); err != nil {
+			// Paystack has the money going back but the wallet doesn't show it
+			// yet. A retry would be refused as already refunded, so this needs
+			// reconciling by hand.
+			slog.ErrorContext(ctx, "refund accepted by Paystack but not recorded; reconcile by hand",
+				"refund", r.ID, "order", r.OrderID, "amount_kobo", r.AmountKobo, "error", err)
 			return sent, err
 		}
 		sent++

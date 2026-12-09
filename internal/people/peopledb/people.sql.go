@@ -234,6 +234,10 @@ SELECT u.id, u.full_name, u.handle, u.avatar_url, u.title, f.created_at AS follo
     EXISTS (SELECT 1 FROM follows v WHERE v.follower_id = $1 AND v.following_id = u.id) AS viewer_follows
 FROM follows f JOIN users u ON u.id = f.follower_id
 WHERE f.following_id = $2 AND u.deleted_at IS NULL
+  -- Nobody either side of a block with the viewer is listed.
+  AND NOT EXISTS (SELECT 1 FROM blocks b
+                  WHERE (b.blocker_id = u.id AND b.blocked_id = $1::uuid)
+                     OR (b.blocker_id = $1::uuid AND b.blocked_id = u.id))
   AND ($3::timestamptz IS NULL
        OR (f.created_at, f.follower_id) < ($3::timestamptz, $4::uuid))
   AND ($5::text IS NULL
@@ -303,6 +307,10 @@ SELECT u.id, u.full_name, u.handle, u.avatar_url, u.title, f.created_at AS follo
     EXISTS (SELECT 1 FROM follows v WHERE v.follower_id = $1 AND v.following_id = u.id) AS viewer_follows
 FROM follows f JOIN users u ON u.id = f.following_id
 WHERE f.follower_id = $2 AND u.deleted_at IS NULL
+  -- Nobody either side of a block with the viewer is listed.
+  AND NOT EXISTS (SELECT 1 FROM blocks b
+                  WHERE (b.blocker_id = u.id AND b.blocked_id = $1::uuid)
+                     OR (b.blocker_id = $1::uuid AND b.blocked_id = u.id))
   AND ($3::timestamptz IS NULL
        OR (f.created_at, f.following_id) < ($3::timestamptz, $4::uuid))
   AND ($5::text IS NULL

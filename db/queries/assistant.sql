@@ -199,3 +199,12 @@ WHERE k.holder_id = sqlc.arg('viewer_id') AND k.status = 'valid' AND d.status = 
 GROUP BY e.id, d.id
 ORDER BY d.starts_at
 LIMIT 20;
+
+-- name: AssistantHiddenEvents :many
+-- Of the events shown in earlier replies, the ones whose host the person
+-- has blocked (or who blocked them) since: their old cards don't come back.
+SELECT e.id FROM events e
+WHERE e.id = ANY(sqlc.arg('event_ids')::uuid[])
+  AND EXISTS (SELECT 1 FROM blocks b
+              WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)
+                 OR (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = e.organizer_id));

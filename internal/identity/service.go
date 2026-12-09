@@ -28,11 +28,20 @@ const (
 	sendWindow     = time.Hour
 	maxSends       = 5
 	maxAttempts    = 5
+	// Sign-in codes are limited per inbox and network (5 an hour, in the
+	// handler) and per inbox only by a daily ceiling. A stranger can't use
+	// up someone's codes from one network; locking them out takes many
+	// networks, and even then only up to this ceiling. It also bounds
+	// guessing: 30 codes with 5 tries each, a day.
+	signInWindow   = 24 * time.Hour
+	signInMaxSends = 30
 
-	purposeSignIn        = "sign_in"
-	purposeEmailChange   = "email_change"
-	purposeAccountDelete = "account_delete"
-	purposePayoutAccount = "payout_account"
+	purposeSignIn      = "sign_in"
+	purposeEmailChange = "email_change"
+	// The second code for an email change, sent to the address in use now.
+	purposeEmailChangeCurrent = "email_change_current"
+	purposeAccountDelete      = "account_delete"
+	purposePayoutAccount      = "payout_account"
 
 	// Two refreshes can race on a flaky connection. For this long after a
 	// rotation, the replaced token is treated as that race, not as theft.
@@ -207,9 +216,10 @@ func (s *Service) issueCode(ctx context.Context, email, purpose, subject string,
 	}
 	defer tx.Rollback(ctx)
 
+	window, sends := limitsFor(purpose)
 	_, err = s.queries.WithTx(tx).SaveEmailCode(ctx, identitydb.SaveEmailCodeParams{
 		Email: email, Purpose: purpose, CodeHash: s.codeHash(purpose, subject, code),
-		ExpiresAt: time.Now().Add(codeTTL), SendWindow: sendWindow, Cooldown: resendCooldown, MaxSends: maxSends,
+		ExpiresAt: time.Now().Add(codeTTL), SendWindow: window, Cooldown: resendCooldown, MaxSends: int32(sends), // #nosec G115 -- small constants
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CodeReceipt{}, s.explainCodeRefusal(ctx, email, purpose)
@@ -234,6 +244,15 @@ func (s *Service) issueCode(ctx context.Context, email, purpose, subject string,
 	}, nil
 }
 
+// limitsFor is how many codes one inbox may be sent for a purpose, and over
+// how long. Codes for a signed-in person are also limited per account.
+func limitsFor(purpose string) (time.Duration, int) {
+	if purpose == purposeSignIn {
+		return signInWindow, signInMaxSends
+	}
+	return sendWindow, maxSends
+}
+
 func (s *Service) explainCodeRefusal(ctx context.Context, email, purpose string) error {
 	existing, err := s.queries.GetEmailCode(ctx, identitydb.GetEmailCodeParams{Email: email, Purpose: purpose})
 	if err != nil {
@@ -246,10 +265,11 @@ func (s *Service) explainCodeRefusal(ctx context.Context, email, purpose string)
 			RetryAfterSeconds: int(wait.Seconds()) + 1,
 		}
 	}
+	window, _ := limitsFor(purpose)
 	return &apierr.Error{
 		Status: 429, Code: "OTP_SEND_LIMIT",
-		Message:           "Too many codes asked for. Try again in an hour.",
-		RetryAfterSeconds: int(time.Until(existing.WindowStartedAt.Add(sendWindow)).Seconds()) + 1,
+		Message:           "Too many codes asked for this email. Try again later.",
+		RetryAfterSeconds: int(time.Until(existing.WindowStartedAt.Add(window)).Seconds()) + 1,
 	}
 }
 

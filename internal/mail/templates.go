@@ -48,6 +48,17 @@ func EmailChangeCode(to, code string, minutes int) Message {
 		fmt.Sprintf("Your code to confirm this email on Vera is %s.\n\n%s", code, footnote))
 }
 
+// EmailChangeCurrentCode goes to the address someone is moving away from:
+// the change needs this code too, so it can't happen without the inbox
+// that signs in today.
+func EmailChangeCurrentCode(to, newEmail, code string, minutes int) Message {
+	body := fmt.Sprintf("Someone asked to change your Vera sign-in email to %s. Enter this code in Vera to allow it.", newEmail)
+	footnote := fmt.Sprintf("It works for %d minutes. If this wasn't you, don't share the code: sign out your other devices in Settings.", minutes)
+	return render(to, fmt.Sprintf("%s is your code to change your Vera email", code),
+		layoutData{Heading: "changing your email.", Body: body, Code: code, Footnote: footnote},
+		body+"\n\nYour code is "+code+".\n\n"+footnote)
+}
+
 // EmailChanged tells the old address, so a takeover can't happen quietly.
 func EmailChanged(to, newEmail string) Message {
 	body := fmt.Sprintf("Your Vera account now signs in with %s.", newEmail)

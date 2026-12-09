@@ -294,7 +294,7 @@ func (s *Service) Create(ctx context.Context, author auth.Principal, eventID str
 		return Post{}, false, err
 	}
 	if !result.Repeated {
-		if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: eventTopic(eventID), Type: "feed.post.created", Data: post}); err != nil {
+		if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: eventTopic(eventID), Type: "feed.post.created", Data: post, From: author.UserID}); err != nil {
 			return Post{}, false, err
 		}
 	}
@@ -327,7 +327,7 @@ func (s *Service) Edit(ctx context.Context, author auth.Principal, postID, capti
 	if err != nil {
 		return Post{}, err
 	}
-	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: eventTopic(edited.EventID), Type: "feed.post.updated", Data: post}); err != nil {
+	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: eventTopic(edited.EventID), Type: "feed.post.updated", Data: post, From: author.UserID}); err != nil {
 		return Post{}, err
 	}
 	return post, tx.Commit(ctx)
@@ -457,7 +457,7 @@ func (s *Service) Comment(ctx context.Context, author auth.Principal, postID, bo
 			return Comment{}, err
 		}
 	}
-	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: eventTopic(result.EventID), Type: "feed.comment.created", Data: comment}); err != nil {
+	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: eventTopic(result.EventID), Type: "feed.comment.created", Data: comment, From: author.UserID}); err != nil {
 		return Comment{}, err
 	}
 	return comment, tx.Commit(ctx)

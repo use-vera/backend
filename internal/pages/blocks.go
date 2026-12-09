@@ -5,12 +5,13 @@ package pages
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"regexp"
 	"strings"
 	"unicode/utf8"
 
 	"github.com/use-vera/backend/internal/apierr"
+
+	"github.com/use-vera/backend/internal/events"
 )
 
 // Every block's props are checked field by field. The first backend stored
@@ -91,11 +92,8 @@ type Block struct {
 	Props map[string]any `json:"props"`
 }
 
-// isVeraImage allows only pictures uploaded through Vera.
-func isVeraImage(raw string) bool {
-	parsed, err := url.Parse(raw)
-	return err == nil && parsed.Scheme == "https" && parsed.Host == "res.cloudinary.com" && len(raw) <= 600
-}
+// isVeraImage allows only pictures stored in Vera's own Cloudinary account.
+func isVeraImage(raw string) bool { return events.IsVeraImage(raw) }
 
 func checkValue(path string, spec field, value any) (any, error) {
 	switch spec.kind {

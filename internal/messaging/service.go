@@ -299,7 +299,7 @@ func (s *Service) Thread(ctx context.Context, viewer auth.Principal, conversatio
 	if err != nil {
 		return Thread{}, err
 	}
-	params := messagingdb.MessagesPageParams{ConversationID: conversationID, RowLimit: limit + 1}
+	params := messagingdb.MessagesPageParams{ConversationID: conversationID, RowLimit: limit + 1, ViewerID: &viewer.UserID}
 	if rawCursor != "" {
 		at, id, err := cursor.Decode(rawCursor)
 		if err != nil {
@@ -433,7 +433,7 @@ func (s *Service) announce(ctx context.Context, tx pgx.Tx, message Message, resu
 	last := LastMessage{ID: message.ID, SenderID: &message.Sender.ID, Preview: preview(message.Body), HasEvent: message.Event != nil, CreatedAt: message.CreatedAt}
 
 	pushes := make([]notify.Notification, 0, len(result.RecipientIds))
-	events := []realtime.Event{{Topic: ConversationTopic(message.ConversationID), Type: "message.created", Data: message}}
+	events := []realtime.Event{{Topic: ConversationTopic(message.ConversationID), Type: "message.created", Data: message, From: message.Sender.ID}}
 	events = append(events, realtime.Event{
 		Topic: realtime.UserTopic(message.Sender.ID), Type: "conversation.updated",
 		Data: map[string]any{"conversationId": message.ConversationID, "lastMessage": last, "unreadCount": 0},
@@ -504,7 +504,11 @@ func (s *Service) change(ctx context.Context, conversationID, topic string, appl
 	if err != nil {
 		return Message{}, err
 	}
-	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: topic, Type: eventType, Data: message}); err != nil {
+	from := ""
+	if message.Sender != nil {
+		from = message.Sender.ID
+	}
+	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: topic, Type: eventType, Data: message, From: from}); err != nil {
 		return Message{}, err
 	}
 	return message, tx.Commit(ctx)

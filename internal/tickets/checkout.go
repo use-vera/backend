@@ -277,6 +277,9 @@ func (s *Service) Checkout(ctx context.Context, buyer auth.Principal, eventID st
 	if c.ExistingOrderID != "" {
 		return s.Order(ctx, buyer, c.ExistingOrderID)
 	}
+	if c.OpenCheckouts >= maxOpenCheckouts {
+		return Order{}, apierr.Conflict("TOO_MANY_CHECKOUTS", "You already have checkouts open for this date. Pay for one or let it go first.")
+	}
 	now := s.now()
 	if err := saleOpen(c, now); err != nil {
 		return Order{}, err

@@ -34,6 +34,9 @@ const (
 	maxText      = 500
 	// Detection, shown to the host and staff, comes at half the alert threshold.
 	detectionRatio = 0.5
+	// An automatic alert needs this many different people reporting, so a
+	// couple of friends can't send a whole venue running.
+	minReportersToAlert = 3
 )
 
 var categories = []string{"fire", "medical", "security_threat", "structural_collapse", "crowd_crush", "violence", "weather", "other"}
@@ -202,7 +205,7 @@ func (s *Service) rescore(ctx context.Context, tx pgx.Tx, emergencyID string) er
 		params.Status, params.DetectedAt = "detected", &now
 	}
 	if (params.Status == "monitoring" || params.Status == "detected") && float64(result.score) >= threshold &&
-		row.EmergencyAutoAlerts && row.AlertedAt == nil {
+		result.uniqueReporter >= minReportersToAlert && row.EmergencyAutoAlerts && !row.FalseAlarmEarlier && row.AlertedAt == nil {
 		params.Status, params.AlertedAt, params.Alert = "alerted", &now, true
 		params.Body = whatToDo[params.Category]
 	}

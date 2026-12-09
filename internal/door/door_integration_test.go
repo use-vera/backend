@@ -314,3 +314,26 @@ func TestCheckInIsFast(t *testing.T) {
 		t.Fatalf("check-in p99 %v is over 50 ms", p99)
 	}
 }
+
+func TestADoorOnlyChecksInItsOwnEvent(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	fan := a.SignUp("Fan")
+	mallory := a.SignUp("Mallory")
+	victim := tonight(t, a, host, nil)
+	tickets := buy(t, a, fan, victim, 1)
+	own := tonight(t, a, mallory, nil)
+	phone := a.Call("POST", "/events/"+own.eventID+"/check-in/devices", mallory.Access, map[string]any{"name": "Gate"}).Expect(t, 201, "").Data["device"].(map[string]any)["id"].(string)
+
+	// Uploading another event's barcodes through your own event's phone admits nobody.
+	a.Call("POST", "/events/"+own.eventID+"/dates/"+victim.dateID+"/check-ins", mallory.Access, map[string]any{"deviceId": phone, "scans": []map[string]any{
+		{"clientScanId": "s1", "barcode": tickets[0].barcode, "scannedAt": iso(time.Now().Add(-time.Minute))},
+	}}).Expect(t, 200, "")
+	// Typed codes from another event read as unknown, not "not yours".
+	if r := scan(a, mallory, own, map[string]any{"code": tickets[0].code}).Expect(t, 200, ""); r.Data["reason"] != "unknown_ticket" {
+		t.Fatalf("typed code at another door: %v", r.Data)
+	}
+	if in := scan(a, host, victim, map[string]any{"barcode": tickets[0].barcode}).Expect(t, 200, ""); in.Data["admitted"] != true {
+		t.Fatalf("the real holder was turned away: %v", in.Data)
+	}
+}

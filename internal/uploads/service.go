@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -155,6 +156,12 @@ func (s *Service) Check(ctx context.Context, owner auth.Principal, purpose Purpo
 		}
 		checked, err := s.check(ctx, rule, row)
 		if err != nil {
+			if rejected, ok := apierr.From(err); ok && rejected.Status == http.StatusBadRequest {
+				// A file that can't be used is removed, and its permission spent.
+				if trashErr := s.queries.TrashUpload(ctx, uploadsdb.TrashUploadParams{ID: row.ID, UserID: owner.UserID}); trashErr != nil {
+					return nil, trashErr
+				}
+			}
 			return nil, err
 		}
 		media = append(media, checked)
@@ -225,8 +232,36 @@ func (s *Service) Claim(ctx context.Context, tx pgx.Tx, owner auth.Principal, me
 	return nil
 }
 
-// Cleanup forgets permissions that were never used.
+// Cleanup forgets permissions that were never used and puts any file sent
+// under them in the trash.
 func (s *Service) Cleanup(ctx context.Context) (int, error) {
 	n, err := s.queries.DeleteStaleUploads(ctx)
 	return int(n), err
+}
+
+// EmptyTrash deletes trashed files from Cloudinary: rejected and unused
+// uploads, and the files of posts that are gone. A batch that fails is
+// tried again next time.
+func (s *Service) EmptyTrash(ctx context.Context) (int, error) {
+	if !s.cloudinary.Configured() {
+		return 0, nil
+	}
+	deleted := 0
+	for _, kind := range []string{"image", "video"} {
+		ids, err := s.queries.TrashBatch(ctx, kind)
+		if err != nil || len(ids) == 0 {
+			if err != nil {
+				return deleted, err
+			}
+			continue
+		}
+		if err := s.cloudinary.Delete(ctx, kind, ids); err != nil {
+			return deleted, err
+		}
+		if err := s.queries.EmptyTrash(ctx, ids); err != nil {
+			return deleted, err
+		}
+		deleted += len(ids)
+	}
+	return deleted, nil
 }

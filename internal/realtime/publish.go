@@ -31,6 +31,9 @@ type Event struct {
 	Topic string `json:"topic"`
 	Type  string `json:"type"`
 	Data  any    `json:"data,omitempty"`
+	// From is who wrote what the event carries, when a person did. Sockets
+	// of anyone either side of a block with them don't get it.
+	From string `json:"from,omitempty"`
 }
 
 // UserTopic is where everything for one person goes. A socket joins its
