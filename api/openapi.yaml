@@ -1752,6 +1752,135 @@ paths:
         "401": { description: "Missing, used, expired or made-up ticket, or the session has ended" }
         "403": { description: "A web page from an origin that isn't allowed" }
 
+  /v2/conversations:
+    get:
+      summary: My conversations, most recent first
+      description: >
+        Each with the other person (direct) or title (group), the last message (preview up to 120 characters, or a shared event, or unsent), my unread count and whether I muted it. A direct conversation appears once something has been said. q searches the other person's name or handle, or the group's title. Live updates arrive on your user topic as conversation.updated and conversation.read.
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 60 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200": { description: "items (id, kind, title, with, lastMessage, unreadCount, muted, updatedAt), nextCursor, unreadConversations" }
+
+  /v2/conversations/unread:
+    get:
+      summary: How many conversations and messages are unread
+      responses:
+        "200": { description: "conversations, messages" }
+
+  /v2/conversations/direct:
+    post:
+      summary: Open the conversation with someone
+      description: >
+        There is one per pair; opening it again (from either side) returns the same one. Answers like GET /v2/conversations/{id}. Someone who blocked you, or whom you blocked, can't be found (USER_NOT_FOUND). 60 an hour.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [userId]
+              properties:
+                userId: { type: string, format: uuid }
+      responses:
+        "200": { description: "As GET /v2/conversations/{id}" }
+        "400": { description: "MESSAGE_SELF" }
+        "404": { description: "USER_NOT_FOUND" }
+
+  /v2/conversations/{conversationId}:
+    parameters:
+      - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: A conversation screen, or an older page of it
+      description: >
+        The conversation, whether you can still send (false once either of you blocked the other or the other account was deleted), where you were up to, and messages newest first. Opening it doesn't mark it read; POST .../read does. Follow live messages by subscribing to "conversation:<id>" on the socket (message.created, message.updated, message.deleted). Only members see it; for anyone else it doesn't exist.
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 60, default: 30 } }
+      responses:
+        "200": { description: "conversation, canSend, lastReadAt, messages, nextCursor" }
+        "404": { description: "CONVERSATION_NOT_FOUND" }
+    patch:
+      summary: Mute or unmute
+      description: Muted conversations don't push, but still count as unread.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [muted]
+              properties:
+                muted: { type: boolean }
+      responses:
+        "200": { description: "muted" }
+
+  /v2/conversations/{conversationId}/read:
+    post:
+      summary: Mark the conversation read
+      description: Your other devices hear conversation.read, so their badges agree.
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "unreadCount (0)" }
+
+  /v2/conversations/{conversationId}/messages:
+    post:
+      summary: Send a message
+      description: >
+        Text (up to 2,000 characters), a published event shared as a card, or both; optionally a reply to a message in this conversation. Send a clientId (1 to 64 of A-Z a-z 0-9 - _) so a retry on a bad connection returns the first message (200) instead of posting twice (201). The others get a push (unless they muted it) and a conversation.updated event. 60 a minute.
+      parameters:
+        - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                body: { type: string, maxLength: 2000 }
+                eventId: { type: string, format: uuid }
+                replyToId: { type: string, format: uuid }
+                clientId: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+      responses:
+        "201": { description: "message" }
+        "200": { description: "message (a retry of one already sent)" }
+        "400": { description: "VALIDATION_FAILED, REPLY_NOT_FOUND, EVENT_NOT_FOUND" }
+        "403": { description: "CONVERSATION_CLOSED" }
+        "404": { description: "CONVERSATION_NOT_FOUND" }
+        "409": { description: "CLIENT_ID_REUSED: the clientId belongs to a message in another conversation" }
+
+  /v2/conversations/{conversationId}/messages/{messageId}:
+    parameters:
+      - { name: conversationId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: messageId, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      summary: Edit your own message
+      description: Only text messages that haven't been unsent. Marks it edited.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        "200": { description: "message" }
+        "404": { description: "MESSAGE_NOT_FOUND (also when it isn't yours)" }
+    delete:
+      summary: Unsend your own message
+      description: Its words, card and reply link go for everyone; a marker stays. Unsending twice is fine.
+      responses:
+        "200": { description: "message" }
+
 components:
   securitySchemes:
     bearer:

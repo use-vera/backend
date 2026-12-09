@@ -36,6 +36,7 @@ import (
 	"github.com/use-vera/backend/internal/featured"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/mail"
+	"github.com/use-vera/backend/internal/messaging"
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/pages"
 	"github.com/use-vera/backend/internal/paystack"
@@ -179,6 +180,9 @@ func New(t *testing.T) *App {
 	t.Cleanup(stopHub)
 	hub := realtime.NewHub(pool)
 	hub.SessionCheckEvery = 200 * time.Millisecond
+	messagingService := messaging.NewService(pool, notifyService, realtime.NewPublisher())
+	messagingHandlers := messaging.NewHandlers(messagingService, tokens, revocations, limiter)
+	hub.Authorize("conversation", messagingService.MayFollow)
 	go hub.Run(hubCtx)
 	realtimeHandlers := realtime.NewHandlers(hubCtx, hub, pool, cache, tokens, revocations, limiter, []string{"https://vera.app"})
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
@@ -189,7 +193,7 @@ func New(t *testing.T) *App {
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes},
 		}),
 	}
 }

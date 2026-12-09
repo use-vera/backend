@@ -47,6 +47,7 @@ const (
 	KindWaitlistOpen      Kind = "waitlist_open"
 	KindResaleBidAccepted Kind = "resale_bid_accepted"
 	KindTicketReceived    Kind = "ticket_received"
+	KindDirectMessage     Kind = "direct_message"
 )
 
 var topics = map[Kind]Topic{
@@ -57,13 +58,20 @@ var topics = map[Kind]Topic{
 	KindWaitlistOpen:      TopicWatches,
 	KindResaleBidAccepted: TopicResale,
 	KindTicketReceived:    TopicNone,
+	KindDirectMessage:     TopicSocial,
 }
+
+// pushOnly kinds light up the phone but stay out of the inbox: messages are
+// read in the conversation list, which keeps its own unread counts.
+var pushOnly = map[Kind]bool{KindDirectMessage: true}
 
 const (
 	maxTitle = 120
 	maxBody  = 400
 	// Read or not, notifications older than this are deleted.
 	keepFor = 90 * 24 * time.Hour
+	// Push-only notifications are only needed until their push has gone.
+	keepPushOnlyFor = 24 * time.Hour
 )
 
 // Notification is one thing to tell one person.
@@ -135,6 +143,7 @@ type insertItem struct {
 	ActorID   *string           `json:"actor_id"`
 	EventID   *string           `json:"event_id"`
 	DedupeKey string            `json:"dedupe_key"`
+	InInbox   bool              `json:"in_inbox"`
 }
 
 // Send stores the notifications in tx and queues their push. People who
@@ -156,7 +165,7 @@ func (s *Service) Send(ctx context.Context, tx pgx.Tx, notifications ...Notifica
 		item := insertItem{
 			UserID: n.UserID, Kind: string(n.Kind), Topic: string(topic),
 			Title: clip(n.Title, maxTitle), Body: clip(n.Body, maxBody),
-			Data: n.Data, DedupeKey: n.DedupeKey,
+			Data: n.Data, DedupeKey: n.DedupeKey, InInbox: !pushOnly[n.Kind],
 		}
 		if item.Title == "" || item.Body == "" {
 			return 0, fmt.Errorf("notify: %s needs a title and a body", n.Kind)
@@ -187,6 +196,9 @@ func (s *Service) Send(ctx context.Context, tx pgx.Tx, notifications ...Notifica
 	events := make([]realtime.Event, 0, len(rows))
 	for _, row := range rows {
 		ids = append(ids, row.ID)
+		if !row.InInbox {
+			continue // the feature that made it tells open apps itself
+		}
 		created := CreatedEvent{ID: row.ID, Kind: row.Kind, Title: row.Title, Body: row.Body, ActorID: row.ActorID, EventID: row.EventID, CreatedAt: row.CreatedAt}
 		if err := json.Unmarshal(row.Data, &created.Data); err != nil {
 			return 0, err
@@ -433,6 +445,9 @@ func calendarDays(from, to time.Time) int {
 
 // Cleanup deletes notifications past their keeping time, a batch at a time.
 func (s *Service) Cleanup(ctx context.Context) (int, error) {
-	deleted, err := s.queries.DeleteOldNotifications(ctx, s.now().Add(-keepFor))
+	now := s.now()
+	deleted, err := s.queries.DeleteOldNotifications(ctx, notifydb.DeleteOldNotificationsParams{
+		Before: now.Add(-keepFor), PushOnlyBefore: now.Add(-keepPushOnlyFor),
+	})
 	return int(deleted), err
 }

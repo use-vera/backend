@@ -130,3 +130,12 @@ sql:
         out: internal/realtime/realtimedb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/messaging.sql
+    gen:
+      go:
+        package: messagingdb
+        out: internal/messaging/messagingdb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true

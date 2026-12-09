@@ -71,7 +71,8 @@ RETURNING *;
 --   the profile is wiped and the email freed, so the person can sign up
 --   again (the row stays, anonymised, for receipts the law asks us to keep);
 --   follows, blocks, saved events, ratings, reminders, door-staff places and
---   notifications (theirs, and others' about them) go (follows and
+--   notifications (theirs, and others' about them) go, and their messages
+--   are unsent (follows and
 --   saves through their triggers, so everyone else's counts stay right);
 --   every session ends and loses its push token;
 --   any other codes for the address are dropped.
@@ -112,6 +113,10 @@ WITH code AS (
     -- Their inbox, and everyone else's notifications about them (whose
     -- titles carry their name).
     DELETE FROM notifications n USING wiped WHERE n.user_id = wiped.id OR n.actor_id = wiped.id
+), unsent AS (
+    -- What they wrote in conversations is unsent: the words go, a marker stays.
+    UPDATE messages m SET body = '', event_id = NULL, reply_to_id = NULL, deleted_at = now()
+    FROM wiped WHERE m.sender_id = wiped.id AND m.deleted_at IS NULL
 )
 SELECT EXISTS (SELECT 1 FROM wiped) AS deleted, ARRAY(SELECT id FROM ended)::uuid[] AS ended_sessions;
 

@@ -90,6 +90,27 @@ type CheckInScan struct {
 	ReceivedAt   time.Time
 }
 
+type Conversation struct {
+	ID            string
+	Kind          string
+	DirectKey     *string
+	Title         *string
+	CreatedBy     *string
+	CreatedAt     time.Time
+	LastMessageID *string
+}
+
+type ConversationMember struct {
+	ConversationID string
+	UserID         string
+	JoinedAt       time.Time
+	LeftAt         *time.Time
+	SortAt         time.Time
+	LastReadAt     *time.Time
+	UnreadCount    int32
+	Muted          bool
+}
+
 type EmailCode struct {
 	Email           string
 	Purpose         string
@@ -274,6 +295,19 @@ type LedgerEntry struct {
 	FeaturedBookingID *string
 }
 
+type Message struct {
+	ID             string
+	ConversationID string
+	SenderID       *string
+	Body           string
+	EventID        *string
+	ReplyToID      *string
+	ClientID       *string
+	CreatedAt      time.Time
+	EditedAt       *time.Time
+	DeletedAt      *time.Time
+}
+
 type Notification struct {
 	ID        string
 	UserID    string
@@ -287,6 +321,7 @@ type Notification struct {
 	DedupeKey *string
 	CreatedAt time.Time
 	ReadAt    *time.Time
+	InInbox   bool
 }
 
 type Order struct {

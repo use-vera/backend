@@ -8,7 +8,8 @@ Status: milestones 1 to 5 are built: identity; events and discovery;
 tickets and payments; the door; and money (a double-entry wallet,
 settlement, payout accounts, withdrawals, resale with offers, featured
 days, sales, insights and exports). Milestone 6 (social and realtime) is
-under way: the notification inbox, push and the realtime socket are built.
+under way: the notification inbox, push, the realtime socket and direct
+messages are built.
 
 To try the API, import `api/postman/vera-v2.postman_collection.json` into
 Postman, set `email`, and run "1. Sign in" (the code is in `make worker`'s output).
@@ -100,6 +101,7 @@ other projects.
 | `internal/wallet` | The ledger, balances, settlement, payout accounts, withdrawals |
 | `internal/featured` | Paid days on Home |
 | `internal/notify` | The notification inbox, push through Expo, event reminders |
+| `internal/messaging` | Conversations: direct messages (and Together group chats) |
 | `internal/realtime` | The WebSocket: tickets, topics, and events published with Postgres NOTIFY |
 | `internal/paystack` | The Paystack client and webhook signatures |
 | `internal/geo` | Which country a point is in |
@@ -138,6 +140,7 @@ Each feature gets its own `internal/<domain>` package with its SQL, handlers and
 - Push tokens belong to a session and are encrypted; signing a device out stops its pushes.
 - The realtime socket opens with a single-use 30-second ticket, never an access token in a URL; web pages must come from an allowed origin; an open socket closes within a minute of its session ending (checked in Postgres, since Redis forgets revocations once access tokens expire).
 - Realtime events go out with Postgres NOTIFY inside the change's transaction, so nothing is announced for a change that rolled back. Clients send nothing over the socket except which topics to follow; every write is an HTTP request.
+- Messages: only members see a conversation; only the sender edits or unsends; a block or a deleted account closes a direct conversation (still readable). A retried send with the same clientId posts once, even when retries race. Deleting an account unsends everything the person wrote.
 - A push job carries only notification ids; the worker reads the rest. Nobody is notified about someone they've blocked, or who blocked them.
 - Someone who has blocked you looks exactly like someone who doesn't exist.
 - Postgres and Redis must use TLS in staging and production.

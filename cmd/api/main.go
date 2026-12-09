@@ -24,6 +24,7 @@ import (
 	"github.com/use-vera/backend/internal/featured"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/jobs"
+	"github.com/use-vera/backend/internal/messaging"
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/pages"
 	"github.com/use-vera/backend/internal/paystack"
@@ -128,6 +129,9 @@ func run() error {
 	// Sockets: one listener per instance hands published events to the
 	// sockets open here.
 	hub := realtime.NewHub(pool)
+	messagingService := messaging.NewService(pool, notifyService, publisher)
+	messagingHandlers := messaging.NewHandlers(messagingService, tokens, revocations, limiter)
+	hub.Authorize("conversation", messagingService.MayFollow)
 	go hub.Run(ctx)
 	realtimeHandlers := realtime.NewHandlers(ctx, hub, pool, cache, tokens, revocations, limiter, cfg.CORSOrigins)
 
@@ -136,7 +140,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

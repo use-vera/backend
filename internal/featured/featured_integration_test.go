@@ -172,6 +172,11 @@ func TestFeaturedEventsShowOnHome(t *testing.T) {
 	now := time.Now().In(lagos)
 	todayLagos := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	eventID := publish(t, a, host, todayLagos.AddDate(0, 0, 2))
+	// Today has 10 places and every run of this test takes one, so earlier
+	// runs' places (test accounts only) are freed first, and this run's when
+	// it ends.
+	freeTestPlaces(t, a, todayLagos, "")
+	t.Cleanup(func() { freeTestPlaces(t, a, todayLagos, eventID) })
 	booking := book(a, host, eventID, todayLagos, 1).Expect(t, 201, "").Data["booking"].(map[string]any)
 	a.Paystack.Pay(booking["reference"].(string))
 	a.Call("POST", "/featured/"+booking["id"].(string)+"/verify", host.Access, nil).Expect(t, 200, "")
@@ -188,5 +193,23 @@ func TestFeaturedEventsShowOnHome(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("the featured event isn't on Home: %v", home.Data["featured"])
+	}
+}
+
+// freeTestPlaces gives back featured places on a day held by events of test
+// accounts (or by one event), as if those bookings had been cancelled.
+func freeTestPlaces(t *testing.T, a *testapp.App, day time.Time, eventID string) {
+	t.Helper()
+	_, err := a.Pool.Exec(context.Background(), `
+		WITH gone AS (
+			DELETE FROM featured_slots s USING events e, users u
+			WHERE s.day = $1 AND e.id = s.event_id AND u.id = e.organizer_id
+			  AND u.email LIKE 'test-%@example.com' AND ($2 = '' OR s.event_id::text = $2)
+			RETURNING s.day
+		)
+		UPDATE featured_days f SET taken = greatest(f.taken - (SELECT count(*) FROM gone), 0)
+		WHERE f.day = $1 AND EXISTS (SELECT 1 FROM gone)`, day.Format(time.DateOnly), eventID)
+	if err != nil {
+		t.Fatalf("freeing featured places: %v", err)
 	}
 }

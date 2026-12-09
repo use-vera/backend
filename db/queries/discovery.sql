@@ -45,7 +45,9 @@ WHERE o.status = 'scheduled' AND e.status = 'published'
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)
          OR (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = e.organizer_id))
-ORDER BY o.starts_at
+-- Featured dates first, so a busy fortnight can't push a paid place out of
+-- the 300 that ranking looks at.
+ORDER BY featured DESC, o.starts_at
 LIMIT 300;
 
 -- name: Discover :many

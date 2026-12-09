@@ -12,11 +12,20 @@ import (
 
 const deleteOldNotifications = `-- name: DeleteOldNotifications :execrows
 DELETE FROM notifications
-WHERE id IN (SELECT old.id FROM notifications old WHERE old.created_at < $1::timestamptz LIMIT 5000)
+WHERE id IN (SELECT old.id FROM notifications old
+             WHERE old.created_at < $1::timestamptz
+                OR (NOT old.in_inbox AND old.created_at < $2::timestamptz)
+             LIMIT 5000)
 `
 
-func (q *Queries) DeleteOldNotifications(ctx context.Context, before time.Time) (int64, error) {
-	result, err := q.db.Exec(ctx, deleteOldNotifications, before)
+type DeleteOldNotificationsParams struct {
+	Before         time.Time
+	PushOnlyBefore time.Time
+}
+
+// Push-only ones (messages) go much sooner: they were never in the inbox.
+func (q *Queries) DeleteOldNotifications(ctx context.Context, arg DeleteOldNotificationsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldNotifications, arg.Before, arg.PushOnlyBefore)
 	if err != nil {
 		return 0, err
 	}
@@ -97,10 +106,10 @@ const inbox = `-- name: Inbox :many
 SELECT
     n.id, n.kind, n.title, n.body, n.data, n.event_id, n.created_at, n.read_at,
     a.id AS actor_id, a.full_name AS actor_full_name, a.handle AS actor_handle, a.avatar_url AS actor_avatar_url,
-    (SELECT count(*) FROM notifications c WHERE c.user_id = $1 AND c.read_at IS NULL)::integer AS unread_count
+    (SELECT count(*) FROM notifications c WHERE c.user_id = $1 AND c.read_at IS NULL AND c.in_inbox)::integer AS unread_count
 FROM notifications n
 LEFT JOIN users a ON a.id = n.actor_id AND a.deleted_at IS NULL
-WHERE n.user_id = $1
+WHERE n.user_id = $1 AND n.in_inbox
   AND ($2::timestamptz IS NULL
        OR (n.created_at, n.id) < ($2::timestamptz, $3::uuid))
 ORDER BY n.created_at DESC, n.id DESC
@@ -171,18 +180,18 @@ func (q *Queries) Inbox(ctx context.Context, arg InboxParams) ([]InboxRow, error
 }
 
 const insertNotifications = `-- name: InsertNotifications :many
-INSERT INTO notifications (user_id, kind, topic, title, body, data, actor_id, event_id, dedupe_key)
-SELECT n.user_id, n.kind, nullif(n.topic, ''), n.title, n.body, coalesce(n.data, '{}'), n.actor_id, n.event_id, nullif(n.dedupe_key, '')
+INSERT INTO notifications (user_id, kind, topic, title, body, data, actor_id, event_id, dedupe_key, in_inbox)
+SELECT n.user_id, n.kind, nullif(n.topic, ''), n.title, n.body, coalesce(n.data, '{}'), n.actor_id, n.event_id, nullif(n.dedupe_key, ''), coalesce(n.in_inbox, true)
 FROM jsonb_to_recordset($1::jsonb) AS n (
     user_id uuid, kind text, topic text, title text, body text, data jsonb,
-    actor_id uuid, event_id uuid, dedupe_key text)
+    actor_id uuid, event_id uuid, dedupe_key text, in_inbox boolean)
 JOIN users u ON u.id = n.user_id AND u.deleted_at IS NULL
 WHERE n.actor_id IS NULL OR NOT EXISTS (
     SELECT 1 FROM blocks b
     WHERE (b.blocker_id = n.user_id AND b.blocked_id = n.actor_id)
        OR (b.blocker_id = n.actor_id AND b.blocked_id = n.user_id))
 ON CONFLICT (user_id, dedupe_key) WHERE dedupe_key IS NOT NULL DO NOTHING
-RETURNING id, user_id, kind, title, body, data, actor_id, event_id, created_at
+RETURNING id, user_id, kind, title, body, data, actor_id, event_id, created_at, in_inbox
 `
 
 type InsertNotificationsRow struct {
@@ -195,6 +204,7 @@ type InsertNotificationsRow struct {
 	ActorID   *string
 	EventID   *string
 	CreatedAt time.Time
+	InInbox   bool
 }
 
 // Adds a batch in one round trip. A row is skipped when its person is gone,
@@ -219,6 +229,7 @@ func (q *Queries) InsertNotifications(ctx context.Context, batch []byte) ([]Inse
 			&i.ActorID,
 			&i.EventID,
 			&i.CreatedAt,
+			&i.InInbox,
 		); err != nil {
 			return nil, err
 		}
@@ -231,7 +242,7 @@ func (q *Queries) InsertNotifications(ctx context.Context, batch []byte) ([]Inse
 }
 
 const markAllRead = `-- name: MarkAllRead :execrows
-UPDATE notifications SET read_at = now() WHERE user_id = $1 AND read_at IS NULL
+UPDATE notifications SET read_at = now() WHERE user_id = $1 AND read_at IS NULL AND in_inbox
 `
 
 func (q *Queries) MarkAllRead(ctx context.Context, userID string) (int64, error) {
@@ -244,7 +255,7 @@ func (q *Queries) MarkAllRead(ctx context.Context, userID string) (int64, error)
 
 const markRead = `-- name: MarkRead :execrows
 UPDATE notifications SET read_at = now()
-WHERE id = $1 AND user_id = $2 AND read_at IS NULL
+WHERE id = $1 AND user_id = $2 AND read_at IS NULL AND in_inbox
 `
 
 type MarkReadParams struct {
@@ -264,7 +275,8 @@ const pushTargets = `-- name: PushTargets :many
 SELECT
     n.id AS notification_id, n.kind, n.title, n.body, n.data, n.event_id,
     s.id AS session_id, s.push_token_encrypted::text AS token_encrypted,
-    (SELECT count(*) FROM notifications c WHERE c.user_id = n.user_id AND c.read_at IS NULL)::integer AS badge
+    ((SELECT count(*) FROM notifications c WHERE c.user_id = n.user_id AND c.read_at IS NULL AND c.in_inbox)
+     + (SELECT count(*) FROM conversation_members cm WHERE cm.user_id = n.user_id AND cm.left_at IS NULL AND cm.unread_count > 0))::integer AS badge
 FROM notifications n
 JOIN users u ON u.id = n.user_id AND u.deleted_at IS NULL
 JOIN sessions s ON s.user_id = n.user_id
@@ -295,7 +307,7 @@ type PushTargetsRow struct {
 
 // Every phone that should get a push for these notifications: live
 // sessions with a token, whose owner hasn't turned the topic off. The
-// badge is the owner's unread count.
+// badge is the owner's unread inbox plus conversations with unread messages.
 func (q *Queries) PushTargets(ctx context.Context, ids []string) ([]PushTargetsRow, error) {
 	rows, err := q.db.Query(ctx, pushTargets, ids)
 	if err != nil {
@@ -327,7 +339,7 @@ func (q *Queries) PushTargets(ctx context.Context, ids []string) ([]PushTargetsR
 }
 
 const unreadCount = `-- name: UnreadCount :one
-SELECT count(*)::integer FROM notifications WHERE user_id = $1 AND read_at IS NULL
+SELECT count(*)::integer FROM notifications WHERE user_id = $1 AND read_at IS NULL AND in_inbox
 `
 
 func (q *Queries) UnreadCount(ctx context.Context, userID string) (int32, error) {

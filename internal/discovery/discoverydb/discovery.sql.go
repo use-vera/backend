@@ -235,7 +235,7 @@ WHERE o.status = 'scheduled' AND e.status = 'published'
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)
          OR (b.blocker_id = $1::uuid AND b.blocked_id = e.organizer_id))
-ORDER BY o.starts_at
+ORDER BY featured DESC, o.starts_at
 LIMIT 300
 `
 
@@ -272,6 +272,8 @@ type HomeCandidatesRow struct {
 // Dates in the next three weeks (in the person's city when they have one),
 // with what ranking needs: categories, whether they follow the host, and
 // how many people saved the event this week.
+// Featured dates first, so a busy fortnight can't push a paid place out of
+// the 300 that ranking looks at.
 func (q *Queries) HomeCandidates(ctx context.Context, arg HomeCandidatesParams) ([]HomeCandidatesRow, error) {
 	rows, err := q.db.Query(ctx, homeCandidates, arg.ViewerID, arg.Until, arg.City)
 	if err != nil {
