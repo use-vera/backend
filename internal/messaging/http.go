@@ -19,6 +19,8 @@ var (
 	limitSend  = ratelimit.Rule{Name: "message_send", Max: 60, Per: time.Minute}
 	limitStart = ratelimit.Rule{Name: "conversation_start", Max: 60, Per: time.Hour}
 	limitEdit  = ratelimit.Rule{Name: "message_edit", Max: 60, Per: time.Minute}
+	// Mentioning everyone pushes to a whole event; a host gets a few an hour.
+	limitEveryone = ratelimit.Rule{Name: "mention_everyone", Max: 5, Per: time.Hour}
 
 	uuidLike     = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	clientIDLike = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
@@ -47,6 +49,13 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.With(h.limiter.Middleware(limitSend, principalKey)).Post("/conversations/{conversationID}/messages", h.send)
 		r.With(h.limiter.Middleware(limitEdit, principalKey)).Patch("/conversations/{conversationID}/messages/{messageID}", h.edit)
 		r.With(h.limiter.Middleware(limitEdit, principalKey)).Delete("/conversations/{conversationID}/messages/{messageID}", h.unsend)
+
+		r.Get("/me/event-chats", h.myEventChats)
+		r.Get("/events/{eventID}/chat", h.eventChat)
+		r.Get("/events/{eventID}/chat/mentions", h.mentionCandidates)
+		r.With(h.limiter.Middleware(limitSend, principalKey)).Post("/events/{eventID}/chat/messages", h.sendEvent)
+		r.With(h.limiter.Middleware(limitEdit, principalKey)).Patch("/events/{eventID}/chat/messages/{messageID}", h.editEvent)
+		r.With(h.limiter.Middleware(limitEdit, principalKey)).Delete("/events/{eventID}/chat/messages/{messageID}", h.unsendEvent)
 	})
 }
 
@@ -302,6 +311,182 @@ func (h *Handlers) unsend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	message, err := h.service.Unsend(r.Context(), p, conversationID, messageID)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"message": message})
+}
+
+// ---- event chat ----
+
+func (h *Handlers) myEventChats(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	items, err := h.service.MyEventChats(r.Context(), p)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handlers) eventChat(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := pathID(w, r, "eventID", errEventChatNotFound)
+	if !ok {
+		return
+	}
+	limit, err := limitParam(r, 30, 60)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	chat, err := h.service.EventChat(r.Context(), p, eventID, r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, chat)
+}
+
+func (h *Handlers) mentionCandidates(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := pathID(w, r, "eventID", errEventChatNotFound)
+	if !ok {
+		return
+	}
+	search := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(r.URL.Query().Get("q")), "@"))
+	if len([]rune(search)) > 60 || strings.ContainsRune(search, 0) {
+		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "That search is too long."))
+		return
+	}
+	people, everyone, err := h.service.MentionCandidates(r.Context(), p, eventID, search)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": people, "canMentionEveryone": everyone})
+}
+
+func (h *Handlers) sendEvent(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := pathID(w, r, "eventID", errEventChatNotFound)
+	if !ok {
+		return
+	}
+	var body struct {
+		Body             string   `json:"body"`
+		ReplyToID        string   `json:"replyToId"`
+		ClientID         string   `json:"clientId"`
+		Mentions         []string `json:"mentions"`
+		MentionsEveryone bool     `json:"mentionsEveryone"`
+	}
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	if body.ReplyToID != "" && !uuidLike.MatchString(body.ReplyToID) {
+		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "replyToId isn't a valid id.").WithDetails(map[string]string{"field": "replyToId"}))
+		return
+	}
+	if body.ClientID != "" && !clientIDLike.MatchString(body.ClientID) {
+		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "clientId is 1 to 64 letters, digits, - or _.").WithDetails(map[string]string{"field": "clientId"}))
+		return
+	}
+	if len(body.Mentions) > 50 {
+		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "A message can mention up to 50 people.").WithDetails(map[string]string{"field": "mentions"}))
+		return
+	}
+	mentions := make([]string, 0, len(body.Mentions))
+	for _, id := range body.Mentions {
+		if !uuidLike.MatchString(id) {
+			httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "mentions must be person ids.").WithDetails(map[string]string{"field": "mentions"}))
+			return
+		}
+		mentions = append(mentions, strings.ToLower(id))
+	}
+	if body.MentionsEveryone {
+		// Keyed by person too, so someone who isn't the host can't use up
+		// the host's allowance with attempts that are refused anyway.
+		result, err := h.limiter.Allow(r.Context(), limitEveryone, eventID+":"+p.UserID)
+		if err != nil {
+			httpx.Error(w, r, apierr.New(http.StatusServiceUnavailable, "UNAVAILABLE", "Try again in a moment."))
+			return
+		}
+		if !result.Allowed {
+			httpx.Error(w, r, apierr.TooManyRequests(int(result.RetryAfter.Seconds())+1))
+			return
+		}
+	}
+	message, repeated, err := h.service.SendEvent(r.Context(), p, eventID, EventSendInput{
+		Body: body.Body, ReplyToID: strings.ToLower(body.ReplyToID), ClientID: body.ClientID,
+		Mentions: mentions, MentionsEveryone: body.MentionsEveryone,
+	})
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	status := http.StatusCreated
+	if repeated {
+		status = http.StatusOK
+	}
+	httpx.JSON(w, status, map[string]any{"message": message})
+}
+
+func (h *Handlers) editEvent(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := pathID(w, r, "eventID", errEventChatNotFound)
+	if !ok {
+		return
+	}
+	messageID, ok := pathID(w, r, "messageID", errMessageNotFound)
+	if !ok {
+		return
+	}
+	var body struct {
+		Body string `json:"body"`
+	}
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	message, err := h.service.EditEvent(r.Context(), p, eventID, messageID, body.Body)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"message": message})
+}
+
+func (h *Handlers) unsendEvent(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := pathID(w, r, "eventID", errEventChatNotFound)
+	if !ok {
+		return
+	}
+	messageID, ok := pathID(w, r, "messageID", errMessageNotFound)
+	if !ok {
+		return
+	}
+	message, err := h.service.UnsendEvent(r.Context(), p, eventID, messageID)
 	if err != nil {
 		httpx.Error(w, r, err)
 		return

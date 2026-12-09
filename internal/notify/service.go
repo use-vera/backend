@@ -48,6 +48,7 @@ const (
 	KindResaleBidAccepted Kind = "resale_bid_accepted"
 	KindTicketReceived    Kind = "ticket_received"
 	KindDirectMessage     Kind = "direct_message"
+	KindEventChatMention  Kind = "event_chat_mention"
 )
 
 var topics = map[Kind]Topic{
@@ -59,6 +60,7 @@ var topics = map[Kind]Topic{
 	KindResaleBidAccepted: TopicResale,
 	KindTicketReceived:    TopicNone,
 	KindDirectMessage:     TopicSocial,
+	KindEventChatMention:  TopicEventChat,
 }
 
 // pushOnly kinds light up the phone but stay out of the inbox: messages are

@@ -183,6 +183,7 @@ func New(t *testing.T) *App {
 	messagingService := messaging.NewService(pool, notifyService, realtime.NewPublisher())
 	messagingHandlers := messaging.NewHandlers(messagingService, tokens, revocations, limiter)
 	hub.Authorize("conversation", messagingService.MayFollow)
+	hub.Authorize("event", messagingService.MayFollowEvent)
 	go hub.Run(hubCtx)
 	realtimeHandlers := realtime.NewHandlers(hubCtx, hub, pool, cache, tokens, revocations, limiter, []string{"https://vera.app"})
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)

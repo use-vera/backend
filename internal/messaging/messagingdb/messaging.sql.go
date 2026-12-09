@@ -98,6 +98,143 @@ func (q *Queries) EditMessage(ctx context.Context, arg EditMessageParams) (strin
 	return id, err
 }
 
+const eventChatAccess = `-- name: EventChatAccess :one
+
+SELECT e.id, e.name, e.status, e.organizer_id, c.id AS conversation_id,
+    (e.organizer_id = $1::uuid) AS is_host,
+    (e.organizer_id = $1::uuid OR (e.status <> 'draft' AND (
+        EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = $1::uuid)
+        OR EXISTS (SELECT 1 FROM tickets k WHERE k.event_id = e.id AND k.holder_id = $1::uuid AND k.status IN ('valid', 'used'))
+    )))::boolean AS allowed
+FROM events e
+LEFT JOIN conversations c ON c.event_id = e.id
+WHERE e.id = $2::uuid
+`
+
+type EventChatAccessParams struct {
+	ViewerID string
+	EventID  string
+}
+
+type EventChatAccessRow struct {
+	ID             string
+	Name           string
+	Status         string
+	OrganizerID    string
+	ConversationID *string
+	IsHost         bool
+	Allowed        bool
+}
+
+// ---- event chat ----
+// Who may read and write an event's chat: its host, always; its door staff
+// and anyone holding a valid or used ticket, once it's published.
+func (q *Queries) EventChatAccess(ctx context.Context, arg EventChatAccessParams) (EventChatAccessRow, error) {
+	row := q.db.QueryRow(ctx, eventChatAccess, arg.ViewerID, arg.EventID)
+	var i EventChatAccessRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.Status,
+		&i.OrganizerID,
+		&i.ConversationID,
+		&i.IsHost,
+		&i.Allowed,
+	)
+	return i, err
+}
+
+const eventChatAudience = `-- name: EventChatAudience :many
+SELECT DISTINCT u.id FROM users u
+WHERE u.deleted_at IS NULL AND u.id <> $1::uuid AND (
+    u.id = (SELECT e.organizer_id FROM events e WHERE e.id = $2::uuid)
+    OR u.id IN (SELECT s.user_id FROM event_staff s WHERE s.event_id = $2::uuid)
+    OR u.id IN (SELECT k.holder_id FROM tickets k WHERE k.event_id = $2::uuid AND k.status IN ('valid', 'used')))
+LIMIT 2000
+`
+
+type EventChatAudienceParams struct {
+	ExceptID string
+	EventID  string
+}
+
+// Everyone who can read an event's chat, but one person: for "everyone"
+// mentions. Capped, so one message can't fan out without end.
+func (q *Queries) EventChatAudience(ctx context.Context, arg EventChatAudienceParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, eventChatAudience, arg.ExceptID, arg.EventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const eventMentionCandidates = `-- name: EventMentionCandidates :many
+SELECT u.id, u.full_name, u.handle, u.avatar_url FROM users u
+WHERE u.deleted_at IS NULL AND u.id <> $1::uuid
+  AND (u.id = (SELECT e.organizer_id FROM events e WHERE e.id = $2::uuid)
+       OR u.id IN (SELECT s.user_id FROM event_staff s WHERE s.event_id = $2::uuid)
+       OR u.id IN (SELECT k.holder_id FROM tickets k WHERE k.event_id = $2::uuid AND k.status IN ('valid', 'used')))
+  AND ($3::text = '' OR u.full_name ILIKE '%' || $3::text || '%' OR u.handle ILIKE $3::text || '%')
+  AND NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = u.id AND b.blocked_id = $1::uuid)
+         OR (b.blocker_id = $1::uuid AND b.blocked_id = u.id))
+ORDER BY u.full_name, u.id
+LIMIT 8
+`
+
+type EventMentionCandidatesParams struct {
+	ViewerID string
+	EventID  string
+	Search   string
+}
+
+type EventMentionCandidatesRow struct {
+	ID        string
+	FullName  string
+	Handle    *string
+	AvatarUrl string
+}
+
+// People in an event's chat whose name or handle matches, for the @ picker.
+// Never the person asking, and nobody across a block.
+func (q *Queries) EventMentionCandidates(ctx context.Context, arg EventMentionCandidatesParams) ([]EventMentionCandidatesRow, error) {
+	rows, err := q.db.Query(ctx, eventMentionCandidates, arg.ViewerID, arg.EventID, arg.Search)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EventMentionCandidatesRow
+	for rows.Next() {
+		var i EventMentionCandidatesRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.FullName,
+			&i.Handle,
+			&i.AvatarUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const isMember = `-- name: IsMember :one
 SELECT EXISTS (
     SELECT 1 FROM conversation_members
@@ -266,7 +403,10 @@ SELECT
     m.created_at, m.edited_at, m.deleted_at,
     s.full_name AS sender_full_name, s.handle AS sender_handle, s.avatar_url AS sender_avatar_url,
     COALESCE(left(r.body, 140), '')::text AS reply_body, r.deleted_at AS reply_deleted_at, rs.full_name AS reply_sender_name,
-    e.name AS event_name, e.image_url AS event_image_url, e.starts_at AS event_starts_at
+    e.name AS event_name, e.image_url AS event_image_url, e.starts_at AS event_starts_at,
+    m.mentions_everyone,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('id', mu.id, 'fullName', mu.full_name, 'handle', mu.handle))
+              FROM users mu WHERE mu.id = ANY (m.mentions) AND mu.deleted_at IS NULL), '[]')::jsonb AS mentioned
 FROM messages m
 LEFT JOIN users s ON s.id = m.sender_id
 LEFT JOIN messages r ON r.id = m.reply_to_id
@@ -289,25 +429,27 @@ type MessagesPageParams struct {
 }
 
 type MessagesPageRow struct {
-	ID              string
-	ConversationID  string
-	SenderID        *string
-	Body            string
-	EventID         *string
-	ReplyToID       *string
-	ClientID        *string
-	CreatedAt       time.Time
-	EditedAt        *time.Time
-	DeletedAt       *time.Time
-	SenderFullName  *string
-	SenderHandle    *string
-	SenderAvatarUrl *string
-	ReplyBody       string
-	ReplyDeletedAt  *time.Time
-	ReplySenderName *string
-	EventName       *string
-	EventImageUrl   *string
-	EventStartsAt   *time.Time
+	ID               string
+	ConversationID   string
+	SenderID         *string
+	Body             string
+	EventID          *string
+	ReplyToID        *string
+	ClientID         *string
+	CreatedAt        time.Time
+	EditedAt         *time.Time
+	DeletedAt        *time.Time
+	SenderFullName   *string
+	SenderHandle     *string
+	SenderAvatarUrl  *string
+	ReplyBody        string
+	ReplyDeletedAt   *time.Time
+	ReplySenderName  *string
+	EventName        *string
+	EventImageUrl    *string
+	EventStartsAt    *time.Time
+	MentionsEveryone bool
+	Mentioned        []byte
 }
 
 // Newest first, with who sent each, what it replies to, and the event card.
@@ -346,6 +488,8 @@ func (q *Queries) MessagesPage(ctx context.Context, arg MessagesPageParams) ([]M
 			&i.EventName,
 			&i.EventImageUrl,
 			&i.EventStartsAt,
+			&i.MentionsEveryone,
+			&i.Mentioned,
 		); err != nil {
 			return nil, err
 		}
@@ -355,6 +499,179 @@ func (q *Queries) MessagesPage(ctx context.Context, arg MessagesPageParams) ([]M
 		return nil, err
 	}
 	return items, nil
+}
+
+const myEventChats = `-- name: MyEventChats :many
+SELECT e.id AS event_id, e.name, e.image_url, e.starts_at, e.ends_at, c.id AS conversation_id,
+    lm.id AS last_message_id, COALESCE(left(lm.body, 120), '')::text AS last_body,
+    lm.sender_id AS last_sender_id, lm.created_at AS last_at, lm.deleted_at AS last_deleted_at,
+    ls.full_name AS last_sender_name
+FROM events e
+LEFT JOIN conversations c ON c.event_id = e.id
+LEFT JOIN messages lm ON lm.id = (
+    SELECT m.id FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+LEFT JOIN users ls ON ls.id = lm.sender_id
+WHERE e.id IN (
+        SELECT ev.id FROM events ev WHERE ev.organizer_id = $1::uuid
+        UNION SELECT s.event_id FROM event_staff s WHERE s.user_id = $1::uuid
+        UNION SELECT k.event_id FROM tickets k WHERE k.holder_id = $1::uuid AND k.status IN ('valid', 'used'))
+  AND (e.status <> 'draft' OR e.organizer_id = $1::uuid)
+  AND COALESCE(e.series_ends_at, e.ends_at) > now() - interval '7 days'
+ORDER BY lm.created_at DESC NULLS LAST, e.starts_at, e.id
+LIMIT 50
+`
+
+type MyEventChatsRow struct {
+	EventID        string
+	Name           string
+	ImageUrl       string
+	StartsAt       time.Time
+	EndsAt         time.Time
+	ConversationID *string
+	LastMessageID  *string
+	LastBody       string
+	LastSenderID   *string
+	LastAt         *time.Time
+	LastDeletedAt  *time.Time
+	LastSenderName *string
+}
+
+// Events whose chat someone can open, most recent message first (events
+// with no messages yet after, soonest first), for the chats screen. Past
+// events drop off a week after they end.
+// The newest message, found through the conversation's index.
+func (q *Queries) MyEventChats(ctx context.Context, viewerID string) ([]MyEventChatsRow, error) {
+	rows, err := q.db.Query(ctx, myEventChats, viewerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MyEventChatsRow
+	for rows.Next() {
+		var i MyEventChatsRow
+		if err := rows.Scan(
+			&i.EventID,
+			&i.Name,
+			&i.ImageUrl,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.ConversationID,
+			&i.LastMessageID,
+			&i.LastBody,
+			&i.LastSenderID,
+			&i.LastAt,
+			&i.LastDeletedAt,
+			&i.LastSenderName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sendEventMessage = `-- name: SendEventMessage :one
+WITH access AS (
+    SELECT e.id, e.organizer_id FROM events e
+    WHERE e.id = $1::uuid AND (e.organizer_id = $2::uuid OR (e.status <> 'draft' AND (
+        EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = $2::uuid)
+        OR EXISTS (SELECT 1 FROM tickets k WHERE k.event_id = e.id AND k.holder_id = $2::uuid AND k.status IN ('valid', 'used')))))
+), convo AS (
+    INSERT INTO conversations (kind, event_id, created_by)
+    SELECT 'event', a.id, $2::uuid FROM access a
+    ON CONFLICT (event_id) DO UPDATE SET event_id = EXCLUDED.event_id
+    RETURNING id
+), checks AS (
+    SELECT
+        ($3::uuid IS NULL OR EXISTS (
+            SELECT 1 FROM messages r JOIN convo c ON r.conversation_id = c.id WHERE r.id = $3::uuid)) AS reply_ok,
+        (NOT $4::boolean OR EXISTS (
+            SELECT 1 FROM access a WHERE a.organizer_id = $2::uuid)) AS everyone_ok
+), mentioned AS (
+    SELECT ARRAY(
+        SELECT DISTINCT u FROM unnest($5::uuid[]) AS u, access a
+        WHERE u <> $2::uuid AND (u = a.organizer_id
+            OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = a.id AND s.user_id = u)
+            OR EXISTS (SELECT 1 FROM tickets k WHERE k.event_id = a.id AND k.holder_id = u AND k.status IN ('valid', 'used')))
+    )::uuid[] AS ids
+), inserted AS (
+    INSERT INTO messages (conversation_id, sender_id, body, reply_to_id, client_id, mentions, mentions_everyone)
+    SELECT c.id, $2::uuid, $6::text, $3::uuid,
+        nullif($7::text, ''), m.ids, $4::boolean
+    FROM convo c, checks, mentioned m
+    WHERE checks.reply_ok AND checks.everyone_ok
+    ON CONFLICT (sender_id, client_id) WHERE client_id IS NOT NULL DO NOTHING
+    RETURNING id, mentions
+), earlier AS (
+    SELECT m.id FROM messages m JOIN convo c ON c.id = m.conversation_id
+    WHERE m.sender_id = $2::uuid AND m.client_id = nullif($7::text, '')
+      AND NOT EXISTS (SELECT 1 FROM inserted)
+)
+SELECT
+    EXISTS (SELECT 1 FROM access) AS allowed,
+    COALESCE((SELECT reply_ok FROM checks), false)::boolean AS reply_ok,
+    COALESCE((SELECT everyone_ok FROM checks), false)::boolean AS everyone_ok,
+    COALESCE((SELECT id::text FROM convo), '')::text AS conversation_id,
+    COALESCE((SELECT id::text FROM inserted), (SELECT id::text FROM earlier), '')::text AS message_id,
+    EXISTS (SELECT 1 FROM earlier) AS repeated,
+    COALESCE((SELECT mentions FROM inserted), '{}')::uuid[] AS mentioned_ids,
+    COALESCE((SELECT e.name FROM events e WHERE e.id = $1::uuid), '')::text AS event_name
+`
+
+type SendEventMessageParams struct {
+	EventID          string
+	SenderID         string
+	ReplyToID        *string
+	MentionsEveryone bool
+	Mentions         []string
+	Body             string
+	ClientID         string
+}
+
+type SendEventMessageRow struct {
+	Allowed        bool
+	ReplyOk        bool
+	EveryoneOk     bool
+	ConversationID string
+	MessageID      string
+	Repeated       bool
+	MentionedIds   []string
+	EventName      string
+}
+
+// Posts to an event's chat in one statement, making the chat on its first
+// message. Access is checked here, not before, so it can't change in
+// between. Only the host may mention everyone; other mentions keep only
+// people who can read the chat. A retry with the same client id returns
+// the first message.
+// No last_message_id here: on a chat's first message the conversation row
+// is made by this same statement, and a statement can't update a row it
+// inserted. Event chat lists read the newest message from the index.
+func (q *Queries) SendEventMessage(ctx context.Context, arg SendEventMessageParams) (SendEventMessageRow, error) {
+	row := q.db.QueryRow(ctx, sendEventMessage,
+		arg.EventID,
+		arg.SenderID,
+		arg.ReplyToID,
+		arg.MentionsEveryone,
+		arg.Mentions,
+		arg.Body,
+		arg.ClientID,
+	)
+	var i SendEventMessageRow
+	err := row.Scan(
+		&i.Allowed,
+		&i.ReplyOk,
+		&i.EveryoneOk,
+		&i.ConversationID,
+		&i.MessageID,
+		&i.Repeated,
+		&i.MentionedIds,
+		&i.EventName,
+	)
+	return i, err
 }
 
 const sendMessage = `-- name: SendMessage :one

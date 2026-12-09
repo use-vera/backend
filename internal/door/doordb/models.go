@@ -98,6 +98,7 @@ type Conversation struct {
 	CreatedBy     *string
 	CreatedAt     time.Time
 	LastMessageID *string
+	EventID       *string
 }
 
 type ConversationMember struct {
@@ -296,16 +297,18 @@ type LedgerEntry struct {
 }
 
 type Message struct {
-	ID             string
-	ConversationID string
-	SenderID       *string
-	Body           string
-	EventID        *string
-	ReplyToID      *string
-	ClientID       *string
-	CreatedAt      time.Time
-	EditedAt       *time.Time
-	DeletedAt      *time.Time
+	ID               string
+	ConversationID   string
+	SenderID         *string
+	Body             string
+	EventID          *string
+	ReplyToID        *string
+	ClientID         *string
+	CreatedAt        time.Time
+	EditedAt         *time.Time
+	DeletedAt        *time.Time
+	Mentions         []string
+	MentionsEveryone bool
 }
 
 type Notification struct {

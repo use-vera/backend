@@ -49,7 +49,10 @@ SELECT
     m.created_at, m.edited_at, m.deleted_at,
     s.full_name AS sender_full_name, s.handle AS sender_handle, s.avatar_url AS sender_avatar_url,
     COALESCE(left(r.body, 140), '')::text AS reply_body, r.deleted_at AS reply_deleted_at, rs.full_name AS reply_sender_name,
-    e.name AS event_name, e.image_url AS event_image_url, e.starts_at AS event_starts_at
+    e.name AS event_name, e.image_url AS event_image_url, e.starts_at AS event_starts_at,
+    m.mentions_everyone,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('id', mu.id, 'fullName', mu.full_name, 'handle', mu.handle))
+              FROM users mu WHERE mu.id = ANY (m.mentions) AND mu.deleted_at IS NULL), '[]')::jsonb AS mentioned
 FROM messages m
 LEFT JOIN users s ON s.id = m.sender_id
 LEFT JOIN messages r ON r.id = m.reply_to_id
@@ -194,3 +197,122 @@ SELECT full_name FROM users WHERE id = $1;
 -- statement the winner's message is visible.
 SELECT id, conversation_id FROM messages
 WHERE sender_id = sqlc.arg('sender_id')::uuid AND client_id = sqlc.arg('client_id')::text;
+
+-- ---- event chat ----
+-- Who may read and write an event's chat: its host, always; its door staff
+-- and anyone holding a valid or used ticket, once it's published.
+
+-- name: EventChatAccess :one
+SELECT e.id, e.name, e.status, e.organizer_id, c.id AS conversation_id,
+    (e.organizer_id = sqlc.arg('viewer_id')::uuid) AS is_host,
+    (e.organizer_id = sqlc.arg('viewer_id')::uuid OR (e.status <> 'draft' AND (
+        EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('viewer_id')::uuid)
+        OR EXISTS (SELECT 1 FROM tickets k WHERE k.event_id = e.id AND k.holder_id = sqlc.arg('viewer_id')::uuid AND k.status IN ('valid', 'used'))
+    )))::boolean AS allowed
+FROM events e
+LEFT JOIN conversations c ON c.event_id = e.id
+WHERE e.id = sqlc.arg('event_id')::uuid;
+
+-- name: SendEventMessage :one
+-- Posts to an event's chat in one statement, making the chat on its first
+-- message. Access is checked here, not before, so it can't change in
+-- between. Only the host may mention everyone; other mentions keep only
+-- people who can read the chat. A retry with the same client id returns
+-- the first message.
+WITH access AS (
+    SELECT e.id, e.organizer_id FROM events e
+    WHERE e.id = sqlc.arg('event_id')::uuid AND (e.organizer_id = sqlc.arg('sender_id')::uuid OR (e.status <> 'draft' AND (
+        EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('sender_id')::uuid)
+        OR EXISTS (SELECT 1 FROM tickets k WHERE k.event_id = e.id AND k.holder_id = sqlc.arg('sender_id')::uuid AND k.status IN ('valid', 'used')))))
+), convo AS (
+    INSERT INTO conversations (kind, event_id, created_by)
+    SELECT 'event', a.id, sqlc.arg('sender_id')::uuid FROM access a
+    ON CONFLICT (event_id) DO UPDATE SET event_id = EXCLUDED.event_id
+    RETURNING id
+), checks AS (
+    SELECT
+        (sqlc.narg('reply_to_id')::uuid IS NULL OR EXISTS (
+            SELECT 1 FROM messages r JOIN convo c ON r.conversation_id = c.id WHERE r.id = sqlc.narg('reply_to_id')::uuid)) AS reply_ok,
+        (NOT sqlc.arg('mentions_everyone')::boolean OR EXISTS (
+            SELECT 1 FROM access a WHERE a.organizer_id = sqlc.arg('sender_id')::uuid)) AS everyone_ok
+), mentioned AS (
+    SELECT ARRAY(
+        SELECT DISTINCT u FROM unnest(sqlc.arg('mentions')::uuid[]) AS u, access a
+        WHERE u <> sqlc.arg('sender_id')::uuid AND (u = a.organizer_id
+            OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = a.id AND s.user_id = u)
+            OR EXISTS (SELECT 1 FROM tickets k WHERE k.event_id = a.id AND k.holder_id = u AND k.status IN ('valid', 'used')))
+    )::uuid[] AS ids
+), inserted AS (
+    INSERT INTO messages (conversation_id, sender_id, body, reply_to_id, client_id, mentions, mentions_everyone)
+    SELECT c.id, sqlc.arg('sender_id')::uuid, sqlc.arg('body')::text, sqlc.narg('reply_to_id')::uuid,
+        nullif(sqlc.arg('client_id')::text, ''), m.ids, sqlc.arg('mentions_everyone')::boolean
+    FROM convo c, checks, mentioned m
+    WHERE checks.reply_ok AND checks.everyone_ok
+    ON CONFLICT (sender_id, client_id) WHERE client_id IS NOT NULL DO NOTHING
+    RETURNING id, mentions
+), earlier AS (
+    SELECT m.id FROM messages m JOIN convo c ON c.id = m.conversation_id
+    WHERE m.sender_id = sqlc.arg('sender_id')::uuid AND m.client_id = nullif(sqlc.arg('client_id')::text, '')
+      AND NOT EXISTS (SELECT 1 FROM inserted)
+)
+-- No last_message_id here: on a chat's first message the conversation row
+-- is made by this same statement, and a statement can't update a row it
+-- inserted. Event chat lists read the newest message from the index.
+SELECT
+    EXISTS (SELECT 1 FROM access) AS allowed,
+    COALESCE((SELECT reply_ok FROM checks), false)::boolean AS reply_ok,
+    COALESCE((SELECT everyone_ok FROM checks), false)::boolean AS everyone_ok,
+    COALESCE((SELECT id::text FROM convo), '')::text AS conversation_id,
+    COALESCE((SELECT id::text FROM inserted), (SELECT id::text FROM earlier), '')::text AS message_id,
+    EXISTS (SELECT 1 FROM earlier) AS repeated,
+    COALESCE((SELECT mentions FROM inserted), '{}')::uuid[] AS mentioned_ids,
+    COALESCE((SELECT e.name FROM events e WHERE e.id = sqlc.arg('event_id')::uuid), '')::text AS event_name;
+
+-- name: EventChatAudience :many
+-- Everyone who can read an event's chat, but one person: for "everyone"
+-- mentions. Capped, so one message can't fan out without end.
+SELECT DISTINCT u.id FROM users u
+WHERE u.deleted_at IS NULL AND u.id <> sqlc.arg('except_id')::uuid AND (
+    u.id = (SELECT e.organizer_id FROM events e WHERE e.id = sqlc.arg('event_id')::uuid)
+    OR u.id IN (SELECT s.user_id FROM event_staff s WHERE s.event_id = sqlc.arg('event_id')::uuid)
+    OR u.id IN (SELECT k.holder_id FROM tickets k WHERE k.event_id = sqlc.arg('event_id')::uuid AND k.status IN ('valid', 'used')))
+LIMIT 2000;
+
+-- name: EventMentionCandidates :many
+-- People in an event's chat whose name or handle matches, for the @ picker.
+-- Never the person asking, and nobody across a block.
+SELECT u.id, u.full_name, u.handle, u.avatar_url FROM users u
+WHERE u.deleted_at IS NULL AND u.id <> sqlc.arg('viewer_id')::uuid
+  AND (u.id = (SELECT e.organizer_id FROM events e WHERE e.id = sqlc.arg('event_id')::uuid)
+       OR u.id IN (SELECT s.user_id FROM event_staff s WHERE s.event_id = sqlc.arg('event_id')::uuid)
+       OR u.id IN (SELECT k.holder_id FROM tickets k WHERE k.event_id = sqlc.arg('event_id')::uuid AND k.status IN ('valid', 'used')))
+  AND (sqlc.arg('search')::text = '' OR u.full_name ILIKE '%' || sqlc.arg('search')::text || '%' OR u.handle ILIKE sqlc.arg('search')::text || '%')
+  AND NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = u.id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)
+         OR (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = u.id))
+ORDER BY u.full_name, u.id
+LIMIT 8;
+
+-- name: MyEventChats :many
+-- Events whose chat someone can open, most recent message first (events
+-- with no messages yet after, soonest first), for the chats screen. Past
+-- events drop off a week after they end.
+SELECT e.id AS event_id, e.name, e.image_url, e.starts_at, e.ends_at, c.id AS conversation_id,
+    lm.id AS last_message_id, COALESCE(left(lm.body, 120), '')::text AS last_body,
+    lm.sender_id AS last_sender_id, lm.created_at AS last_at, lm.deleted_at AS last_deleted_at,
+    ls.full_name AS last_sender_name
+FROM events e
+LEFT JOIN conversations c ON c.event_id = e.id
+-- The newest message, found through the conversation's index.
+LEFT JOIN messages lm ON lm.id = (
+    SELECT m.id FROM messages m WHERE m.conversation_id = c.id ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+LEFT JOIN users ls ON ls.id = lm.sender_id
+WHERE e.id IN (
+        SELECT ev.id FROM events ev WHERE ev.organizer_id = sqlc.arg('viewer_id')::uuid
+        UNION SELECT s.event_id FROM event_staff s WHERE s.user_id = sqlc.arg('viewer_id')::uuid
+        UNION SELECT k.event_id FROM tickets k WHERE k.holder_id = sqlc.arg('viewer_id')::uuid AND k.status IN ('valid', 'used'))
+  AND (e.status <> 'draft' OR e.organizer_id = sqlc.arg('viewer_id')::uuid)
+  AND COALESCE(e.series_ends_at, e.ends_at) > now() - interval '7 days'
+ORDER BY lm.created_at DESC NULLS LAST, e.starts_at, e.id
+LIMIT 50;

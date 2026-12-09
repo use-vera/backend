@@ -1881,6 +1881,89 @@ paths:
       responses:
         "200": { description: "message" }
 
+  /v2/me/event-chats:
+    get:
+      summary: Event chats I can open
+      description: >
+        Events I host, run the door for, or hold a valid or used ticket for (until a week after they end), with each chat's newest message; busiest first, then events with no messages yet, soonest first. Up to 50.
+      responses:
+        "200": { description: "items (event, imageUrl, startsAt, endsAt, conversationId, lastMessage with senderName)" }
+
+  /v2/events/{eventId}/chat:
+    get:
+      summary: An event's chat, or an older page of it
+      description: >
+        Open to the host, the door staff, and anyone holding a valid or used ticket (a draft's chat to its host only); for anyone else it doesn't exist. Messages newest first, with mentions. Follow live messages on the socket topic "event:<id>" (chat.message.created, chat.message.updated, chat.message.deleted). Edit and unsend with the conversation endpoints' rules, at the paths below.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 60, default: 30 } }
+      responses:
+        "200": { description: "event (id, name), conversationId (null until the first message), canMentionEveryone (host), messages, nextCursor" }
+        "404": { description: "EVENT_CHAT_NOT_FOUND" }
+
+  /v2/events/{eventId}/chat/mentions:
+    get:
+      summary: People to @mention in an event's chat
+      description: Up to 8 people in the chat whose name or handle matches q, never yourself or anyone across a block.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: q, in: query, schema: { type: string, maxLength: 60 } }
+      responses:
+        "200": { description: "items (id, fullName, handle, avatarUrl), canMentionEveryone" }
+
+  /v2/events/{eventId}/chat/messages:
+    post:
+      summary: Send to an event's chat
+      description: >
+        Text up to 2,000 characters, optionally replying to a message in this chat. Event cards aren't allowed here. mentions lists people by id (up to 50); only people who can read the chat are kept, and they're told in their inbox (with a push unless they turned event chat off). mentionsEveryone tells the whole chat (up to 2,000 people); only the host may use it, 5 times an hour. clientId works as for conversations. 60 a minute.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 2000 }
+                replyToId: { type: string, format: uuid }
+                clientId: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+                mentions: { type: array, maxItems: 50, items: { type: string, format: uuid } }
+                mentionsEveryone: { type: boolean }
+      responses:
+        "201": { description: "message" }
+        "200": { description: "message (a retry of one already sent)" }
+        "403": { description: "MENTION_NOT_ALLOWED" }
+        "404": { description: "EVENT_CHAT_NOT_FOUND" }
+        "429": { description: "Too many messages, or too many mentions of everyone" }
+
+  /v2/events/{eventId}/chat/messages/{messageId}:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: messageId, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      summary: Edit your own message in an event's chat
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [body]
+              properties:
+                body: { type: string, minLength: 1, maxLength: 2000 }
+      responses:
+        "200": { description: "message" }
+        "404": { description: "MESSAGE_NOT_FOUND, or EVENT_CHAT_NOT_FOUND once you can't read the chat" }
+    delete:
+      summary: Unsend your own message in an event's chat
+      responses:
+        "200": { description: "message" }
+
 components:
   securitySchemes:
     bearer:

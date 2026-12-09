@@ -5,7 +5,9 @@ package messaging
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -87,6 +89,13 @@ type ReplyPreview struct {
 	Deleted    bool    `json:"deleted"`
 }
 
+// Mention is someone a message called out.
+type Mention struct {
+	ID       string  `json:"id"`
+	FullName string  `json:"fullName"`
+	Handle   *string `json:"handle"`
+}
+
 type Message struct {
 	ID             string        `json:"id"`
 	ConversationID string        `json:"conversationId"`
@@ -98,6 +107,10 @@ type Message struct {
 	CreatedAt      time.Time     `json:"createdAt"`
 	EditedAt       *time.Time    `json:"editedAt"`
 	Deleted        bool          `json:"deleted"`
+	// In event chats: who was called out, and whether the host called
+	// out everyone.
+	Mentions         []Mention `json:"mentions"`
+	MentionsEveryone bool      `json:"mentionsEveryone"`
 }
 
 type LastMessage struct {
@@ -132,11 +145,15 @@ func person(id, fullName, handle, avatarURL *string) *Person {
 	return p
 }
 
-func messageFrom(row messagingdb.MessagesPageRow) Message {
+func messageFrom(row messagingdb.MessagesPageRow) (Message, error) {
 	m := Message{
 		ID: row.ID, ConversationID: row.ConversationID, Body: row.Body, ClientID: row.ClientID,
 		CreatedAt: row.CreatedAt, EditedAt: row.EditedAt, Deleted: row.DeletedAt != nil,
-		Sender: person(row.SenderID, row.SenderFullName, row.SenderHandle, row.SenderAvatarUrl),
+		Sender:           person(row.SenderID, row.SenderFullName, row.SenderHandle, row.SenderAvatarUrl),
+		MentionsEveryone: row.MentionsEveryone, Mentions: []Mention{},
+	}
+	if err := json.Unmarshal(row.Mentioned, &m.Mentions); err != nil {
+		return Message{}, fmt.Errorf("messaging: reading mentions of %s: %w", row.ID, err)
 	}
 	if row.EventID != nil && row.EventName != nil && row.EventStartsAt != nil {
 		m.Event = &EventCard{ID: *row.EventID, Name: *row.EventName, StartsAt: *row.EventStartsAt}
@@ -150,7 +167,20 @@ func messageFrom(row messagingdb.MessagesPageRow) Message {
 			m.ReplyTo.Body = ""
 		}
 	}
-	return m
+	return m, nil
+}
+
+// messages turns a page of rows into messages.
+func messages(rows []messagingdb.MessagesPageRow) ([]Message, error) {
+	out := make([]Message, 0, len(rows))
+	for _, row := range rows {
+		m, err := messageFrom(row)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, nil
 }
 
 func preview(text string) string {
@@ -286,16 +316,11 @@ func (s *Service) Thread(ctx context.Context, viewer auth.Principal, conversatio
 			ID: header.ID, Kind: header.Kind, Title: header.Title, UnreadCount: header.UnreadCount, Muted: header.Muted, UpdatedAt: header.CreatedAt,
 			With: person(header.OtherID, header.OtherFullName, header.OtherHandle, header.OtherAvatarUrl),
 		},
-		CanSend: !header.Closed, LastReadAt: header.LastReadAt, Messages: make([]Message, 0, len(rows)),
+		CanSend: !header.Closed, LastReadAt: header.LastReadAt,
 	}
-	if len(rows) > int(limit) {
-		rows = rows[:limit]
-		last := rows[len(rows)-1]
-		next := cursor.Encode(last.CreatedAt, last.ID)
-		thread.NextCursor = &next
-	}
-	for _, row := range rows {
-		thread.Messages = append(thread.Messages, messageFrom(row))
+	rows, thread.NextCursor = pageOf(rows, limit)
+	if thread.Messages, err = messages(rows); err != nil {
+		return Thread{}, err
 	}
 	return thread, nil
 }
@@ -380,7 +405,9 @@ func (s *Service) Send(ctx context.Context, sender auth.Principal, conversationI
 	if len(rows) != 1 {
 		return Message{}, false, errors.New("messaging: the message just sent can't be read back")
 	}
-	message = messageFrom(rows[0])
+	if message, err = messageFrom(rows[0]); err != nil {
+		return Message{}, false, err
+	}
 	if result.Repeated {
 		return message, true, tx.Commit(ctx)
 	}
@@ -439,7 +466,7 @@ func (s *Service) Edit(ctx context.Context, sender auth.Principal, conversationI
 	if body == "" {
 		return Message{}, apierr.BadRequest("VALIDATION_FAILED", "A message can't be edited to nothing. Unsend it instead.").WithDetails(map[string]string{"field": "body"})
 	}
-	return s.change(ctx, conversationID, func(queries *messagingdb.Queries) error {
+	return s.change(ctx, conversationID, ConversationTopic(conversationID), func(queries *messagingdb.Queries) error {
 		_, err := queries.EditMessage(ctx, messagingdb.EditMessageParams{MessageID: messageID, ConversationID: conversationID, SenderID: sender.UserID, Body: body})
 		return err
 	}, messageID, "message.updated")
@@ -448,13 +475,13 @@ func (s *Service) Edit(ctx context.Context, sender auth.Principal, conversationI
 // Unsend clears your own message for everyone. It stays as a marker that
 // something was said.
 func (s *Service) Unsend(ctx context.Context, sender auth.Principal, conversationID, messageID string) (Message, error) {
-	return s.change(ctx, conversationID, func(queries *messagingdb.Queries) error {
+	return s.change(ctx, conversationID, ConversationTopic(conversationID), func(queries *messagingdb.Queries) error {
 		_, err := queries.UnsendMessage(ctx, messagingdb.UnsendMessageParams{MessageID: messageID, ConversationID: conversationID, SenderID: sender.UserID})
 		return err
 	}, messageID, "message.deleted")
 }
 
-func (s *Service) change(ctx context.Context, conversationID string, apply func(*messagingdb.Queries) error, messageID, eventType string) (Message, error) {
+func (s *Service) change(ctx context.Context, conversationID, topic string, apply func(*messagingdb.Queries) error, messageID, eventType string) (Message, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return Message{}, err
@@ -473,8 +500,11 @@ func (s *Service) change(ctx context.Context, conversationID string, apply func(
 	if len(rows) != 1 {
 		return Message{}, errMessageNotFound
 	}
-	message := messageFrom(rows[0])
-	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: ConversationTopic(conversationID), Type: eventType, Data: message}); err != nil {
+	message, err := messageFrom(rows[0])
+	if err != nil {
+		return Message{}, err
+	}
+	if err := s.publisher.Publish(ctx, tx, realtime.Event{Topic: topic, Type: eventType, Data: message}); err != nil {
 		return Message{}, err
 	}
 	return message, tx.Commit(ctx)
@@ -514,4 +544,16 @@ func (s *Service) Mute(ctx context.Context, viewer auth.Principal, conversationI
 		return errConversationNotFound
 	}
 	return nil
+}
+
+// pageOf trims a page fetched with one extra row and gives the cursor for
+// the next one.
+func pageOf(rows []messagingdb.MessagesPageRow, limit int32) ([]messagingdb.MessagesPageRow, *string) {
+	if len(rows) <= int(limit) {
+		return rows, nil
+	}
+	rows = rows[:limit]
+	last := rows[len(rows)-1]
+	next := cursor.Encode(last.CreatedAt, last.ID)
+	return rows, &next
 }

@@ -132,6 +132,7 @@ func run() error {
 	messagingService := messaging.NewService(pool, notifyService, publisher)
 	messagingHandlers := messaging.NewHandlers(messagingService, tokens, revocations, limiter)
 	hub.Authorize("conversation", messagingService.MayFollow)
+	hub.Authorize("event", messagingService.MayFollowEvent)
 	go hub.Run(ctx)
 	realtimeHandlers := realtime.NewHandlers(ctx, hub, pool, cache, tokens, revocations, limiter, cfg.CORSOrigins)
 
