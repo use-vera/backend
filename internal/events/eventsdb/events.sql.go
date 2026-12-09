@@ -56,47 +56,13 @@ func (q *Queries) AddStaff(ctx context.Context, arg AddStaffParams) (AddStaffRow
 	return i, err
 }
 
-const cancelDate = `-- name: CancelDate :one
-WITH target AS (
-    SELECT d.id FROM event_occurrences d
-    WHERE d.id = $1 AND d.event_id = $2 AND d.status = 'scheduled'
-), sales AS (
-    SELECT EXISTS (SELECT 1 FROM tier_sales ts JOIN target ON ts.occurrence_id = target.id WHERE ts.sold > 0) AS sold_any
-), cancelled AS (
-    UPDATE event_occurrences d SET status = 'cancelled', cancelled_at = now()
-    FROM target WHERE d.id = target.id AND NOT (SELECT sold_any FROM sales)
-    RETURNING d.id
-)
-SELECT EXISTS (SELECT 1 FROM target) AS found, (SELECT sold_any FROM sales) AS has_sales, EXISTS (SELECT 1 FROM cancelled) AS cancelled
-`
-
-type CancelDateParams struct {
-	DateID  string
-	EventID string
-}
-
-type CancelDateRow struct {
-	Found     bool
-	HasSales  bool
-	Cancelled bool
-}
-
-// Calls off one date of a series. A date people hold tickets for needs its
-// refunds first (door milestone), so it is refused here.
-func (q *Queries) CancelDate(ctx context.Context, arg CancelDateParams) (CancelDateRow, error) {
-	row := q.db.QueryRow(ctx, cancelDate, arg.DateID, arg.EventID)
-	var i CancelDateRow
-	err := row.Scan(&i.Found, &i.HasSales, &i.Cancelled)
-	return i, err
-}
-
 const createEvent = `-- name: CreateEvent :one
 INSERT INTO events (
     organizer_id, venue_id, status, name, description, image_url, address, city, country,
     latitude, longitude, geofence_radius_m, starts_at, ends_at, timezone,
     recurrence, recurrence_interval, recurrence_days, recurrence_day_of_month, recurrence_week_of_month,
     recurrence_weekday, recurrence_until, occurrences_through, series_ends_at,
-    is_paid, price_from_kobo, capacity, platform_fee_bps, fee_mode, published_at
+    is_paid, price_from_kobo, capacity, platform_fee_bps, fee_mode, door_opens_minutes, published_at
 ) VALUES (
     $1, $2, $3, $4, $5,
     $6, $7, $8, $9,
@@ -105,7 +71,7 @@ INSERT INTO events (
     $19, $20, $21,
     $22, $23, $24,
     $25, $26, $27,
-    $28, $29,
+    $28, $29, $30,
     CASE WHEN $3::text = 'published' THEN now() END
 )
 RETURNING id
@@ -141,6 +107,7 @@ type CreateEventParams struct {
 	Capacity              int32
 	PlatformFeeBps        int32
 	FeeMode               string
+	DoorOpensMinutes      int32
 }
 
 func (q *Queries) CreateEvent(ctx context.Context, arg CreateEventParams) (string, error) {
@@ -174,6 +141,7 @@ func (q *Queries) CreateEvent(ctx context.Context, arg CreateEventParams) (strin
 		arg.Capacity,
 		arg.PlatformFeeBps,
 		arg.FeeMode,
+		arg.DoorOpensMinutes,
 	)
 	var id string
 	err := row.Scan(&id)
@@ -182,8 +150,7 @@ func (q *Queries) CreateEvent(ctx context.Context, arg CreateEventParams) (strin
 
 const deleteEvent = `-- name: DeleteEvent :execrows
 DELETE FROM events e
-WHERE e.id = $1 AND NOT EXISTS (
-    SELECT 1 FROM tier_sales ts JOIN ticket_tiers t ON t.id = ts.tier_id WHERE t.event_id = e.id AND ts.sold > 0)
+WHERE e.id = $1 AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.event_id = e.id)
 `
 
 // Only while nobody holds a ticket; after that an event is cancelled, with refunds.
@@ -195,18 +162,37 @@ func (q *Queries) DeleteEvent(ctx context.Context, id string) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
+const deleteRating = `-- name: DeleteRating :execrows
+DELETE FROM event_ratings WHERE event_id = $1 AND user_id = $2
+`
+
+type DeleteRatingParams struct {
+	EventID string
+	UserID  string
+}
+
+func (q *Queries) DeleteRating(ctx context.Context, arg DeleteRatingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteRating, arg.EventID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const eventAccess = `-- name: EventAccess :one
 SELECT e.organizer_id, e.status, e.starts_at, e.ends_at, e.timezone, e.is_paid, e.latitude, e.longitude,
     e.recurrence, e.recurrence_interval, e.recurrence_days, e.recurrence_day_of_month, e.recurrence_week_of_month,
     e.recurrence_weekday, e.recurrence_until, e.series_ends_at, v.name AS venue_name,
     EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = $1::uuid) AS is_staff,
-    EXISTS (SELECT 1 FROM tier_sales ts JOIN ticket_tiers t ON t.id = ts.tier_id WHERE t.event_id = e.id AND ts.sold > 0) AS has_sales,
+    -- Any order at all, even an abandoned one, ties the event to its tiers and dates.
+    EXISTS (SELECT 1 FROM orders o WHERE o.event_id = e.id) AS has_sales,
     EXISTS (SELECT 1 FROM ticket_tiers t WHERE t.event_id = e.id) AS has_tiers,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('id', t.id,
-        'sold', COALESCE((SELECT max(ts.sold) FROM tier_sales ts WHERE ts.tier_id = t.id), 0)))
+        'sold', COALESCE((SELECT max(ts.sold + ts.held) FROM tier_sales ts WHERE ts.tier_id = t.id), 0),
+        'ordered', EXISTS (SELECT 1 FROM orders o WHERE o.tier_id = t.id)))
         FROM ticket_tiers t WHERE t.event_id = e.id), '[]')::jsonb AS tiers,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('id', d.id, 'startsAt', d.starts_at, 'endsAt', d.ends_at, 'status', d.status,
-        'hasSales', EXISTS (SELECT 1 FROM tier_sales ts WHERE ts.occurrence_id = d.id AND ts.sold > 0)) ORDER BY d.starts_at)
+        'hasSales', EXISTS (SELECT 1 FROM orders o WHERE o.date_id = d.id)) ORDER BY d.starts_at)
         FROM event_occurrences d WHERE d.event_id = e.id), '[]')::jsonb AS dates
 FROM events e LEFT JOIN venues v ON v.id = e.venue_id
 WHERE e.id = $2
@@ -350,7 +336,7 @@ WITH chosen AS (
 )
 SELECT
     e.id, e.organizer_id, e.status, e.name, e.description, e.image_url, e.address, e.city, e.country,
-    e.latitude, e.longitude, e.geofence_radius_m, e.starts_at, e.ends_at, e.timezone, e.currency,
+    e.latitude, e.longitude, e.geofence_radius_m, e.starts_at, e.ends_at, e.timezone, e.currency, e.door_opens_minutes,
     e.recurrence, e.recurrence_interval, e.recurrence_days, e.recurrence_day_of_month, e.recurrence_week_of_month,
     e.recurrence_weekday, e.recurrence_until, e.series_ends_at,
     e.is_paid, e.price_from_kobo, e.capacity, e.fee_mode, e.platform_fee_bps, e.published_at,
@@ -366,7 +352,7 @@ SELECT
     COALESCE((
         SELECT jsonb_agg(jsonb_build_object(
             'id', t.id, 'name', t.name, 'description', t.description, 'priceKobo', t.price_kobo,
-            'quantity', t.quantity, 'sold', COALESCE(ts.sold, 0),
+            'quantity', t.quantity, 'sold', COALESCE(ts.sold, 0), 'held', COALESCE(ts.held, 0),
             'availableFrom', t.available_from, 'availableUntil', t.available_until)
             ORDER BY t.sort_order, t.created_at)
         FROM ticket_tiers t
@@ -376,7 +362,36 @@ SELECT
         SELECT jsonb_agg(jsonb_build_object('slug', c.slug, 'name', c.name, 'iconKey', c.icon_key) ORDER BY c.sort_order)
         FROM event_categories ec JOIN categories c ON c.id = ec.category_id WHERE ec.event_id = e.id), '[]')::jsonb AS categories,
     EXISTS (SELECT 1 FROM saved_events s WHERE s.event_id = e.id AND s.user_id = $1::uuid) AS saved,
-    EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = $1::uuid) AS is_staff
+    EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = $1::uuid) AS is_staff,
+    e.rating_count, e.rating_total,
+    (SELECT jsonb_build_object('rating', r.rating, 'review', r.review, 'updatedAt', r.updated_at)
+        FROM event_ratings r WHERE r.event_id = e.id AND r.user_id = $1::uuid)::jsonb AS my_rating,
+    COALESCE((
+        SELECT jsonb_agg(x.item ORDER BY x.updated_at DESC)
+        FROM (SELECT r.updated_at, jsonb_build_object('rating', r.rating, 'review', r.review, 'updatedAt', r.updated_at,
+                'person', jsonb_build_object('id', u.id, 'fullName', u.full_name, 'handle', u.handle, 'avatarUrl', u.avatar_url)) AS item
+              FROM event_ratings r JOIN users u ON u.id = r.user_id
+              WHERE r.event_id = e.id AND r.review <> '' AND u.deleted_at IS NULL
+              ORDER BY r.updated_at DESC LIMIT 3) x), '[]')::jsonb AS recent_reviews,
+    (SELECT jsonb_build_object('enabled', rm.enabled, 'offsetsMinutes', rm.offsets_minutes)
+        FROM event_reminders rm WHERE rm.event_id = e.id AND rm.user_id = $1::uuid)::jsonb AS reminder,
+    (SELECT count(*) FROM tickets k WHERE k.holder_id = $1::uuid AND k.date_id = (SELECT c.id FROM chosen c)
+        AND k.status IN ('valid', 'used'))::integer AS my_ticket_count,
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('id', a.id, 'name', a.name, 'description', a.description, 'priceKobo', a.price_kobo,
+            'redemption', a.redemption, 'location', a.location, 'maxPerTicket', a.max_per_ticket,
+            'variants', (SELECT jsonb_agg(jsonb_build_object('id', v.id, 'name', v.name,
+                'remaining', greatest(v.stock - COALESCE(s.sold, 0) - COALESCE(s.held, 0), 0)) ORDER BY v.sort_order)
+                FROM add_on_variants v LEFT JOIN add_on_sales s ON s.variant_id = v.id AND s.date_id = (SELECT c.id FROM chosen c)
+                WHERE v.add_on_id = a.id)) ORDER BY a.sort_order)
+        FROM add_ons a WHERE a.event_id = e.id AND a.active), '[]')::jsonb AS add_ons,
+    -- Only codes the organizer chose to show everyone.
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('code', p.code, 'discountType', p.discount_type, 'discountValue', p.discount_value,
+            'appliesTo', p.applies_to, 'endsAt', p.ends_at))
+        FROM promo_codes p WHERE p.event_id = e.id AND p.is_public AND p.active
+            AND (p.ends_at IS NULL OR p.ends_at > now()) AND (p.max_uses = 0 OR p.uses < p.max_uses)), '[]')::jsonb AS public_promos,
+    EXISTS (SELECT 1 FROM waitlist_entries w WHERE w.date_id = (SELECT c.id FROM chosen c) AND w.user_id = $1::uuid) AS on_waitlist
 FROM events e
 JOIN users o ON o.id = e.organizer_id
 LEFT JOIN venues v ON v.id = e.venue_id
@@ -406,6 +421,7 @@ type GetEventPageRow struct {
 	EndsAt                time.Time
 	Timezone              string
 	Currency              string
+	DoorOpensMinutes      int32
 	Recurrence            string
 	RecurrenceInterval    int16
 	RecurrenceDays        []int16
@@ -435,6 +451,15 @@ type GetEventPageRow struct {
 	Categories            []byte
 	Saved                 bool
 	IsStaff               bool
+	RatingCount           int32
+	RatingTotal           int32
+	MyRating              []byte
+	RecentReviews         []byte
+	Reminder              []byte
+	MyTicketCount         int32
+	AddOns                []byte
+	PublicPromos          []byte
+	OnWaitlist            bool
 }
 
 // Everything the event page shows, in one round trip. The page is about one
@@ -459,6 +484,7 @@ func (q *Queries) GetEventPage(ctx context.Context, arg GetEventPageParams) (Get
 		&i.EndsAt,
 		&i.Timezone,
 		&i.Currency,
+		&i.DoorOpensMinutes,
 		&i.Recurrence,
 		&i.RecurrenceInterval,
 		&i.RecurrenceDays,
@@ -488,6 +514,15 @@ func (q *Queries) GetEventPage(ctx context.Context, arg GetEventPageParams) (Get
 		&i.Categories,
 		&i.Saved,
 		&i.IsStaff,
+		&i.RatingCount,
+		&i.RatingTotal,
+		&i.MyRating,
+		&i.RecentReviews,
+		&i.Reminder,
+		&i.MyTicketCount,
+		&i.AddOns,
+		&i.PublicPromos,
+		&i.OnWaitlist,
 	)
 	return i, err
 }
@@ -646,6 +681,69 @@ func (q *Queries) ListHosting(ctx context.Context, arg ListHostingParams) ([]Lis
 	return items, nil
 }
 
+const listReviews = `-- name: ListReviews :many
+SELECT r.rating, r.review, r.updated_at, u.id AS user_id, u.full_name, u.handle, u.avatar_url
+FROM event_ratings r
+JOIN users u ON u.id = r.user_id
+JOIN events e ON e.id = r.event_id
+WHERE r.event_id = $1 AND e.status <> 'draft' AND u.deleted_at IS NULL
+  AND ($2::timestamptz IS NULL
+       OR (r.updated_at, r.user_id) < ($2::timestamptz, $3::uuid))
+ORDER BY r.updated_at DESC, r.user_id DESC
+LIMIT $4
+`
+
+type ListReviewsParams struct {
+	EventID  string
+	BeforeAt *time.Time
+	BeforeID *string
+	RowLimit int32
+}
+
+type ListReviewsRow struct {
+	Rating    int16
+	Review    string
+	UpdatedAt time.Time
+	UserID    string
+	FullName  string
+	Handle    *string
+	AvatarUrl string
+}
+
+// Everything people said, newest first, a page at a time.
+func (q *Queries) ListReviews(ctx context.Context, arg ListReviewsParams) ([]ListReviewsRow, error) {
+	rows, err := q.db.Query(ctx, listReviews,
+		arg.EventID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []ListReviewsRow
+	for rows.Next() {
+		var i ListReviewsRow
+		if err := rows.Scan(
+			&i.Rating,
+			&i.Review,
+			&i.UpdatedAt,
+			&i.UserID,
+			&i.FullName,
+			&i.Handle,
+			&i.AvatarUrl,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSaved = `-- name: ListSaved :many
 SELECT e.id, e.status, e.name, e.image_url, COALESCE(nx.starts_at, e.starts_at)::timestamptz AS starts_at,
     COALESCE(nx.ends_at, e.ends_at)::timestamptz AS ends_at, COALESCE(nx.id::text, '')::text AS date_id, e.recurrence, e.timezone, e.address, e.city,
@@ -789,19 +887,44 @@ func (q *Queries) PublishEvent(ctx context.Context, id string) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
-const refreshSeriesEnd = `-- name: RefreshSeriesEnd :exec
-UPDATE events e SET series_ends_at = COALESCE(
-    (SELECT max(d.ends_at) FROM event_occurrences d WHERE d.event_id = e.id AND d.status = 'scheduled'),
-    (SELECT max(d.ends_at) FROM event_occurrences d WHERE d.event_id = e.id),
-    e.series_ends_at)
-WHERE e.id = $1
+const rateEvent = `-- name: RateEvent :one
+INSERT INTO event_ratings (event_id, user_id, date_id, rating, review)
+SELECT e.id, $1::uuid, d.id, $2::smallint, $3::text
+FROM events e
+JOIN event_occurrences d ON d.event_id = e.id AND d.id = $4::uuid AND d.ends_at < now()
+WHERE e.id = $5::uuid AND e.status <> 'draft' AND e.organizer_id <> $1::uuid
+ON CONFLICT (event_id, user_id) DO UPDATE SET
+    rating = EXCLUDED.rating, review = EXCLUDED.review, date_id = EXCLUDED.date_id, updated_at = now()
+RETURNING rating, review, updated_at
 `
 
-// When the last date still on ends. With every date called off, the event
-// keeps its last end so it reads as over.
-func (q *Queries) RefreshSeriesEnd(ctx context.Context, id string) error {
-	_, err := q.db.Exec(ctx, refreshSeriesEnd, id)
-	return err
+type RateEventParams struct {
+	UserID  string
+	Rating  int16
+	Review  string
+	DateID  string
+	EventID string
+}
+
+type RateEventRow struct {
+	Rating    int16
+	Review    string
+	UpdatedAt time.Time
+}
+
+// Only for a date of this event that has ended, never by its organizer,
+// and never on a draft. Rating again replaces the earlier rating.
+func (q *Queries) RateEvent(ctx context.Context, arg RateEventParams) (RateEventRow, error) {
+	row := q.db.QueryRow(ctx, rateEvent,
+		arg.UserID,
+		arg.Rating,
+		arg.Review,
+		arg.DateID,
+		arg.EventID,
+	)
+	var i RateEventRow
+	err := row.Scan(&i.Rating, &i.Review, &i.UpdatedAt)
+	return i, err
 }
 
 const removeStaff = `-- name: RemoveStaff :execrows
@@ -924,6 +1047,39 @@ func (q *Queries) SeriesToExtend(ctx context.Context, horizon time.Time) ([]Seri
 	return items, nil
 }
 
+const setReminder = `-- name: SetReminder :one
+INSERT INTO event_reminders (event_id, user_id, enabled, offsets_minutes)
+SELECT e.id, $1::uuid, $2::boolean, $3::integer[]
+FROM events e WHERE e.id = $4::uuid AND e.status <> 'draft'
+ON CONFLICT (event_id, user_id) DO UPDATE SET
+    enabled = EXCLUDED.enabled, offsets_minutes = EXCLUDED.offsets_minutes, updated_at = now()
+RETURNING enabled, offsets_minutes
+`
+
+type SetReminderParams struct {
+	UserID         string
+	Enabled        bool
+	OffsetsMinutes []int32
+	EventID        string
+}
+
+type SetReminderRow struct {
+	Enabled        bool
+	OffsetsMinutes []int32
+}
+
+func (q *Queries) SetReminder(ctx context.Context, arg SetReminderParams) (SetReminderRow, error) {
+	row := q.db.QueryRow(ctx, setReminder,
+		arg.UserID,
+		arg.Enabled,
+		arg.OffsetsMinutes,
+		arg.EventID,
+	)
+	var i SetReminderRow
+	err := row.Scan(&i.Enabled, &i.OffsetsMinutes)
+	return i, err
+}
+
 const syncCategories = `-- name: SyncCategories :one
 WITH matched AS (
     SELECT c.id FROM categories c WHERE c.slug = ANY($1::text[]) AND c.is_active
@@ -964,6 +1120,7 @@ WITH tier_input AS (
     DELETE FROM ticket_tiers tt
     WHERE $5::boolean AND tt.event_id = $1::uuid
       AND tt.id NOT IN (SELECT i.id FROM tier_input i WHERE i.id IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.tier_id = tt.id)
 ), tiers_updated AS (
     UPDATE ticket_tiers tt SET
         name = i.name, description = i.description, price_kobo = i.price_kobo, quantity = i.quantity,
@@ -982,7 +1139,7 @@ WITH tier_input AS (
     DELETE FROM event_occurrences o
     WHERE $3::boolean AND o.event_id = $1::uuid
       AND o.id = ANY($7::uuid[])
-      AND NOT EXISTS (SELECT 1 FROM tier_sales ts WHERE ts.occurrence_id = o.id AND ts.sold > 0)
+      AND NOT EXISTS (SELECT 1 FROM orders od WHERE od.date_id = o.id)
 )
 INSERT INTO event_occurrences (event_id, starts_at, ends_at)
 SELECT $1::uuid, (j->>'starts_at')::timestamptz, (j->>'ends_at')::timestamptz
@@ -1062,23 +1219,32 @@ WITH changed AS (
         occurrences_through = CASE WHEN $12 THEN $23::timestamptz ELSE ev.occurrences_through END,
         series_ends_at    = CASE WHEN $12 THEN $24::timestamptz ELSE ev.series_ends_at END,
         fee_mode          = COALESCE($25, ev.fee_mode),
-        is_paid           = COALESCE($26, ev.is_paid),
-        price_from_kobo   = COALESCE($27, ev.price_from_kobo),
-        capacity          = COALESCE($28, ev.capacity),
+        door_opens_minutes = COALESCE($26, ev.door_opens_minutes),
+        is_paid           = COALESCE($27, ev.is_paid),
+        price_from_kobo   = COALESCE($28, ev.price_from_kobo),
+        capacity          = COALESCE($29, ev.capacity),
         updated_at        = now()
-    WHERE ev.id = $29 AND ev.status <> 'cancelled'
+    WHERE ev.id = $30 AND ev.status <> 'cancelled'
     RETURNING ev.id
 ), matched AS (
     SELECT c.id FROM categories c
-    WHERE $30::boolean AND c.slug = ANY($31::text[]) AND c.is_active
+    WHERE $31::boolean AND c.slug = ANY($32::text[]) AND c.is_active
 ), removed AS (
     DELETE FROM event_categories ec USING changed
-    WHERE $30::boolean AND ec.event_id = changed.id
+    WHERE $31::boolean AND ec.event_id = changed.id
       AND ec.category_id NOT IN (SELECT m.id FROM matched m)
 ), added AS (
     INSERT INTO event_categories (event_id, category_id)
     SELECT changed.id, m.id FROM changed, matched m
     ON CONFLICT DO NOTHING
+)
+, told AS (
+    -- Ticket holders hear about changes to a live event (the worker emails
+    -- them, a few edits in a row going out as one message).
+    INSERT INTO event_updates (event_id, kind, message, author_id)
+    SELECT c.id, 'changed', $33::text, $34::uuid
+    FROM changed c JOIN events ev ON ev.id = c.id
+    WHERE $33::text IS NOT NULL AND ev.status = 'published'
 )
 SELECT EXISTS (SELECT 1 FROM changed) AS updated, (SELECT count(*) FROM matched)::integer AS matched
 `
@@ -1109,12 +1275,15 @@ type UpdateEventParams struct {
 	OccurrencesThrough    *time.Time
 	SeriesEndsAt          time.Time
 	FeeMode               *string
+	DoorOpensMinutes      *int32
 	IsPaid                *bool
 	PriceFromKobo         *int64
 	Capacity              *int32
 	ID                    string
 	SetCategories         bool
 	Slugs                 []string
+	ChangeMessage         *string
+	AuthorID              *string
 }
 
 type UpdateEventRow struct {
@@ -1153,12 +1322,15 @@ func (q *Queries) UpdateEvent(ctx context.Context, arg UpdateEventParams) (Updat
 		arg.OccurrencesThrough,
 		arg.SeriesEndsAt,
 		arg.FeeMode,
+		arg.DoorOpensMinutes,
 		arg.IsPaid,
 		arg.PriceFromKobo,
 		arg.Capacity,
 		arg.ID,
 		arg.SetCategories,
 		arg.Slugs,
+		arg.ChangeMessage,
+		arg.AuthorID,
 	)
 	var i UpdateEventRow
 	err := row.Scan(&i.Updated, &i.Matched)

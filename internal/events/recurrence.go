@@ -8,11 +8,13 @@ import (
 // How far ahead an open-ended series has its dates stored. A daily job
 // moves the horizon forward, so a weekly event never runs out of dates.
 const (
-	seriesHorizon     = 365 * 24 * time.Hour
-	maxSeriesSpan     = 2 * 365 * 24 * time.Hour // the furthest "until" can be
-	maxOccurrences    = 400
-	checkInLateGrace  = 8 * time.Hour // the door stays open this long after a date ends
-	ticketEarlyAccess = 0             // and opens this long before it starts
+	seriesHorizon    = 365 * 24 * time.Hour
+	maxSeriesSpan    = 2 * 365 * 24 * time.Hour // the furthest "until" can be
+	maxOccurrences   = 400
+	checkInLateGrace = 8 * time.Hour // the door stays open this long after a date ends
+	// DefaultDoorOpens is how long before a date starts its door opens,
+	// unless the organizer sets otherwise.
+	DefaultDoorOpens = 2 * time.Hour
 )
 
 // Rule is how an event repeats. All of it is read in the event's own time
@@ -34,11 +36,12 @@ type Window struct {
 	EndsAt   time.Time
 }
 
-// TicketValidity is when a ticket for a date works at the door: from the
-// date's start until a while after it ends. After that the ticket has
-// expired; it can't be used on another date of the same series.
-func TicketValidity(date Window) (validFrom, validUntil time.Time) {
-	return date.StartsAt.Add(-ticketEarlyAccess), date.EndsAt.Add(checkInLateGrace)
+// TicketValidity is when a ticket for a date works at the door: from when
+// the door opens (doorOpens before the start, set per event) until a while
+// after it ends. Outside that, the ticket is refused at the door; after it,
+// the ticket has expired and can't be used on another date of the series.
+func TicketValidity(date Window, doorOpens time.Duration) (validFrom, validUntil time.Time) {
+	return date.StartsAt.Add(-doorOpens), date.EndsAt.Add(checkInLateGrace)
 }
 
 // localDate is a calendar day in the event's zone.
@@ -160,3 +163,9 @@ func Dates(first, last time.Time, rule Rule, zone *time.Location, horizon time.T
 	}
 	return dates
 }
+
+// DoorStaysOpen is how long after a date ends its door stays open.
+func DoorStaysOpen() time.Duration { return checkInLateGrace }
+
+// Minutes turns a stored door-opening time into a duration.
+func Minutes(m int32) time.Duration { return time.Duration(m) * time.Minute }

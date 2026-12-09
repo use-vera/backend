@@ -287,7 +287,7 @@ func TestProfileUpdatesAreValidatedAndScoped(t *testing.T) {
 func TestSignInIsRateLimitedPerCaller(t *testing.T) {
 	a := testapp.New(t)
 	var last testapp.Response
-	for i := 0; i < 31; i++ {
+	for i := 0; i < 301; i++ {
 		last = a.Call("POST", "/auth/code/verify", "", map[string]any{"email": testapp.NewEmail(), "code": "123456"})
 	}
 	last.Expect(t, 429, "RATE_LIMITED")

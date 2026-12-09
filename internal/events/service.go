@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -33,6 +34,7 @@ type Service struct {
 	pool           *pgxpool.Pool
 	queries        *eventsdb.Queries
 	platformFeeBps int32
+	attendance     Attendance
 	now            func() time.Time
 }
 
@@ -40,6 +42,7 @@ func NewService(pool *pgxpool.Pool, platformFeeBps int) *Service {
 	return &Service{
 		pool: pool, queries: eventsdb.New(pool),
 		platformFeeBps: int32(platformFeeBps), // #nosec G115 -- config bounds it to 0..3000
+		attendance:     noAttendance,
 		now:            time.Now,
 	}
 }
@@ -190,6 +193,7 @@ func (s *Service) Create(ctx context.Context, organizer auth.Principal, raw Even
 		RecurrenceUntil: rule.until, OccurrencesThrough: through, SeriesEndsAt: seriesEnds,
 		IsPaid: totals.isPaid, PriceFromKobo: totals.priceFrom, Capacity: totals.capacity,
 		PlatformFeeBps: s.platformFeeBps, FeeMode: valueOr(in.FeeMode, "absorbed"),
+		DoorOpensMinutes: valueOr(in.DoorOpensMinutes, int32(DefaultDoorOpens/time.Minute)),
 	})
 	if err != nil {
 		return "", err
@@ -299,6 +303,7 @@ func (s *Service) Update(ctx context.Context, organizer auth.Principal, eventID 
 	params := eventsdb.UpdateEventParams{
 		ID: eventID, Name: in.Name, Description: in.Description, ImageUrl: in.ImageURL, Address: in.Address, City: in.City,
 		Latitude: in.Latitude, Longitude: in.Longitude, GeofenceRadiusM: in.GeofenceRadiusM, FeeMode: in.FeeMode,
+		DoorOpensMinutes: in.DoorOpensMinutes,
 	}
 	parts := eventsdb.SyncPartsParams{EventID: eventID, Tiers: []byte("[]"), MovedDates: []byte("[]"), AddedDates: []byte("[]"), DroppedDates: []string{}}
 
@@ -348,6 +353,7 @@ func (s *Service) Update(ctx context.Context, organizer auth.Principal, eventID 
 		params.SetCategories, params.Slugs = true, *in.Categories
 	}
 
+	params.ChangeMessage, params.AuthorID = changeMessage(in), &organizer.UserID
 	result, err := queries.UpdateEvent(ctx, params)
 	if err != nil {
 		return err
@@ -417,7 +423,9 @@ func (s *Service) replan(current eventsdb.EventAccessRow, in EventInput, params 
 
 type soldTier struct {
 	ID   string `json:"id"`
-	Sold int32  `json:"sold"`
+	Sold int32  `json:"sold"` // most taken on any one date, sold or held
+	// Ordered is true once anyone has started buying it: it can't be removed.
+	Ordered bool `json:"ordered"`
 }
 
 func checkTierEdit(existing []soldTier, next []TierInput) error {
@@ -431,7 +439,7 @@ func checkTierEdit(existing []soldTier, next []TierInput) error {
 	for _, tier := range existing {
 		known[tier.ID] = true
 		replacement, stays := kept[tier.ID]
-		if tier.Sold > 0 && !stays {
+		if (tier.Sold > 0 || tier.Ordered) && !stays {
 			return apierr.Conflict("TIER_HAS_SALES", "A ticket type that has sold tickets can't be removed.")
 		}
 		if stays && replacement.Quantity < tier.Sold {
@@ -489,7 +497,7 @@ func (s *Service) Delete(ctx context.Context, organizer auth.Principal, eventID 
 		return err
 	}
 	if current.HasSales {
-		return apierr.Conflict("TICKETS_SOLD", "People hold tickets for this event. Cancel it instead, so they're refunded.")
+		return apierr.Conflict("TICKETS_SOLD", "People have bought, or started buying, tickets for this event. Cancel it instead, so they're refunded.")
 	}
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -743,45 +751,6 @@ func nonEmpty(value string) *string {
 
 // ---- dates ----
 
-// CancelDate calls off one date of an event. Nobody can hold a ticket for
-// it yet: with tickets sold, calling a date off means refunds, which arrive
-// with the door milestone.
-func (s *Service) CancelDate(ctx context.Context, organizer auth.Principal, eventID, dateID string) error {
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback(ctx)
-	queries := s.queries.WithTx(tx)
-	current, err := s.manage(ctx, queries, eventID, organizer.UserID)
-	if err != nil {
-		return err
-	}
-	if current.Status == "cancelled" {
-		return errCancelled
-	}
-	result, err := queries.CancelDate(ctx, eventsdb.CancelDateParams{EventID: eventID, DateID: dateID})
-	if err != nil {
-		return err
-	}
-	switch {
-	case !result.Found:
-		return errDateNotFound
-	case result.HasSales:
-		return apierr.Conflict("DATE_HAS_SALES", "People hold tickets for this date. Calling it off with refunds isn't available yet.")
-	}
-	if err := queries.RefreshSeriesEnd(ctx, eventID); err != nil {
-		return err
-	}
-	if err := audit.Record(ctx, tx, audit.Event{
-		ActorID: organizer.UserID, Action: "event.date_cancelled", SubjectType: "event", SubjectID: eventID,
-		Metadata: map[string]any{"dateId": dateID},
-	}); err != nil {
-		return err
-	}
-	return tx.Commit(ctx)
-}
-
 // ExtendSeries stores the next stretch of dates for open-ended series, so a
 // weekly event always has a year of dates ahead. The worker runs it daily.
 func (s *Service) ExtendSeries(ctx context.Context) (int, error) {
@@ -820,4 +789,31 @@ func valueOr[T any](value *T, fallback T) T {
 		return fallback
 	}
 	return *value
+}
+
+// changeMessage tells ticket holders, in plain words, what an edit changed.
+func changeMessage(in EventInput) *string {
+	var changes []string
+	add := func(changed bool, what string) {
+		if changed {
+			changes = append(changes, what)
+		}
+	}
+	add(in.Name != nil, "the name")
+	add(in.StartsAt != nil || in.EndsAt != nil || in.Timezone != nil, "the time")
+	add(in.DoorOpensMinutes != nil, "when doors open")
+	add(in.Recurrence != nil, "which dates it runs on")
+	add(in.Address != nil || in.Latitude != nil || in.VenueName != nil || in.City != nil, "where it is")
+	add(in.Description != nil, "the details")
+	add(in.ImageURL != nil, "the poster")
+	add(in.Tiers != nil, "the tickets on sale")
+	if len(changes) == 0 {
+		return nil
+	}
+	list := changes[0]
+	if len(changes) > 1 {
+		list = strings.Join(changes[:len(changes)-1], ", ") + " and " + changes[len(changes)-1]
+	}
+	message := "The organizer changed " + list + ". Open the event in Vera to see the latest."
+	return &message
 }

@@ -25,7 +25,13 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
     ARRAY(SELECT c.slug FROM event_categories ec JOIN categories c ON c.id = ec.category_id WHERE ec.event_id = e.id)::text[] AS categories,
     EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = sqlc.arg('viewer_id')::uuid AND f.following_id = e.organizer_id) AS host_followed,
     EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.arg('viewer_id')::uuid AND s.event_id = e.id) AS saved,
-    (SELECT count(*) FROM saved_events s WHERE s.event_id = e.id AND s.created_at > now() - interval '7 days')::integer AS saves_this_week
+    (SELECT count(*) FROM saved_events s WHERE s.event_id = e.id AND s.created_at > now() - interval '7 days')::integer AS saves_this_week,
+    -- People the viewer follows who hold a ticket for this date and share
+    -- where they go with followers.
+    ARRAY(SELECT DISTINCT fu.full_name FROM tickets k
+          JOIN follows f ON f.following_id = k.holder_id AND f.follower_id = sqlc.arg('viewer_id')::uuid
+          JOIN users fu ON fu.id = k.holder_id AND fu.share_activity AND fu.deleted_at IS NULL
+          WHERE k.date_id = o.id AND k.status IN ('valid', 'used'))::text[] AS friends_going
 FROM event_occurrences o
 JOIN events e ON e.id = o.event_id
 LEFT JOIN venues v ON v.id = e.venue_id
@@ -107,7 +113,7 @@ WITH matching AS (
 SELECT m.date_id, m.starts_at, m.ends_at, e.id, e.name, e.image_url, e.latitude, e.longitude,
     e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
     (m.starts_at <= now() AND m.ends_at > now()) AS live_now,
-    (e.capacity > 0 AND COALESCE((SELECT sum(ts.sold) FROM tier_sales ts WHERE ts.occurrence_id = m.date_id), 0) >= e.capacity) AS sold_out
+    (e.capacity > 0 AND COALESCE((SELECT sum(ts.sold + ts.held) FROM tier_sales ts WHERE ts.occurrence_id = m.date_id), 0) >= e.capacity) AS sold_out
 FROM matching m
 JOIN events e ON e.id = m.event_id
 LEFT JOIN venues v ON v.id = e.venue_id
@@ -163,3 +169,16 @@ FROM venues v
 WHERE v.normalized_name ILIKE sqlc.arg('pattern')::text
 ORDER BY upcoming_events DESC, similarity(v.normalized_name, sqlc.arg('term')::text) DESC, v.name
 LIMIT sqlc.arg('row_limit');
+
+-- name: NextNight :one
+-- The viewer's next date with a ticket whose door hasn't closed.
+SELECT d.id AS date_id, d.starts_at, d.ends_at, e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
+    e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name, count(k.id)::integer AS tickets
+FROM tickets k
+JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+JOIN events e ON e.id = k.event_id
+LEFT JOIN venues v ON v.id = e.venue_id
+WHERE k.holder_id = $1 AND k.status = 'valid'
+GROUP BY d.id, e.id, v.name
+ORDER BY d.starts_at
+LIMIT 1;

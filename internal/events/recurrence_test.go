@@ -112,8 +112,11 @@ func TestDatesAreCapped(t *testing.T) {
 
 func TestTicketValidity(t *testing.T) {
 	date := Window{StartsAt: local(lagos, 2027, 1, 8, 21, 0), EndsAt: local(lagos, 2027, 1, 9, 2, 0)}
-	from, until := TicketValidity(date)
-	if !from.Equal(date.StartsAt) || !until.Equal(date.EndsAt.Add(8*time.Hour)) {
+	from, until := TicketValidity(date, DefaultDoorOpens)
+	if !from.Equal(date.StartsAt.Add(-2*time.Hour)) || !until.Equal(date.EndsAt.Add(8*time.Hour)) {
 		t.Fatalf("validity %v to %v", from, until)
+	}
+	if from, _ := TicketValidity(date, 0); !from.Equal(date.StartsAt) {
+		t.Fatalf("with doors at the start: %v", from)
 	}
 }

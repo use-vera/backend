@@ -16,8 +16,8 @@ import (
 )
 
 var (
-	limitPublicRead = ratelimit.Rule{Name: "public_read", Max: 600, Per: time.Minute}
-	limitSearch     = ratelimit.Rule{Name: "search", Max: 120, Per: time.Minute}
+	limitPublicRead = ratelimit.Rule{Name: "public_read", Max: 6000, Per: time.Minute} // per address; see identity for why it is high
+	limitSearch     = ratelimit.Rule{Name: "search", Max: 1200, Per: time.Minute}
 
 	categorySlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
 )

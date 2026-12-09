@@ -1,6 +1,6 @@
 {
   "info": {
-    "_postman_id": "3299efe5-7061-43bb-a482-6b2d49e697bb",
+    "_postman_id": "ce8e394f-37bd-420b-af57-de5cf175ee22",
     "name": "Vera API v2",
     "description": "The Go backend on the `v2` branch. Start the API (`make run`) and the worker (`make worker`), set `email` in the collection variables, then run **1. Sign in**.\n\nEvery response is `{ success, data }` or `{ success: false, code, message, details }`. The console shows each request's `Server-Timing`: server time and how many database queries it took.\n\nThe full contract is `api/openapi.yaml`.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
@@ -3062,6 +3062,2248 @@
           ]
         }
       ]
+    },
+    {
+      "name": "6. Pages, ratings, reminders",
+      "description": "An event's own landing page (built on the web), ratings from people who went, and reminder times. Create an event in 4. Events first, so `eventId` is set.",
+      "item": [
+        {
+          "name": "Page builder: start",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/page",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "page"
+              ]
+            },
+            "description": "The page, or starter blocks and a suggested address before one exists.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check an address",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/page/slug?slug={{pageSlug}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "page",
+                "slug"
+              ],
+              "query": [
+                {
+                  "key": "slug",
+                  "value": "{{pageSlug}}",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pageSlug')) pm.collectionVariables.set('pageSlug', 'rooftop-sessions-' + Math.floor(Math.random()*1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Save page",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/page",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "page"
+              ]
+            },
+            "description": "Create or update. Every block is checked against its type; pictures must be uploaded through Vera (res.cloudinary.com).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"slug\": \"{{pageSlug}}\",\n  \"theme\": {\n    \"preset\": \"midnight\",\n    \"accent\": \"#FF5A1F\",\n    \"font\": \"club\"\n  },\n  \"blocks\": [\n    {\n      \"id\": \"hero\",\n      \"type\": \"hero\",\n      \"props\": {\n        \"eyebrow\": \"Fridays\",\n        \"headline\": \"Rooftop Sessions\",\n        \"body\": \"Sunset to late.\",\n        \"ctaLabel\": \"Get tickets\"\n      }\n    },\n    {\n      \"id\": \"lineup\",\n      \"type\": \"lineup\",\n      \"props\": {\n        \"heading\": \"Line-up\",\n        \"items\": [\n          {\n            \"name\": \"DJ Spinall\",\n            \"time\": \"10pm\"\n          },\n          {\n            \"name\": \"Tems\",\n            \"time\": \"11:30pm\"\n          }\n        ]\n      }\n    },\n    {\n      \"id\": \"faq\",\n      \"type\": \"faq\",\n      \"props\": {\n        \"heading\": \"Questions\",\n        \"items\": [\n          {\n            \"question\": \"Is there parking?\",\n            \"answer\": \"Yes, on site.\"\n          }\n        ]\n      }\n    },\n    {\n      \"id\": \"tickets\",\n      \"type\": \"tickets\",\n      \"props\": {\n        \"heading\": \"Tickets\",\n        \"layout\": \"list\",\n        \"showSoldOut\": true,\n        \"showRemaining\": true\n      }\n    },\n    {\n      \"id\": \"venue\",\n      \"type\": \"venue\",\n      \"props\": {\n        \"heading\": \"Getting there\",\n        \"showMap\": true\n      }\n    },\n    {\n      \"id\": \"reviews\",\n      \"type\": \"reviews\",\n      \"props\": {\n        \"heading\": \"What people said\",\n        \"limit\": 3\n      }\n    },\n    {\n      \"id\": \"footer\",\n      \"type\": \"footer\",\n      \"props\": {}\n    }\n  ],\n  \"seo\": {\n    \"title\": \"Rooftop Sessions, every Friday\",\n    \"indexable\": true\n  }\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "if (!pm.collectionVariables.get('pageSlug')) pm.collectionVariables.set('pageSlug', 'rooftop-sessions-' + Math.floor(Math.random()*1e6));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Publish page",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/page/publish",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "page",
+                "publish"
+              ]
+            },
+            "description": "Needs the tickets and footer sections.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Public page",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/pages/{{pageSlug}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "pages",
+                "{{pageSlug}}"
+              ]
+            },
+            "description": "What vera.tickets/<slug> shows. Old addresses still work and say redirected: true.",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Unpublish page",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/page/unpublish",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "page",
+                "unpublish"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Rate the event",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/rating",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "rating"
+              ]
+            },
+            "description": "Only after a date you attended has ended. Until tickets and check-in exist (milestones 3 and 4), this answers 403.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"rating\": 5,\n  \"review\": \"Best night of the year.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Reviews",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/reviews?limit=20",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "reviews"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "20",
+                  "disabled": false
+                },
+                {
+                  "key": "cursor",
+                  "value": "{{cursor}}",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "noauth"
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {};",
+                  "pm.collectionVariables.set('cursor', d.nextCursor || '');",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Remove my rating",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/rating",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "rating"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Set reminder",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/reminder",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "reminder"
+              ]
+            },
+            "description": "Minutes before each date you hold a ticket for (5 minutes to 14 days, up to 5). Sent once notifications exist.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": true,\n  \"offsetsMinutes\": [\n    1440,\n    120\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "7. Tickets",
+      "description": "Buying and holding tickets. Create an event in 4. Events first (it saves eventId, dateId and tierId).\n\nFree tickets are issued at once. Paid ones hold the seats for 30 minutes and return a Paystack checkout link (printed in the console): pay there with a Paystack test card, then run **Check payment**. Paid checkout needs `PAYSTACK_SECRET_KEY` (a test key) in backend-v2/.env.\n\nPrices are worked out on the server; the body can't set them.",
+      "item": [
+        {
+          "name": "Checkout",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "description": "Send the same key when retrying a Pay tap to get the same order back."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/checkout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "checkout"
+              ]
+            },
+            "description": "1 to 10 tickets of one tier for one date. returnUrl must be one of CHECKOUT_RETURN_URLS.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"dateId\": \"{{dateId}}\",\n  \"tierId\": \"{{tierId}}\",\n  \"quantity\": 2,\n  \"attendeeName\": \"Ada Obi\",\n  \"returnUrl\": \"vera://checkout/done\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const o = (pm.response.json().data || {}).order || {};",
+                  "if (o.id) pm.collectionVariables.set('orderId', o.id);",
+                  "if (o.ticketIds && o.ticketIds[0]) pm.collectionVariables.set('ticketId', o.ticketIds[0]);",
+                  "if (o.payment && o.payment.authorizationUrl) console.log('Pay here (Paystack test card):', o.payment.authorizationUrl);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Order",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const o = (pm.response.json().data || {}).order || {};",
+                  "if (o.id) pm.collectionVariables.set('orderId', o.id);",
+                  "if (o.ticketIds && o.ticketIds[0]) pm.collectionVariables.set('ticketId', o.ticketIds[0]);",
+                  "if (o.payment && o.payment.authorizationUrl) console.log('Pay here (Paystack test card):', o.payment.authorizationUrl);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check payment",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}/verify",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}",
+                "verify"
+              ]
+            },
+            "description": "Asks Paystack and issues the tickets if it went through. Safe to call any number of times; the webhook does the same on its own.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const o = (pm.response.json().data || {}).order || {};",
+                  "if (o.id) pm.collectionVariables.set('orderId', o.id);",
+                  "if (o.ticketIds && o.ticketIds[0]) pm.collectionVariables.set('ticketId', o.ticketIds[0]);",
+                  "if (o.payment && o.payment.authorizationUrl) console.log('Pay here (Paystack test card):', o.payment.authorizationUrl);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Cancel checkout",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/orders/{{orderId}}/cancel",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "orders",
+                "{{orderId}}",
+                "cancel"
+              ]
+            },
+            "description": "Gives the held seats back. Only while unpaid.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "My tickets",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/tickets?when=upcoming",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "tickets"
+              ],
+              "query": [
+                {
+                  "key": "when",
+                  "value": "upcoming",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "Grouped by date, each with its signed barcode, in one query. when = upcoming or past.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const dates = (pm.response.json().data || {}).dates || [];",
+                  "if (dates[0] && dates[0].tickets[0]) pm.collectionVariables.set('ticketId', dates[0].tickets[0].id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ticket",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/tickets/{{ticketId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tickets",
+                "{{ticketId}}"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Set add-ons (organizer)",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/add-ons",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "add-ons"
+              ]
+            },
+            "description": "The list becomes the add-ons. Keep one by sending its id; stock is per variant, per date.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"addOns\": [\n    {\n      \"name\": \"Parking\",\n      \"priceKobo\": 200000,\n      \"redemption\": \"desk\",\n      \"location\": \"Gate B\",\n      \"variants\": [\n        {\n          \"name\": \"\",\n          \"stock\": 50\n        }\n      ]\n    },\n    {\n      \"name\": \"Shirt\",\n      \"priceKobo\": 1000000,\n      \"maxPerTicket\": 2,\n      \"variants\": [\n        {\n          \"name\": \"M\",\n          \"stock\": 20\n        },\n        {\n          \"name\": \"L\",\n          \"stock\": 20\n        }\n      ]\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const a = ((pm.response.json().data || {}).addOns || [])[0];",
+                  "if (a && a.variants[0]) pm.collectionVariables.set('variantId', a.variants[0].id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Add-ons (organizer)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/add-ons",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "add-ons"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const a = ((pm.response.json().data || {}).addOns || [])[0];",
+                  "if (a && a.variants[0]) pm.collectionVariables.set('variantId', a.variants[0].id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Create promo code (organizer)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/promo-codes",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "promo-codes"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Friends\",\n  \"code\": \"FRIENDS20\",\n  \"discountType\": \"percent\",\n  \"discountValue\": 20,\n  \"maxUses\": 50,\n  \"perUserLimit\": 1\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const p = ((pm.response.json().data || {}).promoCodes || [])[0];",
+                  "if (p) pm.collectionVariables.set('promoId', p.id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Promo codes (organizer)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/promo-codes",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "promo-codes"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const p = ((pm.response.json().data || {}).promoCodes || [])[0];",
+                  "if (p) pm.collectionVariables.set('promoId', p.id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Turn a promo code off",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/promo-codes/{{promoId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "promo-codes",
+                "{{promoId}}"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"active\": false\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check a promo code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/promo-codes/check",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "promo-codes",
+                "check"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"FRIENDS20\",\n  \"tierId\": \"{{tierId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Checkout with a code and extras",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Idempotency-Key",
+                "value": "{{$guid}}",
+                "description": "Send the same key when retrying a Pay tap to get the same order back."
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/checkout",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "checkout"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"dateId\": \"{{dateId}}\",\n  \"tierId\": \"{{tierId}}\",\n  \"quantity\": 1,\n  \"promoCode\": \"FRIENDS20\",\n  \"addOns\": [\n    {\n      \"variantId\": \"{{variantId}}\",\n      \"quantity\": 1\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const o = (pm.response.json().data || {}).order || {};",
+                  "if (o.id) pm.collectionVariables.set('orderId', o.id);",
+                  "if (o.ticketIds && o.ticketIds[0]) pm.collectionVariables.set('ticketId', o.ticketIds[0]);",
+                  "if (o.payment && o.payment.authorizationUrl) console.log('Pay here (Paystack test card):', o.payment.authorizationUrl);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Upgrade a ticket",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/tickets/{{ticketId}}/upgrade",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tickets",
+                "{{ticketId}}",
+                "upgrade"
+              ]
+            },
+            "description": "Pays the difference to move to a better tier. Set tierId to a pricier tier first.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tierId\": \"{{tierId}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const o = (pm.response.json().data || {}).order || {};",
+                  "if (o.id) pm.collectionVariables.set('orderId', o.id);",
+                  "if (o.ticketIds && o.ticketIds[0]) pm.collectionVariables.set('ticketId', o.ticketIds[0]);",
+                  "if (o.payment && o.payment.authorizationUrl) console.log('Pay here (Paystack test card):', o.payment.authorizationUrl);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Join the waitlist",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{dateId}}/waitlist",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{dateId}}",
+                "waitlist"
+              ]
+            },
+            "description": "Only when the date is sold out.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"quantity\": 2\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Leave the waitlist",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{dateId}}/waitlist",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{dateId}}",
+                "waitlist"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "8. Door, sending and cancelling",
+      "description": "Check-in, door phones, sending tickets, cancelling with refunds and messages to ticket holders.\n\nCheck-in only works for the organizer or door staff, for a ticket of that date, inside its door window (from the start to 8 hours after the end). Run **My tickets (for scanning)** first to save a barcode. To try it now, make an event that started in the last hour.",
+      "item": [
+        {
+          "name": "My tickets (for scanning)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/tickets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "tickets"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const dates = (pm.response.json().data || {}).dates || [];",
+                  "if (dates[0] && dates[0].tickets[0]) { pm.collectionVariables.set('ticketId', dates[0].tickets[0].id); pm.collectionVariables.set('barcode', dates[0].tickets[0].barcode); pm.collectionVariables.set('ticketCode', dates[0].tickets[0].code); }",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check in by barcode",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{dateId}}/check-in",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{dateId}}",
+                "check-in"
+              ]
+            },
+            "description": "One database statement. Always 200: admitted true, or false with a reason (already_in, old_barcode, too_early...).",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"barcode\": \"{{barcode}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Check in by typed code",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{dateId}}/check-in",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{dateId}}",
+                "check-in"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"code\": \"{{ticketCode}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Register a door phone",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/check-in/devices",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "check-in",
+                "devices"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Gate A\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = (pm.response.json().data || {}).device; if (d) pm.collectionVariables.set('deviceId', d.id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Door phones",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/check-in/devices",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "check-in",
+                "devices"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Download the door list",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{dateId}}/roster",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{dateId}}",
+                "roster"
+              ]
+            },
+            "description": "Everything a phone needs to check in with no network. Save since for the next sync.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {}; if (d.since) pm.collectionVariables.set('since', d.since);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Sync the door list",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{dateId}}/roster?since={{since}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{dateId}}",
+                "roster"
+              ],
+              "query": [
+                {
+                  "key": "since",
+                  "value": "{{since}}",
+                  "disabled": false
+                }
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {}; if (d.since) pm.collectionVariables.set('since', d.since);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Upload offline scans",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{dateId}}/check-ins",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{dateId}}",
+                "check-ins"
+              ]
+            },
+            "description": "Safe to send again: each scan's clientScanId is remembered.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"deviceId\": \"{{deviceId}}\",\n  \"scans\": [\n    {\n      \"clientScanId\": \"{{$guid}}\",\n      \"barcode\": \"{{barcode}}\",\n      \"scannedAt\": \"{{$isoTimestamp}}\"\n    }\n  ]\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Door conflicts",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{dateId}}/check-in/conflicts",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{dateId}}",
+                "check-in",
+                "conflicts"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Switch a door phone off",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/check-in/devices/{{deviceId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "check-in",
+                "devices",
+                "{{deviceId}}"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Send a ticket",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/tickets/{{ticketId}}/send",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "tickets",
+                "{{ticketId}}",
+                "send"
+              ]
+            },
+            "description": "By handle or userId. The ticket gets a new barcode when they accept.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"handle\": \"{{handle}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {}; if (d.transferId) pm.collectionVariables.set('transferId', d.transferId);",
+                  "const items = d.items || []; if (items[0]) pm.collectionVariables.set('transferId', items[0].id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Ticket offers",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/me/transfers",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "me",
+                "transfers"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const d = pm.response.json().data || {}; if (d.transferId) pm.collectionVariables.set('transferId', d.transferId);",
+                  "const items = d.items || []; if (items[0]) pm.collectionVariables.set('transferId', items[0].id);",
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Accept an offer",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transfers/{{transferId}}/accept",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transfers",
+                "{{transferId}}",
+                "accept"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Decline an offer",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transfers/{{transferId}}/decline",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transfers",
+                "{{transferId}}",
+                "decline"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Withdraw an offer",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/transfers/{{transferId}}/cancel",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "transfers",
+                "{{transferId}}",
+                "cancel"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Message ticket holders",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/announcements",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "announcements"
+              ]
+            },
+            "description": "Emailed within a few minutes. Edits to a live event send their own message automatically.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"Doors open at 7. Bring ID.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Call off one date",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/dates/{{secondDateId}}/cancel",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "dates",
+                "{{secondDateId}}",
+                "cancel"
+              ]
+            },
+            "description": "Tickets stop working, paid orders are refunded through Paystack, holders are emailed.",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"Rain\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        },
+        {
+          "name": "Cancel the event",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/events/{{eventId}}/cancel",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "events",
+                "{{eventId}}",
+                "cancel"
+              ]
+            },
+            "description": "",
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"reason\": \"The venue flooded.\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const timing = pm.response.headers.get('Server-Timing');",
+                  "if (timing) console.log(pm.info.requestName, '->', timing);",
+                  "pm.test('succeeded', () => pm.expect(pm.response.json().success).to.eql(true));"
+                ]
+              }
+            }
+          ]
+        }
+      ]
     }
   ],
   "variable": [
@@ -3167,6 +5409,46 @@
     },
     {
       "key": "month",
+      "value": ""
+    },
+    {
+      "key": "pageSlug",
+      "value": ""
+    },
+    {
+      "key": "orderId",
+      "value": ""
+    },
+    {
+      "key": "ticketId",
+      "value": ""
+    },
+    {
+      "key": "variantId",
+      "value": ""
+    },
+    {
+      "key": "promoId",
+      "value": ""
+    },
+    {
+      "key": "deviceId",
+      "value": ""
+    },
+    {
+      "key": "transferId",
+      "value": ""
+    },
+    {
+      "key": "barcode",
+      "value": ""
+    },
+    {
+      "key": "ticketCode",
+      "value": ""
+    },
+    {
+      "key": "since",
       "value": ""
     }
   ]

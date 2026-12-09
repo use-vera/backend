@@ -70,32 +70,45 @@ type Config struct {
 	// It is copied onto each event when it is created, so changing it never
 	// changes the price of an event already on sale.
 	PlatformFeeBps int
+	// PaystackSecretKey turns paid checkout on. Locally it may be empty
+	// (free tickets still work); deployed it is required.
+	PaystackSecretKey string
+	PaystackBaseURL   string
+	// CheckoutReturnURLs are the only places Paystack may send a buyer back
+	// to after paying. The app picks one; it can't name its own.
+	CheckoutReturnURLs []string
 }
 
 // Load reads the environment and reports every problem at once.
 func Load() (*Config, error) {
+	if err := loadDotEnv(".env"); err != nil {
+		return nil, fmt.Errorf("reading .env: %w", err)
+	}
 	var problems []string
 	fail := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
 	cfg := &Config{
-		Env:              Environment(getDefault("APP_ENV", string(Development))),
-		Port:             intVar("PORT", 8080, fail),
-		DatabaseURL:      os.Getenv("DATABASE_URL"),
-		DBMaxConns:       poolSizeVar("DB_MAX_CONNS", 20, fail),
-		StatementTimeout: durationVar("DB_STATEMENT_TIMEOUT", 2*time.Second, fail),
-		RedisURL:         os.Getenv("REDIS_URL"),
-		AccessTokenTTL:   durationVar("ACCESS_TOKEN_TTL", 15*time.Minute, fail),
-		RefreshTokenTTL:  durationVar("REFRESH_TOKEN_TTL", 30*24*time.Hour, fail),
-		EmailProvider:    getDefault("EMAIL_PROVIDER", "log"),
-		ResendAPIKey:     os.Getenv("RESEND_API_KEY"),
-		EmailFrom:        os.Getenv("EMAIL_FROM"),
-		MaxWriteQueries:  intVar("PERF_MAX_WRITE_QUERIES", 8, fail),
-		PlatformFeeBps:   intVar("PLATFORM_FEE_BPS", 500, fail),
-		CORSOrigins:      listVar("CORS_ORIGINS"),
-		TrustedProxyHops: intVar("TRUSTED_PROXY_HOPS", 0, fail),
-		MaxBodyBytes:     int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
-		SlowRequest:      durationVar("PERF_SLOW_REQUEST", 200*time.Millisecond, fail),
-		MaxQueries:       intVar("PERF_MAX_QUERIES", 3, fail),
+		Env:                Environment(getDefault("APP_ENV", string(Development))),
+		Port:               intVar("PORT", 8080, fail),
+		DatabaseURL:        os.Getenv("DATABASE_URL"),
+		DBMaxConns:         poolSizeVar("DB_MAX_CONNS", 20, fail),
+		StatementTimeout:   durationVar("DB_STATEMENT_TIMEOUT", 2*time.Second, fail),
+		RedisURL:           os.Getenv("REDIS_URL"),
+		AccessTokenTTL:     durationVar("ACCESS_TOKEN_TTL", 15*time.Minute, fail),
+		RefreshTokenTTL:    durationVar("REFRESH_TOKEN_TTL", 30*24*time.Hour, fail),
+		EmailProvider:      getDefault("EMAIL_PROVIDER", "log"),
+		ResendAPIKey:       os.Getenv("RESEND_API_KEY"),
+		EmailFrom:          os.Getenv("EMAIL_FROM"),
+		MaxWriteQueries:    intVar("PERF_MAX_WRITE_QUERIES", 8, fail),
+		PlatformFeeBps:     intVar("PLATFORM_FEE_BPS", 500, fail),
+		PaystackSecretKey:  os.Getenv("PAYSTACK_SECRET_KEY"),
+		PaystackBaseURL:    getDefault("PAYSTACK_BASE_URL", "https://api.paystack.co"),
+		CheckoutReturnURLs: listVar("CHECKOUT_RETURN_URLS"),
+		CORSOrigins:        listVar("CORS_ORIGINS"),
+		TrustedProxyHops:   intVar("TRUSTED_PROXY_HOPS", 0, fail),
+		MaxBodyBytes:       int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
+		SlowRequest:        durationVar("PERF_SLOW_REQUEST", 200*time.Millisecond, fail),
+		MaxQueries:         intVar("PERF_MAX_QUERIES", 3, fail),
 	}
 
 	switch cfg.Env {
@@ -155,6 +168,23 @@ func Load() (*Config, error) {
 		fail("EMAIL_PROVIDER must be resend or log, not %q", cfg.EmailProvider)
 	}
 
+	switch {
+	case cfg.Env.Deployed() && cfg.PaystackSecretKey == "":
+		fail("PAYSTACK_SECRET_KEY is required in %s", cfg.Env)
+	case cfg.Env == Production && !strings.HasPrefix(cfg.PaystackSecretKey, "sk_live_"):
+		fail("PAYSTACK_SECRET_KEY must be a live key (sk_live_) in production")
+	case cfg.Env != Production && strings.HasPrefix(cfg.PaystackSecretKey, "sk_live_"):
+		fail("PAYSTACK_SECRET_KEY is a live key; use a test key (sk_test_) outside production")
+	}
+	if cfg.Env.Deployed() && !strings.HasPrefix(cfg.PaystackBaseURL, "https://") {
+		fail("PAYSTACK_BASE_URL must be https in %s", cfg.Env)
+	}
+	for _, raw := range cfg.CheckoutReturnURLs {
+		parsed, err := url.Parse(raw)
+		if err != nil || parsed.Scheme == "" || (parsed.Scheme == "http" && cfg.Env.Deployed()) {
+			fail("CHECKOUT_RETURN_URLS has an address that isn't allowed: %q", raw)
+		}
+	}
 	if cfg.PlatformFeeBps < 0 || cfg.PlatformFeeBps > 3000 {
 		fail("PLATFORM_FEE_BPS must be between 0 and 3000 (30%%)")
 	}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -27,6 +28,11 @@ type Page struct {
 	Categories    []Category  `json:"categories"`
 	Tiers         []Tier      `json:"tiers"`
 	Viewer        Viewer      `json:"viewer"`
+	// AddOns are the extras on sale, with what's left of each for the page's date.
+	AddOns []AddOn `json:"addOns"`
+	// PublicPromos are codes the organizer shows to everyone.
+	PublicPromos []PublicPromo `json:"publicPromos"`
+	Ratings      Ratings       `json:"ratings"`
 	// Manage is only sent to the organizer.
 	Manage *Manage `json:"manage,omitempty"`
 }
@@ -53,6 +59,9 @@ type EventDetail struct {
 	SavedCount         int32      `json:"savedCount"`
 	CancelledAt        *time.Time `json:"cancelledAt"`
 	CancellationReason string     `json:"cancellationReason,omitempty"`
+	// DoorOpensMinutes is how long before each date starts its door opens
+	// and its tickets start working.
+	DoorOpensMinutes int32 `json:"doorOpensMinutes"`
 	// SeriesEndsAt is when the last date ends; the same as endsAt for a one-off.
 	SeriesEndsAt time.Time `json:"seriesEndsAt"`
 	// Phase is "upcoming", "live" or "ended" for the page's date, worked out on the server.
@@ -88,8 +97,8 @@ type rawDate struct {
 	Status   string    `json:"status"`
 }
 
-func presentDate(d rawDate) Date {
-	from, until := TicketValidity(Window{StartsAt: d.StartsAt, EndsAt: d.EndsAt})
+func presentDate(d rawDate, doorOpens time.Duration) Date {
+	from, until := TicketValidity(Window{StartsAt: d.StartsAt, EndsAt: d.EndsAt}, doorOpens)
 	return Date{ID: d.ID, StartsAt: d.StartsAt, EndsAt: d.EndsAt, Status: d.Status, TicketsValidFrom: from, TicketsValidUntil: until}
 }
 
@@ -128,6 +137,46 @@ type Viewer struct {
 	// Role is "organizer", "staff" or "guest".
 	Role  string `json:"role"`
 	Saved bool   `json:"saved"`
+	// Reminder is the viewer's reminder times; the defaults until they change them.
+	Reminder *Reminder `json:"reminder,omitempty"`
+	// MyRating is what the viewer said, if they rated it.
+	MyRating *Review `json:"myRating"`
+	// TicketCount is how many tickets the viewer holds for the page's date.
+	TicketCount int32 `json:"ticketCount"`
+	// OnWaitlist is true when the viewer is waiting for seats on the page's date.
+	OnWaitlist bool `json:"onWaitlist"`
+}
+
+type AddOn struct {
+	ID           string         `json:"id"`
+	Name         string         `json:"name"`
+	Description  string         `json:"description"`
+	PriceKobo    int64          `json:"priceKobo"`
+	Redemption   string         `json:"redemption"`
+	Location     string         `json:"location"`
+	MaxPerTicket int            `json:"maxPerTicket"`
+	Variants     []AddOnVariant `json:"variants"`
+}
+
+type AddOnVariant struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	Remaining int    `json:"remaining"`
+}
+
+type PublicPromo struct {
+	Code          string     `json:"code"`
+	DiscountType  string     `json:"discountType"`
+	DiscountValue int64      `json:"discountValue"`
+	AppliesTo     string     `json:"appliesTo"`
+	EndsAt        *time.Time `json:"endsAt"`
+}
+
+// Ratings is the stars and the latest few things people wrote.
+type Ratings struct {
+	Average float64  `json:"average"`
+	Count   int32    `json:"count"`
+	Recent  []Review `json:"recent"`
 }
 
 type Manage struct {
@@ -143,6 +192,7 @@ type storedTier struct {
 	PriceKobo      int64      `json:"priceKobo"`
 	Quantity       int32      `json:"quantity"`
 	Sold           int32      `json:"sold"`
+	Held           int32      `json:"held"`
 	AvailableFrom  *time.Time `json:"availableFrom"`
 	AvailableUntil *time.Time `json:"availableUntil"`
 }
@@ -162,7 +212,7 @@ func tierState(now time.Time, status string, date *rawDate, tier storedTier) str
 	switch {
 	case status != "published" || date == nil || date.Status != "scheduled" || !now.Before(date.EndsAt):
 		return "closed"
-	case tier.Sold >= tier.Quantity:
+	case tier.Sold+tier.Held >= tier.Quantity:
 		return "sold_out"
 	case tier.AvailableFrom != nil && now.Before(*tier.AvailableFrom):
 		return "not_yet"
@@ -236,7 +286,7 @@ func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (P
 			GeofenceRadiusM: row.GeofenceRadiusM, StartsAt: row.StartsAt, EndsAt: row.EndsAt, Timezone: row.Timezone,
 			Currency: row.Currency, IsPaid: row.IsPaid, PriceFromKobo: row.PriceFromKobo, FeeMode: row.FeeMode,
 			SavedCount: row.SavedCount, CancelledAt: row.CancelledAt, CancellationReason: row.CancellationReason,
-			SeriesEndsAt: row.SeriesEndsAt, Phase: phaseOf(now, row.StartsAt, row.EndsAt),
+			SeriesEndsAt: row.SeriesEndsAt, DoorOpensMinutes: row.DoorOpensMinutes, Phase: phaseOf(now, row.StartsAt, row.EndsAt),
 		},
 		UpcomingDates: make([]Date, 0, len(upcoming)),
 		Organizer:     Person{ID: row.OrganizerID, FullName: row.OrganizerName, Handle: row.OrganizerHandle, AvatarURL: row.OrganizerAvatarUrl},
@@ -245,12 +295,12 @@ func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (P
 		Viewer:        Viewer{SignedIn: viewerID != "", Role: role, Saved: row.Saved},
 	}
 	if chosen != nil {
-		date := presentDate(*chosen)
+		date := presentDate(*chosen, Minutes(row.DoorOpensMinutes))
 		page.Date = &date
 		page.Event.Phase = phaseOf(now, chosen.StartsAt, chosen.EndsAt)
 	}
 	for _, d := range upcoming {
-		page.UpcomingDates = append(page.UpcomingDates, presentDate(d))
+		page.UpcomingDates = append(page.UpcomingDates, presentDate(d, Minutes(row.DoorOpensMinutes)))
 	}
 	if row.Recurrence != "none" {
 		rule := ruleFromStored(row.Recurrence, row.RecurrenceInterval, row.RecurrenceDays,
@@ -265,13 +315,43 @@ func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (P
 		}
 		page.Recurrence = recurrence
 	}
+	page.Viewer.TicketCount = row.MyTicketCount
+	page.Viewer.OnWaitlist = row.OnWaitlist
+	if err := json.Unmarshal(row.AddOns, &page.AddOns); err != nil {
+		return Page{}, fmt.Errorf("events: reading add-ons: %w", err)
+	}
+	if err := json.Unmarshal(row.PublicPromos, &page.PublicPromos); err != nil {
+		return Page{}, fmt.Errorf("events: reading promo codes: %w", err)
+	}
+	page.Ratings = Ratings{Count: row.RatingCount, Recent: []Review{}}
+	if row.RatingCount > 0 {
+		page.Ratings.Average = math.Round(float64(row.RatingTotal)/float64(row.RatingCount)*10) / 10
+	}
+	if err := json.Unmarshal(row.RecentReviews, &page.Ratings.Recent); err != nil {
+		return Page{}, fmt.Errorf("events: reading reviews: %w", err)
+	}
+	if len(row.MyRating) > 0 && string(row.MyRating) != "null" {
+		page.Viewer.MyRating = &Review{}
+		if err := json.Unmarshal(row.MyRating, page.Viewer.MyRating); err != nil {
+			return Page{}, fmt.Errorf("events: reading rating: %w", err)
+		}
+	}
+	if viewerID != "" {
+		reminder := defaultReminder
+		if len(row.Reminder) > 0 && string(row.Reminder) != "null" {
+			if err := json.Unmarshal(row.Reminder, &reminder); err != nil {
+				return Page{}, fmt.Errorf("events: reading reminder: %w", err)
+			}
+		}
+		page.Viewer.Reminder = &reminder
+	}
 	if row.VenueID != nil && row.VenueName != nil {
 		page.Venue = &Venue{ID: *row.VenueID, Name: *row.VenueName, Verified: row.VenueVerified != nil && *row.VenueVerified}
 	}
 	for _, tier := range stored {
 		presented := Tier{
 			ID: tier.ID, Name: tier.Name, Description: tier.Description, PriceKobo: tier.PriceKobo,
-			Remaining: max(tier.Quantity-tier.Sold, 0), AvailableFrom: tier.AvailableFrom, AvailableUntil: tier.AvailableUntil,
+			Remaining: max(tier.Quantity-tier.Sold-tier.Held, 0), AvailableFrom: tier.AvailableFrom, AvailableUntil: tier.AvailableUntil,
 			State: tierState(now, row.Status, chosen, tier),
 		}
 		if role == "organizer" {

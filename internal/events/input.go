@@ -52,8 +52,11 @@ type EventInput struct {
 	// Recurrence makes the event a series. Left out on create, it's a one-off.
 	Recurrence *RecurrenceInput `json:"recurrence"`
 	FeeMode    *string          `json:"feeMode"`
-	Categories *[]string        `json:"categories"`
-	Tiers      *[]TierInput     `json:"tiers"`
+	// DoorOpensMinutes is how long before each date starts the door opens
+	// and tickets start working: 0 to 1440, two hours if left out.
+	DoorOpensMinutes *int32       `json:"doorOpensMinutes"`
+	Categories       *[]string    `json:"categories"`
+	Tiers            *[]TierInput `json:"tiers"`
 	// Publish puts a new event live straight away instead of saving a draft.
 	Publish bool `json:"publish"`
 }
@@ -174,6 +177,13 @@ func (in EventInput) clean(create bool) (EventInput, error) {
 	if in.EndsAt != nil {
 		at := in.EndsAt.UTC().Truncate(time.Second)
 		out.EndsAt = &at
+	}
+
+	if in.DoorOpensMinutes != nil {
+		if *in.DoorOpensMinutes < 0 || *in.DoorOpensMinutes > 1440 {
+			return out, invalid("doorOpensMinutes", "Doors can open up to 24 hours (1440 minutes) before the start.")
+		}
+		out.DoorOpensMinutes = in.DoorOpensMinutes
 	}
 
 	if in.Categories != nil {

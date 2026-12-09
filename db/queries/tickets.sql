@@ -1,0 +1,633 @@
+-- name: CheckoutContext :one
+-- Everything checkout needs to price and allow a purchase, in one read:
+-- the event, the date, the tier and its window, the promo code if one was
+-- given (and how often this buyer has used it), the add-ons asked for, and
+-- whether this buyer already started this same checkout (same idempotency key).
+SELECT e.id AS event_id, e.status AS event_status, e.organizer_id, e.name AS event_name, e.fee_mode, e.platform_fee_bps, e.currency,
+    d.id AS date_id, d.starts_at, d.ends_at, d.status AS date_status,
+    t.id AS tier_id, t.name AS tier_name, t.price_kobo, t.quantity, t.available_from, t.available_until,
+    u.email AS buyer_email, u.full_name AS buyer_name,
+    COALESCE((SELECT o.id::text FROM orders o WHERE o.buyer_id = u.id AND o.idempotency_key = sqlc.narg('idempotency_key')::text), '')::text AS existing_order_id,
+    p.id AS promo_id, p.discount_type, p.discount_value, p.applies_to, p.max_uses, p.uses AS promo_uses, p.per_user_limit,
+    p.ends_at AS promo_ends_at, p.active AS promo_active,
+    (SELECT count(*) FROM orders o WHERE o.promo_code_id = p.id AND o.buyer_id = u.id AND o.status IN ('pending', 'paid'))::integer AS promo_uses_by_buyer,
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('variantId', v.id, 'addOnId', a.id, 'name', a.name, 'variant', v.name,
+            'priceKobo', a.price_kobo, 'maxPerTicket', a.max_per_ticket))
+        FROM add_on_variants v JOIN add_ons a ON a.id = v.add_on_id
+        WHERE a.event_id = e.id AND a.active AND v.id = ANY(sqlc.arg('variant_ids')::uuid[])), '[]')::jsonb AS add_ons
+FROM events e
+JOIN event_occurrences d ON d.event_id = e.id AND d.id = sqlc.arg('date_id')::uuid
+JOIN ticket_tiers t ON t.event_id = e.id AND t.id = sqlc.arg('tier_id')::uuid
+JOIN users u ON u.id = sqlc.arg('buyer_id')::uuid AND u.deleted_at IS NULL
+LEFT JOIN promo_codes p ON p.event_id = e.id AND p.code = sqlc.narg('promo_code')::citext
+WHERE e.id = sqlc.arg('event_id')::uuid;
+
+-- name: SetPayment :exec
+UPDATE orders SET authorization_url = $2, access_code = $3, updated_at = now() WHERE id = $1;
+
+-- name: LockOrderByReference :one
+SELECT * FROM orders WHERE payment_reference = $1 FOR UPDATE;
+
+-- name: RecordPaymentEvent :exec
+INSERT INTO payment_events (source, event_type, reference, status, amount_kobo, currency, outcome)
+VALUES ($1, $2, $3, $4, $5, $6, $7);
+
+-- name: GetOrder :one
+-- An order with its add-ons and tickets, for its buyer only.
+SELECT o.id, o.status, o.kind, o.upgrade_ticket_id, o.quantity, o.unit_base_kobo, o.unit_fee_kobo, o.unit_discount_kobo,
+    o.unit_total_kobo, o.add_ons_kobo, o.total_kobo, o.currency,
+    o.payment_reference, o.authorization_url, o.access_code, o.expires_at, o.paid_at, o.created_at,
+    o.event_id, o.date_id, o.tier_id, e.name AS event_name, t.name AS tier_name, d.starts_at, d.ends_at,
+    ARRAY(SELECT k.id::text FROM tickets k WHERE k.order_id = o.id ORDER BY k.created_at, k.code)::text[] AS ticket_ids,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('variantId', a.variant_id, 'addOnId', a.add_on_id, 'name', ad.name,
+        'variant', v.name, 'quantity', a.quantity, 'redeemed', a.redeemed,
+        'unitPrice', jsonb_build_object('baseKobo', a.unit_base_kobo, 'feeKobo', a.unit_fee_kobo,
+            'discountKobo', a.unit_discount_kobo, 'totalKobo', a.unit_total_kobo)) ORDER BY ad.sort_order, v.sort_order)
+        FROM order_add_ons a JOIN add_ons ad ON ad.id = a.add_on_id JOIN add_on_variants v ON v.id = a.variant_id
+        WHERE a.order_id = o.id), '[]')::jsonb AS add_ons
+FROM orders o
+JOIN events e ON e.id = o.event_id
+JOIN ticket_tiers t ON t.id = o.tier_id
+JOIN event_occurrences d ON d.id = o.date_id
+WHERE o.id = sqlc.arg('id') AND o.buyer_id = sqlc.arg('buyer_id');
+
+-- name: MyTickets :many
+-- The wallet, in one read. Upcoming are tickets whose door is still open;
+-- past are the rest, newest first.
+SELECT k.id, k.code, k.status, k.attendee_name, k.used_at, k.unit_total_kobo, k.order_id, k.barcode_version,
+    k.date_id, d.starts_at, d.ends_at, d.status AS date_status,
+    e.id AS event_id, e.name AS event_name, e.image_url, e.address, e.city, e.timezone, e.latitude, e.longitude, e.door_opens_minutes,
+    v.name AS venue_name, t.name AS tier_name
+FROM tickets k
+JOIN event_occurrences d ON d.id = k.date_id
+JOIN events e ON e.id = k.event_id
+JOIN ticket_tiers t ON t.id = k.tier_id
+LEFT JOIN venues v ON v.id = e.venue_id
+WHERE k.holder_id = sqlc.arg('holder_id') AND k.status IN ('valid', 'used')
+  AND CASE WHEN sqlc.arg('upcoming')::boolean THEN d.ends_at > sqlc.arg('door_closes_after')::timestamptz
+           ELSE d.ends_at <= sqlc.arg('door_closes_after')::timestamptz END
+ORDER BY
+    CASE WHEN sqlc.arg('upcoming')::boolean THEN d.starts_at END ASC,
+    CASE WHEN NOT sqlc.arg('upcoming')::boolean THEN d.starts_at END DESC,
+    k.created_at, k.code
+LIMIT 300;
+
+-- name: GetTicket :one
+SELECT k.id, k.code, k.status, k.attendee_name, k.used_at, k.unit_total_kobo, k.order_id, k.holder_id, k.barcode_version,
+    k.date_id, d.starts_at, d.ends_at, d.status AS date_status,
+    e.id AS event_id, e.name AS event_name, e.image_url, e.address, e.city, e.timezone, e.latitude, e.longitude, e.door_opens_minutes,
+    v.name AS venue_name, t.name AS tier_name
+FROM tickets k
+JOIN event_occurrences d ON d.id = k.date_id
+JOIN events e ON e.id = k.event_id
+JOIN ticket_tiers t ON t.id = k.tier_id
+LEFT JOIN venues v ON v.id = e.venue_id
+WHERE k.id = sqlc.arg('id') AND k.holder_id = sqlc.arg('holder_id');
+
+-- name: Attended :one
+-- A date of the event this person held a ticket for that has ended: what
+-- lets them rate it. Becomes "was checked in" with the door milestone.
+SELECT k.date_id FROM tickets k JOIN event_occurrences d ON d.id = k.date_id
+WHERE k.holder_id = sqlc.arg('user_id') AND k.event_id = sqlc.arg('event_id')
+  AND k.status IN ('valid', 'used') AND d.ends_at < now()
+ORDER BY (k.status = 'used') DESC, d.ends_at DESC
+LIMIT 1;
+
+-- name: TicketBlockers :one
+-- What stops an account being deleted: tickets for dates still to come,
+-- and checkouts in progress.
+SELECT
+    (SELECT count(*) FROM tickets k JOIN event_occurrences d ON d.id = k.date_id
+     WHERE k.holder_id = $1 AND k.status = 'valid' AND d.ends_at > now())::integer AS upcoming_tickets,
+    (SELECT count(*) FROM orders o WHERE o.buyer_id = $1 AND o.status = 'pending' AND o.expires_at > now())::integer AS pending_orders;
+
+
+-- name: PlaceOrder :one
+-- A whole checkout in one statement. It takes the seats (the row lock makes
+-- concurrent checkouts queue, and the WHERE re-checks what's left after
+-- each one, so seats can't be oversold), takes add-on stock the same way,
+-- uses the promo code, records the order and its add-ons, and for a free
+-- order issues one ticket per seat and writes the audit row.
+--
+-- It always returns one row saying what went short. With add-ons or a code,
+-- the caller runs it in a transaction and rolls back if anything did, so a
+-- half-taken checkout never stays; a plain checkout can't half-succeed.
+WITH reserved AS (
+    INSERT INTO tier_sales (occurrence_id, tier_id, sold, held)
+    SELECT sqlc.arg('date_id')::uuid, t.id,
+        CASE WHEN sqlc.arg('sell')::boolean THEN sqlc.arg('quantity')::integer ELSE 0 END,
+        CASE WHEN sqlc.arg('sell')::boolean THEN 0 ELSE sqlc.arg('quantity')::integer END
+    FROM ticket_tiers t WHERE t.id = sqlc.arg('tier_id')::uuid AND sqlc.arg('quantity')::integer <= t.quantity
+    ON CONFLICT (occurrence_id, tier_id) DO UPDATE SET
+        sold = tier_sales.sold + EXCLUDED.sold,
+        held = tier_sales.held + EXCLUDED.held
+    WHERE tier_sales.sold + tier_sales.held + sqlc.arg('quantity')::integer
+        <= (SELECT t.quantity FROM ticket_tiers t WHERE t.id = sqlc.arg('tier_id')::uuid)
+    RETURNING 1
+), addon_input AS (
+    SELECT (j->>'variant_id')::uuid AS variant_id, (j->>'add_on_id')::uuid AS add_on_id, (j->>'quantity')::integer AS quantity,
+        (j->>'unit_base_kobo')::bigint AS unit_base_kobo, (j->>'unit_fee_kobo')::bigint AS unit_fee_kobo,
+        (j->>'unit_discount_kobo')::bigint AS unit_discount_kobo, (j->>'unit_total_kobo')::bigint AS unit_total_kobo
+    FROM jsonb_array_elements(sqlc.arg('add_ons')::jsonb) AS j
+), addons_reserved AS (
+    INSERT INTO add_on_sales (date_id, variant_id, sold, held)
+    SELECT sqlc.arg('date_id')::uuid, ai.variant_id,
+        CASE WHEN sqlc.arg('sell')::boolean THEN ai.quantity ELSE 0 END,
+        CASE WHEN sqlc.arg('sell')::boolean THEN 0 ELSE ai.quantity END
+    FROM addon_input ai JOIN add_on_variants v ON v.id = ai.variant_id WHERE ai.quantity <= v.stock
+    ON CONFLICT (date_id, variant_id) DO UPDATE SET
+        sold = add_on_sales.sold + EXCLUDED.sold,
+        held = add_on_sales.held + EXCLUDED.held
+    WHERE add_on_sales.sold + add_on_sales.held + EXCLUDED.sold + EXCLUDED.held
+        <= (SELECT v.stock FROM add_on_variants v WHERE v.id = EXCLUDED.variant_id)
+    RETURNING variant_id
+), promo_used AS (
+    UPDATE promo_codes p SET uses = p.uses + 1
+    WHERE p.id = sqlc.narg('promo_code_id')::uuid AND p.active AND (p.max_uses = 0 OR p.uses < p.max_uses)
+    RETURNING p.id
+), created AS (
+    INSERT INTO orders (
+        buyer_id, event_id, date_id, tier_id, quantity, status, kind, upgrade_ticket_id, unit_base_kobo, unit_fee_kobo,
+        unit_discount_kobo, unit_total_kobo, add_ons_kobo, total_kobo, fee_mode, platform_fee_bps, currency, attendee_name,
+        payment_reference, idempotency_key, promo_code_id, expires_at, paid_at)
+    SELECT sqlc.arg('buyer_id')::uuid, sqlc.arg('event_id')::uuid, sqlc.arg('date_id')::uuid, sqlc.arg('tier_id')::uuid,
+        sqlc.arg('quantity')::smallint, CASE WHEN sqlc.arg('sell')::boolean THEN 'paid' ELSE 'pending' END,
+        sqlc.arg('kind')::text, sqlc.narg('upgrade_ticket_id')::uuid,
+        sqlc.arg('unit_base_kobo')::bigint, sqlc.arg('unit_fee_kobo')::bigint, sqlc.arg('unit_discount_kobo')::bigint,
+        sqlc.arg('unit_total_kobo')::bigint, sqlc.arg('add_ons_kobo')::bigint, sqlc.arg('total_kobo')::bigint,
+        sqlc.arg('fee_mode')::text, sqlc.arg('platform_fee_bps')::integer, sqlc.arg('currency')::text, sqlc.arg('attendee_name')::text,
+        sqlc.narg('payment_reference')::text, sqlc.narg('idempotency_key')::text, sqlc.narg('promo_code_id')::uuid,
+        sqlc.arg('expires_at')::timestamptz, CASE WHEN sqlc.arg('sell')::boolean THEN now() END
+    WHERE EXISTS (SELECT 1 FROM reserved)
+      AND (SELECT count(*) FROM addons_reserved) = (SELECT count(*) FROM addon_input)
+      AND (sqlc.narg('promo_code_id')::uuid IS NULL OR EXISTS (SELECT 1 FROM promo_used))
+    RETURNING *
+), lines AS (
+    INSERT INTO order_add_ons (order_id, variant_id, add_on_id, quantity, unit_base_kobo, unit_fee_kobo, unit_discount_kobo, unit_total_kobo)
+    SELECT c.id, ai.variant_id, ai.add_on_id, ai.quantity, ai.unit_base_kobo, ai.unit_fee_kobo, ai.unit_discount_kobo, ai.unit_total_kobo
+    FROM created c, addon_input ai
+), issued AS (
+    INSERT INTO tickets (code, order_id, event_id, date_id, tier_id, buyer_id, holder_id, attendee_name,
+        unit_base_kobo, unit_fee_kobo, unit_discount_kobo, unit_total_kobo)
+    SELECT code, c.id, c.event_id, c.date_id, c.tier_id, c.buyer_id, c.buyer_id, c.attendee_name,
+        c.unit_base_kobo, c.unit_fee_kobo, c.unit_discount_kobo, c.unit_total_kobo
+    FROM created c, unnest(sqlc.arg('codes')::text[]) AS code
+    RETURNING id
+), audited AS (
+    -- Audited in the same statement, so the seat row's lock is held for one
+    -- statement and not across extra round trips.
+    INSERT INTO audit_log (actor_id, action, subject_type, subject_id, ip, request_id, metadata)
+    SELECT c.buyer_id, 'tickets.issued', 'order', c.id::text, sqlc.narg('ip')::inet, NULLIF(sqlc.arg('request_id')::text, ''),
+        jsonb_build_object('quantity', c.quantity, 'totalKobo', c.total_kobo)
+    FROM created c WHERE sqlc.arg('sell')::boolean
+)
+SELECT
+    EXISTS (SELECT 1 FROM reserved) AS seats_ok,
+    ((SELECT count(*) FROM addons_reserved) = (SELECT count(*) FROM addon_input)) AS add_ons_ok,
+    COALESCE(sqlc.narg('promo_code_id')::uuid IS NULL OR EXISTS (SELECT 1 FROM promo_used), false)::boolean AS promo_ok,
+    COALESCE((SELECT c.id::text FROM created c), '')::text AS order_id,
+    COALESCE((SELECT c.created_at FROM created c), now())::timestamptz AS created_at,
+    ARRAY(SELECT i.id::text FROM issued i)::text[] AS ticket_ids;
+
+-- name: CompletePaidOrder :one
+-- Money arrived for an order. Seats and extras still held become sold; if
+-- the hold ran out, they are taken again, but only if every one of them is
+-- still available: the rows are locked and checked first, and then either
+-- everything happens or nothing does. The order is paid and one ticket per
+-- seat issued, in one statement. A date called off in the meantime gets
+-- nothing. No row back means it couldn't be fulfilled: the caller marks the
+-- order for a refund.
+WITH target AS (
+    SELECT o.* FROM orders o JOIN event_occurrences d ON d.id = o.date_id AND d.status = 'scheduled'
+    WHERE o.id = sqlc.arg('order_id')::uuid AND o.kind = 'purchase' AND o.status IN ('pending', 'expired', 'cancelled')
+), seat_row AS (
+    SELECT ts.sold, ts.held, tt.quantity AS capacity FROM tier_sales ts
+    JOIN target t ON ts.occurrence_id = t.date_id AND ts.tier_id = t.tier_id
+    JOIN ticket_tiers tt ON tt.id = t.tier_id
+    FOR UPDATE OF ts
+), addon_rows AS (
+    SELECT s.sold, s.held, v.stock, a.quantity FROM add_on_sales s
+    JOIN target t ON s.date_id = t.date_id
+    JOIN order_add_ons a ON a.order_id = t.id AND a.variant_id = s.variant_id
+    JOIN add_on_variants v ON v.id = a.variant_id
+    FOR UPDATE OF s
+), ok AS (
+    SELECT CASE WHEN t.status = 'pending' THEN true ELSE
+        EXISTS (SELECT 1 FROM seat_row r WHERE r.sold + r.held + t.quantity <= r.capacity)
+        AND (SELECT count(*) FROM addon_rows r WHERE r.sold + r.held + r.quantity <= r.stock)
+            = (SELECT count(*) FROM order_add_ons a WHERE a.order_id = t.id)
+    END AS go FROM target t
+), seats AS (
+    UPDATE tier_sales ts SET
+        held = ts.held - CASE WHEN t.status = 'pending' THEN t.quantity ELSE 0 END,
+        sold = ts.sold + t.quantity
+    FROM target t
+    WHERE (SELECT go FROM ok) AND ts.occurrence_id = t.date_id AND ts.tier_id = t.tier_id
+    RETURNING 1
+), extras AS (
+    UPDATE add_on_sales s SET
+        held = s.held - CASE WHEN t.status = 'pending' THEN a.quantity ELSE 0 END,
+        sold = s.sold + a.quantity
+    FROM order_add_ons a, target t
+    WHERE (SELECT go FROM ok) AND a.order_id = t.id AND s.date_id = t.date_id AND s.variant_id = a.variant_id
+), paid AS (
+    UPDATE orders o SET status = 'paid', paid_at = sqlc.arg('paid_at')::timestamptz, updated_at = now()
+    FROM target t
+    WHERE o.id = t.id AND (SELECT go FROM ok) AND EXISTS (SELECT 1 FROM seats)
+    RETURNING o.*
+), issued AS (
+    INSERT INTO tickets (code, order_id, event_id, date_id, tier_id, buyer_id, holder_id, attendee_name,
+        unit_base_kobo, unit_fee_kobo, unit_discount_kobo, unit_total_kobo)
+    SELECT code, p.id, p.event_id, p.date_id, p.tier_id, p.buyer_id, p.buyer_id, p.attendee_name,
+        p.unit_base_kobo, p.unit_fee_kobo, p.unit_discount_kobo, p.unit_total_kobo
+    FROM paid p, unnest(sqlc.arg('codes')::text[]) AS code
+    RETURNING id
+)
+SELECT p.id, (SELECT count(*) FROM issued)::integer AS issued FROM paid p;
+
+-- name: CompleteUpgrade :one
+-- Money arrived for an upgrade: the ticket moves to the better tier on the
+-- same date. Its new seat becomes sold (taken again, if the hold ran out
+-- and one is still free), its old seat goes back on sale, and the ticket
+-- takes the new tier's price. All or nothing, in one statement.
+WITH target AS (
+    SELECT o.* FROM orders o
+    JOIN event_occurrences d ON d.id = o.date_id AND d.status = 'scheduled'
+    JOIN tickets k ON k.id = o.upgrade_ticket_id AND k.status = 'valid'
+    WHERE o.id = sqlc.arg('order_id')::uuid AND o.kind = 'upgrade' AND o.status IN ('pending', 'expired', 'cancelled')
+), seat_row AS (
+    SELECT ts.sold, ts.held, tt.quantity AS capacity FROM tier_sales ts
+    JOIN target t ON ts.occurrence_id = t.date_id AND ts.tier_id = t.tier_id
+    JOIN ticket_tiers tt ON tt.id = t.tier_id
+    FOR UPDATE OF ts
+), ok AS (
+    SELECT t.status = 'pending' OR EXISTS (SELECT 1 FROM seat_row r WHERE r.sold + r.held + 1 <= r.capacity) AS go FROM target t
+), seat AS (
+    UPDATE tier_sales ts SET held = ts.held - CASE WHEN t.status = 'pending' THEN 1 ELSE 0 END, sold = ts.sold + 1
+    FROM target t
+    WHERE (SELECT go FROM ok) AND ts.occurrence_id = t.date_id AND ts.tier_id = t.tier_id
+    RETURNING 1
+), paid AS (
+    UPDATE orders o SET status = 'paid', paid_at = sqlc.arg('paid_at')::timestamptz, updated_at = now()
+    FROM target t
+    WHERE o.id = t.id AND (SELECT go FROM ok) AND EXISTS (SELECT 1 FROM seat)
+    RETURNING o.*
+), freed AS (
+    UPDATE tier_sales ts SET sold = greatest(ts.sold - 1, 0)
+    FROM paid p, tickets k
+    WHERE k.id = p.upgrade_ticket_id AND ts.occurrence_id = k.date_id AND ts.tier_id = k.tier_id
+)
+UPDATE tickets k SET tier_id = p.tier_id, unit_base_kobo = p.unit_base_kobo, unit_fee_kobo = p.unit_fee_kobo,
+    unit_discount_kobo = 0, unit_total_kobo = k.unit_total_kobo + p.total_kobo
+FROM paid p WHERE k.id = p.upgrade_ticket_id
+RETURNING k.id;
+
+-- name: MarkRefundDue :exec
+-- Money came in that can't become tickets: the order is marked for a
+-- refund, and if it was still holding anything, that goes back on sale.
+WITH marked AS (
+    UPDATE orders o SET status = 'refund_due', updated_at = now()
+    WHERE o.id = sqlc.arg('order_id') AND o.status <> 'refund_due'
+    RETURNING o.id, (SELECT p.status FROM orders p WHERE p.id = o.id) AS was
+)
+SELECT release_order_holds(m.id) FROM marked m WHERE m.was = 'pending';
+
+-- name: CancelOrder :one
+-- A buyer backing out of a checkout gives everything back at once.
+WITH cancelled AS (
+    UPDATE orders SET status = 'cancelled', updated_at = now()
+    WHERE id = sqlc.arg('id') AND buyer_id = sqlc.arg('buyer_id') AND status = 'pending'
+    RETURNING id
+)
+SELECT count(*)::integer AS cancelled FROM cancelled c, LATERAL (SELECT release_order_holds(c.id)) r;
+
+-- name: ExpireOrders :one
+-- Gives back what checkouts that ran out of time were holding. Runs every minute.
+WITH expired AS (
+    UPDATE orders SET status = 'expired', updated_at = now()
+    WHERE id IN (SELECT o.id FROM orders o WHERE o.status = 'pending' AND o.expires_at < now() LIMIT 1000 FOR UPDATE SKIP LOCKED)
+    RETURNING id
+)
+SELECT count(*)::integer FROM expired e, LATERAL (SELECT release_order_holds(e.id)) r;
+
+-- name: UpgradeContext :one
+-- A ticket and the tier it would move to, with what was paid for it.
+SELECT k.status AS ticket_status, k.tier_id AS current_tier_id, k.unit_total_kobo AS paid_kobo,
+    e.id AS event_id, e.status AS event_status, e.name AS event_name, e.fee_mode, e.platform_fee_bps, e.currency,
+    d.id AS date_id, d.starts_at, d.ends_at, d.status AS date_status,
+    t.id AS new_tier_id, t.name AS new_tier_name, t.price_kobo AS new_price_kobo, t.available_from, t.available_until,
+    u.email AS buyer_email
+FROM tickets k
+JOIN events e ON e.id = k.event_id
+JOIN event_occurrences d ON d.id = k.date_id
+JOIN ticket_tiers t ON t.event_id = e.id AND t.id = sqlc.arg('tier_id')::uuid
+JOIN users u ON u.id = k.holder_id
+WHERE k.id = sqlc.arg('ticket_id')::uuid AND k.holder_id = sqlc.arg('holder_id')::uuid;
+
+-- name: EventOwner :one
+SELECT organizer_id, status, fee_mode, platform_fee_bps FROM events WHERE id = $1;
+
+-- name: AddOnsForOrganizer :many
+-- An event's add-ons with every variant, how many have gone on the busiest
+-- date (a floor for stock), and whether anyone has ordered it.
+SELECT a.id, a.name, a.description, a.price_kobo, a.redemption, a.location, a.max_per_ticket, a.transfers_on_resale,
+    a.active, a.sort_order,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('id', v.id, 'name', v.name, 'stock', v.stock,
+        'taken', COALESCE((SELECT max(s.sold + s.held) FROM add_on_sales s WHERE s.variant_id = v.id), 0),
+        'sold', COALESCE((SELECT sum(s.sold) FROM add_on_sales s WHERE s.variant_id = v.id), 0),
+        'ordered', EXISTS (SELECT 1 FROM order_add_ons oa WHERE oa.variant_id = v.id)) ORDER BY v.sort_order)
+        FROM add_on_variants v WHERE v.add_on_id = a.id), '[]')::jsonb AS variants
+FROM add_ons a WHERE a.event_id = $1
+ORDER BY a.sort_order, a.created_at;
+
+-- name: SyncAddOns :exec
+-- Makes the event's add-ons and their variants exactly the list given. Ids
+-- are chosen by the caller (new ones fresh), and the caller has already
+-- checked every existing id belongs to this event and that nothing ordered
+-- is removed or cut below what's gone.
+WITH input AS (
+    SELECT (j->>'id')::uuid AS id, j->>'name' AS name, j->>'description' AS description, (j->>'price_kobo')::bigint AS price_kobo,
+        j->>'redemption' AS redemption, j->>'location' AS location, (j->>'max_per_ticket')::smallint AS max_per_ticket,
+        (j->>'transfers_on_resale')::boolean AS transfers_on_resale, (j->>'active')::boolean AS active, (j->>'sort_order')::integer AS sort_order
+    FROM jsonb_array_elements(sqlc.arg('add_ons')::jsonb) AS j
+), variant_input AS (
+    SELECT (v->>'id')::uuid AS id, (j->>'id')::uuid AS add_on_id, v->>'name' AS name, (v->>'stock')::integer AS stock,
+        (v->>'sort_order')::integer AS sort_order
+    FROM jsonb_array_elements(sqlc.arg('add_ons')::jsonb) AS j, jsonb_array_elements(j->'variants') AS v
+), variants_removed AS (
+    DELETE FROM add_on_variants av USING add_ons a
+    WHERE av.add_on_id = a.id AND a.event_id = sqlc.arg('event_id')::uuid AND av.id NOT IN (SELECT id FROM variant_input)
+), removed AS (
+    DELETE FROM add_ons a WHERE a.event_id = sqlc.arg('event_id')::uuid AND a.id NOT IN (SELECT id FROM input)
+), upserted AS (
+    INSERT INTO add_ons (id, event_id, name, description, price_kobo, redemption, location, max_per_ticket, transfers_on_resale, active, sort_order)
+    SELECT i.id, sqlc.arg('event_id')::uuid, i.name, i.description, i.price_kobo, i.redemption, i.location, i.max_per_ticket,
+        i.transfers_on_resale, i.active, i.sort_order
+    FROM input i
+    ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, description = EXCLUDED.description, price_kobo = EXCLUDED.price_kobo,
+        redemption = EXCLUDED.redemption, location = EXCLUDED.location, max_per_ticket = EXCLUDED.max_per_ticket,
+        transfers_on_resale = EXCLUDED.transfers_on_resale, active = EXCLUDED.active, sort_order = EXCLUDED.sort_order
+    WHERE add_ons.event_id = sqlc.arg('event_id')::uuid
+)
+INSERT INTO add_on_variants (id, add_on_id, name, stock, sort_order)
+SELECT vi.id, vi.add_on_id, vi.name, vi.stock, vi.sort_order FROM variant_input vi
+ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, stock = EXCLUDED.stock, sort_order = EXCLUDED.sort_order;
+
+-- name: ListPromoCodes :many
+SELECT id, name, code::text AS code, discount_type, discount_value, applies_to, max_uses, per_user_limit, uses, ends_at,
+    is_public, active, created_at
+FROM promo_codes WHERE event_id = $1 ORDER BY created_at DESC;
+
+-- name: CreatePromoCode :one
+INSERT INTO promo_codes (event_id, name, code, discount_type, discount_value, applies_to, max_uses, per_user_limit, ends_at, is_public)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+RETURNING id;
+
+-- name: UpdatePromoCode :execrows
+-- The code and its discount are fixed once it's been used: people were
+-- promised that deal. Everything else can change; max uses can't drop
+-- below what's been used.
+UPDATE promo_codes SET
+    name           = COALESCE(sqlc.narg('name'), name),
+    active         = COALESCE(sqlc.narg('active'), active),
+    is_public      = COALESCE(sqlc.narg('is_public'), is_public),
+    per_user_limit = COALESCE(sqlc.narg('per_user_limit'), per_user_limit),
+    max_uses       = COALESCE(sqlc.narg('max_uses'), max_uses),
+    ends_at        = CASE WHEN sqlc.arg('set_ends_at')::boolean THEN sqlc.narg('ends_at')::timestamptz ELSE ends_at END
+WHERE id = sqlc.arg('id') AND event_id = sqlc.arg('event_id')
+  AND (sqlc.narg('max_uses')::integer IS NULL OR sqlc.narg('max_uses')::integer = 0 OR sqlc.narg('max_uses')::integer >= uses);
+
+-- name: DeletePromoCode :execrows
+-- Only one nobody has used; a used code is deactivated instead.
+DELETE FROM promo_codes p WHERE p.id = $1 AND p.event_id = $2 AND p.uses = 0
+  AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.promo_code_id = p.id);
+
+-- name: PromoPreview :one
+SELECT p.id, p.discount_type, p.discount_value, p.applies_to, p.max_uses, p.uses, p.per_user_limit, p.ends_at, p.active,
+    (SELECT count(*) FROM orders o WHERE o.promo_code_id = p.id AND o.buyer_id = sqlc.arg('buyer_id')::uuid
+        AND o.status IN ('pending', 'paid'))::integer AS uses_by_buyer,
+    e.fee_mode, e.platform_fee_bps,
+    -- -1 when no tier was named (or it isn't this event's).
+    COALESCE((SELECT t.price_kobo FROM ticket_tiers t WHERE t.id = sqlc.narg('tier_id')::uuid AND t.event_id = p.event_id), -1)::bigint AS tier_price_kobo
+FROM promo_codes p JOIN events e ON e.id = p.event_id
+WHERE p.event_id = sqlc.arg('event_id')::uuid AND p.code = sqlc.arg('code')::citext AND e.status = 'published';
+
+-- name: JoinWaitlist :one
+-- Joining is only for a date that's sold out (every tier), and only once.
+WITH target AS (
+    SELECT d.id, d.event_id FROM event_occurrences d JOIN events e ON e.id = d.event_id
+    WHERE d.id = sqlc.arg('date_id')::uuid AND d.event_id = sqlc.arg('event_id')::uuid
+      AND d.status = 'scheduled' AND d.ends_at > now() AND e.status = 'published'
+), left_over AS (
+    SELECT COALESCE((SELECT sum(t.quantity) FROM ticket_tiers t, target x WHERE t.event_id = x.event_id), 0)
+         - COALESCE((SELECT sum(ts.sold + ts.held) FROM tier_sales ts, target x WHERE ts.occurrence_id = x.id), 0) AS seats
+), joined AS (
+    INSERT INTO waitlist_entries (date_id, event_id, user_id, quantity)
+    SELECT x.id, x.event_id, sqlc.arg('user_id')::uuid, sqlc.arg('quantity')::smallint FROM target x, left_over l WHERE l.seats <= 0
+    ON CONFLICT (date_id, user_id) DO UPDATE SET quantity = EXCLUDED.quantity
+    RETURNING 1
+)
+SELECT EXISTS (SELECT 1 FROM target) AS found, (SELECT seats FROM left_over)::integer AS seats_left, EXISTS (SELECT 1 FROM joined) AS joined;
+
+-- name: LeaveWaitlist :exec
+DELETE FROM waitlist_entries WHERE date_id = $1 AND user_id = $2;
+
+-- name: WaitlistToNotify :many
+-- People to tell that seats came back: on each date with seats free, the
+-- earliest waiters until their numbers cover what's free. Marked as told in
+-- the same statement, so nobody is told twice.
+WITH open_dates AS (
+    SELECT d.id AS date_id,
+        COALESCE((SELECT sum(t.quantity) FROM ticket_tiers t WHERE t.event_id = d.event_id), 0)
+        - COALESCE((SELECT sum(ts.sold + ts.held) FROM tier_sales ts WHERE ts.occurrence_id = d.id), 0) AS available
+    FROM event_occurrences d JOIN events e ON e.id = d.event_id
+    WHERE d.status = 'scheduled' AND d.ends_at > now() AND e.status = 'published'
+      AND EXISTS (SELECT 1 FROM waitlist_entries w WHERE w.date_id = d.id AND w.notified_at IS NULL)
+), ranked AS (
+    SELECT w.date_id, w.user_id, w.quantity, o.available,
+        sum(w.quantity) OVER (PARTITION BY w.date_id ORDER BY w.created_at, w.user_id) AS running
+    FROM waitlist_entries w JOIN open_dates o ON o.date_id = w.date_id
+    WHERE w.notified_at IS NULL AND o.available > 0
+)
+UPDATE waitlist_entries w SET notified_at = now()
+FROM ranked r, users u, event_occurrences d, events e
+WHERE w.date_id = r.date_id AND w.user_id = r.user_id AND r.running - r.quantity < r.available
+  AND u.id = w.user_id AND u.deleted_at IS NULL AND d.id = w.date_id AND e.id = d.event_id
+RETURNING u.email, u.full_name, e.id AS event_id, e.name AS event_name, d.id AS date_id, d.starts_at, e.timezone;
+
+-- name: ReceiptsDue :many
+-- Paid orders still owed a receipt, marked as sent in the same statement.
+UPDATE orders o SET receipt_sent_at = now()
+FROM users u, events e, event_occurrences d, ticket_tiers t
+WHERE o.id IN (SELECT r.id FROM orders r WHERE r.status = 'paid' AND r.receipt_sent_at IS NULL
+               ORDER BY r.paid_at LIMIT 200 FOR UPDATE SKIP LOCKED)
+  AND u.id = o.buyer_id AND e.id = o.event_id AND d.id = o.date_id AND t.id = o.tier_id
+RETURNING o.id, o.kind, o.quantity, o.unit_total_kobo, o.add_ons_kobo, o.total_kobo, o.currency, o.paid_at, o.payment_reference,
+    u.email, u.full_name, (u.deleted_at IS NOT NULL)::boolean AS buyer_deleted, e.name AS event_name, e.address, e.timezone,
+    d.starts_at, t.name AS tier_name;
+
+-- name: SendTicket :one
+-- Offers a ticket to someone. It stays the sender's until they accept.
+-- Only a valid ticket for a date still to come, never to yourself, a
+-- deleted account, or across a block. An offer that ran out is cleared
+-- first, so the ticket can be offered again.
+WITH recipient AS (
+    SELECT u.id FROM users u
+    WHERE u.deleted_at IS NULL AND (u.id = sqlc.narg('to_user_id')::uuid OR u.handle = sqlc.narg('to_handle')::citext)
+      AND u.id <> sqlc.arg('from_user_id')::uuid
+      AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = u.id AND b.blocked_id = sqlc.arg('from_user_id')::uuid)
+                                              OR (b.blocker_id = sqlc.arg('from_user_id')::uuid AND b.blocked_id = u.id))
+), ticket AS (
+    SELECT k.id, d.ends_at FROM tickets k JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
+    WHERE k.id = sqlc.arg('ticket_id')::uuid AND k.holder_id = sqlc.arg('from_user_id')::uuid AND k.status = 'valid' AND d.ends_at > now()
+), stale AS (
+    UPDATE ticket_transfers SET status = 'cancelled', responded_at = now()
+    WHERE ticket_id = sqlc.arg('ticket_id')::uuid AND status = 'pending' AND expires_at <= now()
+), offered AS (
+    INSERT INTO ticket_transfers (ticket_id, from_user_id, to_user_id, expires_at)
+    SELECT t.id, sqlc.arg('from_user_id')::uuid, r.id, least(now() + interval '72 hours', t.ends_at)
+    FROM ticket t, recipient r
+    RETURNING id
+)
+SELECT EXISTS (SELECT 1 FROM ticket) AS ticket_ok, EXISTS (SELECT 1 FROM recipient) AS recipient_ok,
+    COALESCE((SELECT id::text FROM offered), '')::text AS transfer_id;
+
+-- name: AcceptTransfer :one
+-- Taking an offered ticket. In one statement the ticket changes hands, gets
+-- a new code and barcode version (so the sender's copy stops working at the
+-- door), and the offer is marked accepted.
+WITH moved AS (
+    UPDATE tickets k SET holder_id = tr.to_user_id, barcode_version = k.barcode_version + 1, code = sqlc.arg('new_code')::text,
+        attendee_name = ''
+    FROM ticket_transfers tr, event_occurrences d
+    WHERE tr.id = sqlc.arg('transfer_id')::uuid AND tr.to_user_id = sqlc.arg('user_id')::uuid AND tr.status = 'pending'
+      AND tr.expires_at > now() AND k.id = tr.ticket_id AND k.holder_id = tr.from_user_id AND k.status = 'valid'
+      AND d.id = k.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+    RETURNING k.id
+)
+UPDATE ticket_transfers SET status = 'accepted', responded_at = now()
+WHERE id = sqlc.arg('transfer_id')::uuid AND EXISTS (SELECT 1 FROM moved)
+RETURNING ticket_id;
+
+-- name: RespondToTransfer :execrows
+-- Declining (by the recipient) or cancelling (by the sender) an open offer.
+UPDATE ticket_transfers SET status = sqlc.arg('status')::text, responded_at = now()
+WHERE id = sqlc.arg('transfer_id') AND status = 'pending'
+  AND ((sqlc.arg('status')::text = 'declined' AND to_user_id = sqlc.arg('user_id')::uuid)
+    OR (sqlc.arg('status')::text = 'cancelled' AND from_user_id = sqlc.arg('user_id')::uuid));
+
+-- name: Transfers :many
+-- Open offers to and from someone.
+SELECT tr.id, tr.ticket_id, tr.created_at, tr.expires_at, (tr.to_user_id = sqlc.arg('user_id')::uuid) AS incoming,
+    f.full_name AS from_name, f.handle AS from_handle, f.avatar_url AS from_avatar,
+    r.full_name AS to_name, r.handle AS to_handle,
+    e.id AS event_id, e.name AS event_name, e.image_url, d.id AS date_id, d.starts_at, d.ends_at, t.name AS tier_name
+FROM ticket_transfers tr
+JOIN users f ON f.id = tr.from_user_id
+JOIN users r ON r.id = tr.to_user_id
+JOIN tickets k ON k.id = tr.ticket_id
+JOIN events e ON e.id = k.event_id
+JOIN event_occurrences d ON d.id = k.date_id
+JOIN ticket_tiers t ON t.id = k.tier_id
+WHERE tr.status = 'pending' AND tr.expires_at > now()
+  AND (tr.to_user_id = sqlc.arg('user_id')::uuid OR tr.from_user_id = sqlc.arg('user_id')::uuid)
+ORDER BY tr.created_at DESC
+LIMIT 100;
+
+-- name: CancelDates :one
+-- Calls off dates (one, or every one still to come when the whole event is
+-- cancelled) in one statement: the dates, their tickets, checkouts in
+-- progress (whose holds go back), refunds for every paid order, and a
+-- message to everyone holding tickets.
+WITH target_dates AS (
+    UPDATE event_occurrences d SET status = 'cancelled', cancelled_at = now()
+    WHERE d.event_id = sqlc.arg('event_id')::uuid AND d.status = 'scheduled'
+      AND (d.id = sqlc.narg('date_id')::uuid OR (sqlc.narg('date_id')::uuid IS NULL AND d.ends_at > now()))
+    RETURNING d.id
+), event_cancelled AS (
+    UPDATE events SET status = 'cancelled', cancelled_at = now(), cancellation_reason = sqlc.arg('reason')::text, updated_at = now()
+    WHERE id = sqlc.arg('event_id')::uuid AND sqlc.narg('date_id')::uuid IS NULL AND status <> 'cancelled'
+), tickets_off AS (
+    UPDATE tickets k SET status = 'cancelled' FROM target_dates d WHERE k.date_id = d.id AND k.status = 'valid'
+    RETURNING k.id
+), checkouts_off AS (
+    UPDATE orders o SET status = 'cancelled', updated_at = now() FROM target_dates d
+    WHERE o.date_id = d.id AND o.status = 'pending'
+    RETURNING o.id
+), released AS (
+    SELECT release_order_holds(c.id) FROM checkouts_off c
+), refunds_owed AS (
+    INSERT INTO refunds (order_id, amount_kobo, reason)
+    SELECT o.id, o.total_kobo, CASE WHEN sqlc.narg('date_id')::uuid IS NULL THEN 'event_cancelled' ELSE 'date_cancelled' END
+    FROM orders o JOIN target_dates d ON d.id = o.date_id
+    WHERE o.status = 'paid' AND o.total_kobo > 0
+    ON CONFLICT (order_id) DO NOTHING
+    RETURNING amount_kobo
+), told AS (
+    INSERT INTO event_updates (event_id, date_id, kind, message, author_id)
+    SELECT sqlc.arg('event_id')::uuid, sqlc.narg('date_id')::uuid, 'cancelled', sqlc.arg('message')::text, sqlc.arg('author_id')::uuid
+    WHERE EXISTS (SELECT 1 FROM target_dates)
+)
+SELECT (SELECT count(*) FROM target_dates)::integer AS dates, (SELECT count(*) FROM tickets_off)::integer AS tickets,
+    (SELECT count(*) FROM refunds_owed)::integer AS refunds, COALESCE((SELECT sum(amount_kobo) FROM refunds_owed), 0)::bigint AS refund_kobo;
+
+-- name: QueueRefundsDue :exec
+-- Money that came in but couldn't become tickets goes back too.
+INSERT INTO refunds (order_id, amount_kobo, reason)
+SELECT o.id, o.total_kobo, 'unfulfillable_payment' FROM orders o
+WHERE o.status = 'refund_due' AND o.total_kobo > 0
+ON CONFLICT (order_id) DO NOTHING;
+
+-- name: ClaimRefunds :many
+-- Refunds ready to send. Claimed for 10 minutes, so two workers never
+-- send the same one; a crash mid-send just retries after that.
+UPDATE refunds r SET next_attempt_at = now() + interval '10 minutes', attempts = r.attempts + 1
+FROM orders o
+WHERE r.id IN (SELECT q.id FROM refunds q WHERE q.status = 'queued' AND q.next_attempt_at <= now()
+               ORDER BY q.next_attempt_at LIMIT 50 FOR UPDATE SKIP LOCKED)
+  AND o.id = r.order_id
+RETURNING r.id, r.order_id, r.amount_kobo, r.attempts, o.payment_reference, o.currency, o.buyer_id;
+
+-- name: RefundSubmitted :exec
+WITH done AS (
+    UPDATE refunds rf SET status = 'submitted', submitted_at = now(), last_error = '' WHERE rf.id = sqlc.arg('refund_id')::uuid
+    RETURNING rf.order_id
+)
+UPDATE orders o SET status = 'refunded', updated_at = now() FROM done WHERE o.id = done.order_id;
+
+-- name: RefundFailed :exec
+-- Tries again later, backing off; after 8 tries it waits for a person.
+UPDATE refunds SET last_error = sqlc.arg('error')::text,
+    status = CASE WHEN attempts >= 8 THEN 'failed' ELSE 'queued' END,
+    next_attempt_at = now() + (interval '1 minute' * power(2, least(attempts, 10)))
+WHERE id = sqlc.arg('refund_id');
+
+-- name: AddAnnouncement :one
+INSERT INTO event_updates (event_id, date_id, kind, message, author_id)
+SELECT e.id, sqlc.narg('date_id')::uuid, 'announcement', sqlc.arg('message')::text, sqlc.arg('author_id')::uuid
+FROM events e WHERE e.id = sqlc.arg('event_id')::uuid AND e.organizer_id = sqlc.arg('author_id')::uuid
+  AND (sqlc.narg('date_id')::uuid IS NULL OR EXISTS (SELECT 1 FROM event_occurrences d WHERE d.id = sqlc.narg('date_id')::uuid AND d.event_id = e.id))
+RETURNING id;
+
+-- name: ClaimEventUpdates :many
+-- Messages ready to go out. Each waits a couple of minutes so a burst of
+-- edits becomes one email.
+UPDATE event_updates u SET sent_at = now()
+FROM events e
+WHERE u.id IN (SELECT q.id FROM event_updates q WHERE q.sent_at IS NULL AND q.created_at < now() - interval '2 minutes'
+               ORDER BY q.created_at LIMIT 200 FOR UPDATE SKIP LOCKED)
+  AND e.id = u.event_id
+RETURNING u.id, u.event_id, u.date_id, u.kind, u.message, u.created_at, e.name AS event_name;
+
+-- name: UpdateRecipients :many
+-- Everyone holding a ticket for a date still to come (or the one date
+-- named). For a cancellation, the tickets just called off count.
+SELECT DISTINCT u.email, u.full_name
+FROM tickets k
+JOIN users u ON u.id = k.holder_id AND u.deleted_at IS NULL
+JOIN event_occurrences d ON d.id = k.date_id
+WHERE k.event_id = sqlc.arg('event_id')::uuid
+  AND (sqlc.narg('date_id')::uuid IS NULL OR k.date_id = sqlc.narg('date_id')::uuid)
+  AND d.ends_at > now() - interval '1 day'
+  AND (k.status = 'valid' OR (sqlc.arg('cancelled')::boolean AND k.status = 'cancelled'));

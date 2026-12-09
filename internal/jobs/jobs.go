@@ -59,6 +59,30 @@ func (q *Queue) EnqueueEmail(ctx context.Context, tx pgx.Tx, message mail.Messag
 	return nil
 }
 
+// EnqueueEmails queues many emails inside tx in one round trip, for
+// messages to everyone holding tickets for an event.
+func (q *Queue) EnqueueEmails(ctx context.Context, tx pgx.Tx, messages []mail.Message) error {
+	if len(messages) == 0 {
+		return nil
+	}
+	params := make([]river.InsertManyParams, 0, len(messages))
+	for _, message := range messages {
+		encoded, err := json.Marshal(message)
+		if err != nil {
+			return err
+		}
+		sealed, err := q.cipher.Encrypt(string(encoded), sealContext)
+		if err != nil {
+			return err
+		}
+		params = append(params, river.InsertManyParams{Args: SendEmailArgs{Sealed: sealed}})
+	}
+	if _, err := q.client.InsertManyTx(ctx, tx, params); err != nil {
+		return fmt.Errorf("jobs: queueing %d emails: %w", len(messages), err)
+	}
+	return nil
+}
+
 type sendEmailWorker struct {
 	river.WorkerDefaults[SendEmailArgs]
 	mailer mail.Mailer

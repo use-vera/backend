@@ -38,11 +38,21 @@ func newEvent() map[string]any {
 // dateID is empty), the way checkout will.
 func sell(t *testing.T, a *testapp.App, tierID, dateID string, count int) {
 	t.Helper()
+	// The seats, and the paid order they came from, as checkout records them.
 	_, err := a.Pool.Exec(context.Background(), `
-		INSERT INTO tier_sales (occurrence_id, tier_id, sold)
-		SELECT COALESCE(NULLIF($2, '')::uuid, (SELECT o.id FROM event_occurrences o JOIN ticket_tiers t ON t.event_id = o.event_id
-			WHERE t.id = $1 ORDER BY o.starts_at LIMIT 1)), $1, $3
-		ON CONFLICT (occurrence_id, tier_id) DO UPDATE SET sold = EXCLUDED.sold`, tierID, dateID, count)
+		WITH target AS (
+			SELECT t.id AS tier_id, t.event_id, e.organizer_id,
+				COALESCE(NULLIF($2, '')::uuid, (SELECT o.id FROM event_occurrences o WHERE o.event_id = t.event_id ORDER BY o.starts_at LIMIT 1)) AS date_id
+			FROM ticket_tiers t JOIN events e ON e.id = t.event_id WHERE t.id = $1
+		), seats AS (
+			INSERT INTO tier_sales (occurrence_id, tier_id, sold)
+			SELECT date_id, tier_id, $3 FROM target
+			ON CONFLICT (occurrence_id, tier_id) DO UPDATE SET sold = EXCLUDED.sold
+		)
+		INSERT INTO orders (buyer_id, event_id, date_id, tier_id, quantity, status, unit_base_kobo, unit_fee_kobo,
+			unit_total_kobo, total_kobo, fee_mode, platform_fee_bps, expires_at, paid_at)
+		SELECT organizer_id, event_id, date_id, tier_id, least($3, 10), 'paid', 0, 0, 0, 0, 'absorbed', 0, now(), now() FROM target`,
+		tierID, dateID, count)
 	if err != nil {
 		t.Fatal(err)
 	}

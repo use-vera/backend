@@ -9,6 +9,36 @@ import (
 	"time"
 )
 
+type AddOn struct {
+	ID                string
+	EventID           string
+	Name              string
+	Description       string
+	PriceKobo         int64
+	Redemption        string
+	Location          string
+	MaxPerTicket      int16
+	TransfersOnResale bool
+	Active            bool
+	SortOrder         int32
+	CreatedAt         time.Time
+}
+
+type AddOnSale struct {
+	DateID    string
+	VariantID string
+	Sold      int32
+	Held      int32
+}
+
+type AddOnVariant struct {
+	ID        string
+	AddOnID   string
+	Name      string
+	Stock     int32
+	SortOrder int32
+}
+
 type AuditLog struct {
 	ID          int64
 	OccurredAt  time.Time
@@ -37,6 +67,27 @@ type Category struct {
 	IsActive    bool
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+}
+
+type CheckInDevice struct {
+	ID         string
+	EventID    string
+	UserID     string
+	Name       string
+	CreatedAt  time.Time
+	LastSeenAt time.Time
+	RevokedAt  *time.Time
+}
+
+type CheckInScan struct {
+	DeviceID     string
+	ClientScanID string
+	TicketID     *string
+	DateID       string
+	ScannedAt    time.Time
+	Outcome      string
+	Reason       string
+	ReceivedAt   time.Time
 }
 
 type EmailCode struct {
@@ -89,6 +140,9 @@ type Event struct {
 	SavedCount            int32
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
+	RatingCount           int32
+	RatingTotal           int32
+	DoorOpensMinutes      int32
 }
 
 type EventCategory struct {
@@ -106,6 +160,42 @@ type EventOccurrence struct {
 	CreatedAt   time.Time
 }
 
+type EventPage struct {
+	EventID     string
+	Slug        string
+	Status      string
+	Theme       []byte
+	Blocks      []byte
+	Seo         []byte
+	PublishedAt *time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type EventPageSlug struct {
+	Slug      string
+	EventID   string
+	CreatedAt time.Time
+}
+
+type EventRating struct {
+	EventID   string
+	UserID    string
+	DateID    *string
+	Rating    int16
+	Review    string
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+type EventReminder struct {
+	EventID        string
+	UserID         string
+	Enabled        bool
+	OffsetsMinutes []int32
+	UpdatedAt      time.Time
+}
+
 type EventStaff struct {
 	EventID   string
 	UserID    string
@@ -114,10 +204,108 @@ type EventStaff struct {
 	CreatedAt time.Time
 }
 
+type EventUpdate struct {
+	ID        string
+	EventID   string
+	DateID    *string
+	Kind      string
+	Message   string
+	AuthorID  *string
+	CreatedAt time.Time
+	SentAt    *time.Time
+}
+
 type Follow struct {
 	FollowerID  string
 	FollowingID string
 	CreatedAt   time.Time
+}
+
+type Order struct {
+	ID               string
+	BuyerID          string
+	EventID          string
+	DateID           string
+	TierID           string
+	Quantity         int16
+	Status           string
+	UnitBaseKobo     int64
+	UnitFeeKobo      int64
+	UnitTotalKobo    int64
+	TotalKobo        int64
+	FeeMode          string
+	PlatformFeeBps   int32
+	Currency         string
+	AttendeeName     string
+	PaymentReference *string
+	AuthorizationUrl *string
+	AccessCode       *string
+	IdempotencyKey   *string
+	ExpiresAt        time.Time
+	PaidAt           *time.Time
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+	Kind             string
+	UpgradeTicketID  *string
+	PromoCodeID      *string
+	UnitDiscountKobo int64
+	AddOnsKobo       int64
+	ReceiptSentAt    *time.Time
+}
+
+type OrderAddOn struct {
+	OrderID          string
+	VariantID        string
+	AddOnID          string
+	Quantity         int16
+	UnitBaseKobo     int64
+	UnitFeeKobo      int64
+	UnitDiscountKobo int64
+	UnitTotalKobo    int64
+	Redeemed         int16
+}
+
+type PaymentEvent struct {
+	ID         int64
+	Provider   string
+	Source     string
+	EventType  string
+	Reference  string
+	Status     string
+	AmountKobo *int64
+	Currency   *string
+	Outcome    string
+	ReceivedAt time.Time
+}
+
+type PromoCode struct {
+	ID            string
+	EventID       string
+	Name          string
+	Code          string
+	DiscountType  string
+	DiscountValue int64
+	AppliesTo     string
+	MaxUses       int32
+	PerUserLimit  int16
+	Uses          int32
+	EndsAt        *time.Time
+	IsPublic      bool
+	Active        bool
+	CreatedAt     time.Time
+}
+
+type Refund struct {
+	ID            string
+	OrderID       string
+	AmountKobo    int64
+	Reason        string
+	Status        string
+	Attempts      int32
+	LastError     string
+	NextAttemptAt time.Time
+	SubmittedAt   *time.Time
+	CreatedAt     time.Time
 }
 
 type SavedEvent struct {
@@ -147,6 +335,29 @@ type Session struct {
 	PushRegisteredAt    *time.Time
 }
 
+type Ticket struct {
+	ID               string
+	Code             string
+	OrderID          string
+	EventID          string
+	DateID           string
+	TierID           string
+	BuyerID          string
+	HolderID         string
+	Status           string
+	AttendeeName     string
+	UnitBaseKobo     int64
+	UnitFeeKobo      int64
+	UnitTotalKobo    int64
+	UsedAt           *time.Time
+	UsedBy           *string
+	CreatedAt        time.Time
+	UnitDiscountKobo int64
+	BarcodeVersion   int32
+	UpdatedAt        time.Time
+	UsedDeviceID     *string
+}
+
 type TicketTier struct {
 	ID             string
 	EventID        string
@@ -161,10 +372,22 @@ type TicketTier struct {
 	CreatedAt      time.Time
 }
 
+type TicketTransfer struct {
+	ID          string
+	TicketID    string
+	FromUserID  string
+	ToUserID    string
+	Status      string
+	CreatedAt   time.Time
+	ExpiresAt   time.Time
+	RespondedAt *time.Time
+}
+
 type TierSale struct {
 	OccurrenceID string
 	TierID       string
 	Sold         int32
+	Held         int32
 }
 
 type User struct {
@@ -209,4 +432,13 @@ type Venue struct {
 	Location       interface{}
 	Verified       bool
 	CreatedAt      time.Time
+}
+
+type WaitlistEntry struct {
+	DateID     string
+	EventID    string
+	UserID     string
+	Quantity   int16
+	CreatedAt  time.Time
+	NotifiedAt *time.Time
 }

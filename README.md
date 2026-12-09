@@ -4,10 +4,11 @@ The Go and Postgres backend for Vera. It replaces the Node.js and MongoDB
 backend on the `main` branch of this repository. The full plan is in the app
 repository at `strategy/backend-v2-plan.md`.
 
-Status: milestone 1 (identity) is built. Milestone 2 (events and discovery)
-is mostly built: events with tiers, recurring dates, door staff, the event
-page and saved events; and discovery (Home, Discover, the map, the calendar
-and search). Custom pages, ratings and reminders are next.
+Status: milestones 1 to 4 are built: identity; events and discovery;
+tickets and payments (checkout, Paystack, add-ons, promo codes, waitlist,
+receipts, upgrades); and the door (online and offline check-in, door
+phones, sending tickets, cancellations with refunds, messages to ticket
+holders). Milestone 5 (money: ledger, payouts, resale) is next.
 
 To try the API, import `api/postman/vera-v2.postman_collection.json` into
 Postman, set `email`, and run "1. Sign in" (the code is in `make worker`'s output).
@@ -41,6 +42,9 @@ make run
 
 The API listens on `http://localhost:8080`. `GET /health` says the process is
 up; `GET /ready` says it can reach Postgres and Redis.
+
+`go run ./cmd/api`, `go run ./cmd/worker` and `go run ./cmd/migrate` read
+`.env` themselves when run locally (never in staging or production).
 
 Emails are sent by the worker, so run it in a second terminal:
 
@@ -90,6 +94,10 @@ other projects.
 | `internal/people` | Public profiles, following, blocking, people search |
 | `internal/events` | Categories, venues, events and their tiers, door staff, the event page, saved events |
 | `internal/discovery` | Home, Discover, the map, the calendar and search |
+| `internal/pages` | Event landing pages: themes, checked blocks, addresses that never die |
+| `internal/tickets` | Checkout, seat holds, Paystack confirmation, the wallet, signed barcodes |
+| `internal/door` | Check-in online and offline, the door list, door phones |
+| `internal/paystack` | The Paystack client and webhook signatures |
 | `internal/geo` | Which country a point is in |
 | `internal/cursor` | Page cursors for lists |
 | `internal/testapp` | The whole API against the local database, for integration tests |

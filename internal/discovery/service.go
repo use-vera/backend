@@ -62,6 +62,15 @@ type HomeCard struct {
 	Card
 	Match         *Match `json:"match,omitempty"`
 	SavesThisWeek int32  `json:"savesThisWeek,omitempty"`
+	// FriendsGoing names up to 3 people the viewer follows who are going.
+	FriendsGoing      []string `json:"friendsGoing"`
+	FriendsGoingCount int      `json:"friendsGoingCount"`
+}
+
+// NextNight is the viewer's next date with tickets.
+type NextNight struct {
+	Card
+	Tickets int32 `json:"tickets"`
 }
 
 type HomeDay struct {
@@ -73,6 +82,10 @@ type HomeDay struct {
 // and "trending" join it once tickets exist.
 type Home struct {
 	City string `json:"city"`
+	// NextNight is the soonest date the viewer holds tickets for, if any.
+	NextNight *NextNight `json:"nextNight"`
+	// FriendsGoing is where the people the viewer follows are going.
+	FriendsGoing []HomeCard `json:"friendsGoing"`
 	// ForYou is ranked by the person's scenes and the hosts they follow.
 	ForYou []HomeCard `json:"forYou"`
 	// Weekend is this Friday to Sunday, day by day.
@@ -106,6 +119,14 @@ func score(row discoverydb.HomeCandidatesRow, preferred map[string]bool) *Match 
 		match.Score += 15
 		match.Reasons = append(match.Reasons, "A host you follow")
 	}
+	if n := len(row.FriendsGoing); n > 0 {
+		match.Score += min(15, n*6)
+		if n == 1 {
+			match.Reasons = append(match.Reasons, "A friend is going")
+		} else {
+			match.Reasons = append(match.Reasons, fmt.Sprintf("%d friends are going", n))
+		}
+	}
 	if len(match.Reasons) == 0 {
 		return nil
 	}
@@ -113,7 +134,11 @@ func score(row discoverydb.HomeCandidatesRow, preferred map[string]bool) *Match 
 }
 
 func homeCard(row discoverydb.HomeCandidatesRow, match *Match) HomeCard {
-	return HomeCard{Match: match, SavesThisWeek: row.SavesThisWeek, Card: card(
+	friends := row.FriendsGoing
+	if friends == nil {
+		friends = []string{}
+	}
+	return HomeCard{Match: match, SavesThisWeek: row.SavesThisWeek, FriendsGoing: friends[:min(len(friends), 3)], FriendsGoingCount: len(friends), Card: card(
 		row.DateID, row.StartsAt, row.EndsAt, row.ID, row.Status, row.Name, row.ImageUrl, row.Recurrence, row.Timezone,
 		row.Address, row.City, row.IsPaid, row.PriceFromKobo, row.Currency, row.VenueName, row.Saved)}
 }
@@ -126,7 +151,7 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	if err != nil {
 		return Home{}, err
 	}
-	home := Home{City: me.City, ForYou: []HomeCard{}, Weekend: []HomeDay{}, StartHere: []HomeCard{}}
+	home := Home{City: me.City, ForYou: []HomeCard{}, FriendsGoing: []HomeCard{}, Weekend: []HomeDay{}, StartHere: []HomeCard{}}
 	if err := json.Unmarshal(me.Scenes, &home.Scenes); err != nil {
 		return Home{}, fmt.Errorf("discovery: reading scenes: %w", err)
 	}
@@ -168,6 +193,25 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	slices.SortStableFunc(picks, func(a, b ranked) int { return b.match.Score - a.match.Score })
 	for _, r := range picks[:min(len(picks), 10)] {
 		home.ForYou = append(home.ForYou, homeCard(r.row, r.match))
+	}
+
+	var social []ranked
+	for _, r := range next {
+		if len(r.row.FriendsGoing) > 0 {
+			social = append(social, r)
+		}
+	}
+	slices.SortStableFunc(social, func(a, b ranked) int { return len(b.row.FriendsGoing) - len(a.row.FriendsGoing) })
+	for _, r := range social[:min(len(social), 8)] {
+		home.FriendsGoing = append(home.FriendsGoing, homeCard(r.row, r.match))
+	}
+
+	if night, err := s.queries.NextNight(ctx, viewer.UserID); err == nil {
+		home.NextNight = &NextNight{Tickets: night.Tickets, Card: card(night.DateID, night.StartsAt, night.EndsAt, night.ID, night.Status,
+			night.Name, night.ImageUrl, night.Recurrence, night.Timezone, night.Address, night.City, night.IsPaid,
+			night.PriceFromKobo, night.Currency, night.VenueName, false)}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return Home{}, err
 	}
 
 	if len(home.ForYou) == 0 {

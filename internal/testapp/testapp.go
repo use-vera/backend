@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,14 +31,26 @@ import (
 	"github.com/use-vera/backend/internal/config"
 	"github.com/use-vera/backend/internal/db"
 	"github.com/use-vera/backend/internal/discovery"
+	"github.com/use-vera/backend/internal/door"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/mail"
+	"github.com/use-vera/backend/internal/pages"
+	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/people"
 	"github.com/use-vera/backend/internal/ratelimit"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
+	"github.com/use-vera/backend/internal/tickets"
 )
+
+// EnqueueEmails keeps each of a batch of emails.
+func (o *Outbox) EnqueueEmails(ctx context.Context, tx pgx.Tx, messages []mail.Message) error {
+	for _, message := range messages {
+		o.EnqueueEmail(ctx, tx, message)
+	}
+	return nil
+}
 
 // outbox stands in for the job queue and keeps the emails "sent".
 type Outbox struct {
@@ -73,6 +86,13 @@ type App struct {
 	Pool    *pgxpool.Pool
 	Outbox  *Outbox
 	Tokens  *auth.Tokens
+
+	attended *attendance
+	// Paystack is a fake Paystack the tickets service talks to.
+	Paystack *FakePaystack
+	Tickets  *tickets.Service
+	// TicketPublicKey checks barcodes, as a door scanner would.
+	TicketPublicKey ed25519.PublicKey
 }
 
 func New(t *testing.T) *App {
@@ -94,15 +114,27 @@ func New(t *testing.T) *App {
 	rand.Read(fieldKey)
 	cipher, _ := secure.NewFieldCipher(fieldKey)
 	_, private, _ := ed25519.GenerateKey(rand.Reader)
+	_, ticketKey, _ := ed25519.GenerateKey(rand.Reader)
 	tokens := auth.NewTokens(private, 15*time.Minute)
 	revocations := identity.NewRevocations(cache, 15*time.Minute)
 	box := &Outbox{messages: map[string]mail.Message{}}
 
 	eventsService := events.NewService(pool, 500)
+	fake := newFakePaystack(t)
+	ticketsService, err := tickets.NewService(tickets.Options{
+		Pool: pool, Paystack: paystack.New(fakePaystackSecret, fake.server.URL),
+		TicketKey: ticketKey, ReturnURLs: []string{"vera://checkout/done", "https://vera.tickets/checkout/done"},
+		Emails: box,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	attended := &attendance{dates: map[string]string{}, fallback: ticketsService.Attendance}
+	eventsService.SetAttendance(attended.check)
 	service, err := identity.NewService(identity.Options{
 		Pool: pool, Tokens: tokens, Cipher: cipher, FieldKey: fieldKey,
 		Emails: box, Revocations: revocations, RefreshTTL: 30 * 24 * time.Hour,
-		DeletionBlockers: []identity.DeletionBlockers{eventsService.HostingBlocker},
+		DeletionBlockers: []identity.DeletionBlockers{eventsService.HostingBlocker, ticketsService.DeletionBlockers},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -112,13 +144,17 @@ func New(t *testing.T) *App {
 	peopleService := people.NewService(pool)
 	peopleHandlers := people.NewHandlers(peopleService, tokens, revocations, limiter)
 	eventsHandlers := events.NewHandlers(eventsService, tokens, revocations, limiter)
+	pagesHandlers := pages.NewHandlers(pages.NewService(pool, eventsService), tokens, revocations, limiter)
+	ticketsHandlers := tickets.NewHandlers(ticketsService, tokens, revocations, limiter)
+	doorHandlers := door.NewHandlers(door.NewService(pool, ticketKey), tokens, revocations, limiter)
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
-		t: t, Pool: pool, Outbox: box, Tokens: tokens,
+		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService,
+		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes},
 		}),
 	}
 }
@@ -137,6 +173,12 @@ var queriesPattern = regexp.MustCompile(`desc="(\d+) queries"`)
 // Call sends one request to /v2+path and decodes the envelope.
 func (a *App) Call(method, path, token string, body any) Response {
 	a.t.Helper()
+	return a.callFrom("", method, path, token, body)
+}
+
+// callFrom is Call from a given client address ("" for the default).
+func (a *App) callFrom(address, method, path, token string, body any) Response {
+	a.t.Helper()
 	var reader *bytes.Reader
 	if body != nil {
 		encoded, _ := json.Marshal(body)
@@ -145,6 +187,9 @@ func (a *App) Call(method, path, token string, body any) Response {
 		reader = bytes.NewReader(nil)
 	}
 	request := httptest.NewRequest(method, "/v2"+path, reader)
+	if address != "" {
+		request.RemoteAddr = address
+	}
 	if body != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
@@ -195,12 +240,16 @@ func Session(data map[string]any) (access, refresh, id string) {
 func (a *App) SignUp(name string) SignedIn {
 	a.t.Helper()
 	email := NewEmail()
-	a.Call("POST", "/auth/code", "", map[string]any{"email": email}).Expect(a.t, 200, "")
-	verified := a.Call("POST", "/auth/code/verify", "", map[string]any{"email": email, "code": a.Outbox.Code(a.t, email)}).Expect(a.t, 200, "")
+	// Each person signs up from their own phone, so many sign-ups in one
+	// test don't trip the per-address limits.
+	signups := addressCounter.Add(1)
+	address := fmt.Sprintf("10.%d.%d.%d:4000", (signups>>16)&255, (signups>>8)&255, signups&255)
+	a.callFrom(address, "POST", "/auth/code", "", map[string]any{"email": email}).Expect(a.t, 200, "")
+	verified := a.callFrom(address, "POST", "/auth/code/verify", "", map[string]any{"email": email, "code": a.Outbox.Code(a.t, email)}).Expect(a.t, 200, "")
 	if verified.Data["status"] != "needs_profile" {
 		a.t.Fatalf("a new email should need a profile, got %v", verified.Data)
 	}
-	created := a.Call("POST", "/auth/signup", "", map[string]any{
+	created := a.callFrom(address, "POST", "/auth/signup", "", map[string]any{
 		"signupToken": verified.Data["signupToken"], "fullName": name, "phoneNumber": "+234 801 234 5678",
 		"device": map[string]any{"name": "Test iPhone", "platform": "ios", "appVersion": "2.0.0"},
 	}).Expect(a.t, 201, "")
@@ -242,3 +291,65 @@ func (o *Outbox) Has(email string) bool {
 	_, ok := o.messages[email]
 	return ok
 }
+
+// attendance stands in for tickets and the door until they exist.
+type attendance struct {
+	mu       sync.Mutex
+	dates    map[string]string // user/event -> date attended
+	fallback func(ctx context.Context, userID, eventID string) (string, bool, error)
+}
+
+func (a *attendance) check(ctx context.Context, userID, eventID string) (string, bool, error) {
+	a.mu.Lock()
+	date, ok := a.dates[userID+"/"+eventID]
+	a.mu.Unlock()
+	if ok {
+		return date, true, nil
+	}
+	return a.fallback(ctx, userID, eventID)
+}
+
+// Attend records that someone went to a date of an event.
+func (a *App) Attend(userID, eventID, dateID string) {
+	a.attended.mu.Lock()
+	defer a.attended.mu.Unlock()
+	a.attended.dates[userID+"/"+eventID] = dateID
+}
+
+// Raw sends a request with a body as-is and extra headers, for webhooks.
+func (a *App) Raw(method, path string, body []byte, headers map[string]string) Response {
+	a.t.Helper()
+	request := httptest.NewRequest(method, "/v2"+path, bytes.NewReader(body))
+	for key, value := range headers {
+		request.Header.Set(key, value)
+	}
+	recorder := httptest.NewRecorder()
+	a.handler.ServeHTTP(recorder, request)
+	var envelope struct {
+		Code    string         `json:"code"`
+		Message string         `json:"message"`
+		Data    map[string]any `json:"data"`
+	}
+	json.Unmarshal(recorder.Body.Bytes(), &envelope)
+	queries := -1
+	if match := queriesPattern.FindStringSubmatch(recorder.Header().Get("Server-Timing")); match != nil {
+		queries, _ = strconv.Atoi(match[1])
+	}
+	return Response{Status: recorder.Code, Code: envelope.Code, Message: envelope.Message, Data: envelope.Data, Queries: queries, Header: recorder.Header()}
+}
+
+// CallWith is Call with extra headers.
+func (a *App) CallWith(method, path, token string, body any, headers map[string]string) Response {
+	a.t.Helper()
+	encoded, _ := json.Marshal(body)
+	all := map[string]string{"Content-Type": "application/json"}
+	for key, value := range headers {
+		all[key] = value
+	}
+	if token != "" {
+		all["Authorization"] = "Bearer " + token
+	}
+	return a.Raw(method, path, encoded, all)
+}
+
+var addressCounter atomic.Int64

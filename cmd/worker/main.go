@@ -17,7 +17,9 @@ import (
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/jobs"
 	"github.com/use-vera/backend/internal/mail"
+	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/secure"
+	"github.com/use-vera/backend/internal/tickets"
 )
 
 func main() {
@@ -55,15 +57,50 @@ func run() error {
 		mailer = mail.NewResendMailer(cfg.ResendAPIKey, cfg.EmailFrom)
 	}
 
+	queue, err := jobs.NewQueue(pool, cipher)
+	if err != nil {
+		return err
+	}
 	eventsService := events.NewService(pool, cfg.PlatformFeeBps)
-	runner, err := jobs.NewRunner(pool, cipher, mailer, jobs.Periodic{
-		Name: "extend_series", Every: 24 * time.Hour,
-		Run: func(ctx context.Context) error {
-			extended, err := eventsService.ExtendSeries(ctx)
-			slog.Info("stored more dates for repeating events", "events", extended)
-			return err
-		},
+	ticketsService, err := tickets.NewService(tickets.Options{
+		Pool: pool, Paystack: paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL),
+		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Emails: queue,
 	})
+	if err != nil {
+		return err
+	}
+	every := func(name string, interval time.Duration, run func(context.Context) (int, error), message string) jobs.Periodic {
+		return jobs.Periodic{Name: name, Every: interval, Run: func(ctx context.Context) error {
+			done, err := run(ctx)
+			if done > 0 {
+				slog.Info(message, "count", done)
+			}
+			return err
+		}}
+	}
+	runner, err := jobs.NewRunner(pool, cipher, mailer,
+		every("send_receipts", time.Minute, ticketsService.SendReceipts, "sent receipts"),
+		every("notify_waitlists", time.Minute, ticketsService.NotifyWaitlists, "told waitlists seats are back"),
+		every("send_refunds", time.Minute, ticketsService.SendRefunds, "sent refunds to Paystack"),
+		every("send_event_updates", time.Minute, ticketsService.SendEventUpdates, "emailed event updates"),
+		jobs.Periodic{
+			// Seats held by checkouts that ran out of time go back on sale.
+			Name: "expire_holds", Every: time.Minute,
+			Run: func(ctx context.Context) error {
+				released, err := ticketsService.ExpireHolds(ctx)
+				if released > 0 {
+					slog.Info("released seats from expired checkouts", "orders", released)
+				}
+				return err
+			},
+		}, jobs.Periodic{
+			Name: "extend_series", Every: 24 * time.Hour,
+			Run: func(ctx context.Context) error {
+				extended, err := eventsService.ExtendSeries(ctx)
+				slog.Info("stored more dates for repeating events", "events", extended)
+				return err
+			},
+		})
 	if err != nil {
 		return err
 	}

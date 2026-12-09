@@ -23,7 +23,7 @@ INSERT INTO events (
     latitude, longitude, geofence_radius_m, starts_at, ends_at, timezone,
     recurrence, recurrence_interval, recurrence_days, recurrence_day_of_month, recurrence_week_of_month,
     recurrence_weekday, recurrence_until, occurrences_through, series_ends_at,
-    is_paid, price_from_kobo, capacity, platform_fee_bps, fee_mode, published_at
+    is_paid, price_from_kobo, capacity, platform_fee_bps, fee_mode, door_opens_minutes, published_at
 ) VALUES (
     sqlc.arg('organizer_id'), sqlc.narg('venue_id'), sqlc.arg('status'), sqlc.arg('name'), sqlc.arg('description'),
     sqlc.arg('image_url'), sqlc.arg('address'), sqlc.arg('city'), sqlc.arg('country'),
@@ -32,7 +32,7 @@ INSERT INTO events (
     sqlc.narg('recurrence_day_of_month'), sqlc.narg('recurrence_week_of_month'), sqlc.narg('recurrence_weekday'),
     sqlc.narg('recurrence_until'), sqlc.narg('occurrences_through'), sqlc.arg('series_ends_at'),
     sqlc.arg('is_paid'), sqlc.arg('price_from_kobo'), sqlc.arg('capacity'),
-    sqlc.arg('platform_fee_bps'), sqlc.arg('fee_mode'),
+    sqlc.arg('platform_fee_bps'), sqlc.arg('fee_mode'), sqlc.arg('door_opens_minutes'),
     CASE WHEN sqlc.arg('status')::text = 'published' THEN now() END
 )
 RETURNING id;
@@ -67,6 +67,7 @@ WITH changed AS (
         occurrences_through = CASE WHEN sqlc.arg('set_schedule') THEN sqlc.narg('occurrences_through')::timestamptz ELSE ev.occurrences_through END,
         series_ends_at    = CASE WHEN sqlc.arg('set_schedule') THEN sqlc.arg('series_ends_at')::timestamptz ELSE ev.series_ends_at END,
         fee_mode          = COALESCE(sqlc.narg('fee_mode'), ev.fee_mode),
+        door_opens_minutes = COALESCE(sqlc.narg('door_opens_minutes'), ev.door_opens_minutes),
         is_paid           = COALESCE(sqlc.narg('is_paid'), ev.is_paid),
         price_from_kobo   = COALESCE(sqlc.narg('price_from_kobo'), ev.price_from_kobo),
         capacity          = COALESCE(sqlc.narg('capacity'), ev.capacity),
@@ -84,6 +85,14 @@ WITH changed AS (
     INSERT INTO event_categories (event_id, category_id)
     SELECT changed.id, m.id FROM changed, matched m
     ON CONFLICT DO NOTHING
+)
+, told AS (
+    -- Ticket holders hear about changes to a live event (the worker emails
+    -- them, a few edits in a row going out as one message).
+    INSERT INTO event_updates (event_id, kind, message, author_id)
+    SELECT c.id, 'changed', sqlc.narg('change_message')::text, sqlc.narg('author_id')::uuid
+    FROM changed c JOIN events ev ON ev.id = c.id
+    WHERE sqlc.narg('change_message')::text IS NOT NULL AND ev.status = 'published'
 )
 SELECT EXISTS (SELECT 1 FROM changed) AS updated, (SELECT count(*) FROM matched)::integer AS matched;
 
@@ -108,6 +117,7 @@ WITH tier_input AS (
     DELETE FROM ticket_tiers tt
     WHERE sqlc.arg('set_tiers')::boolean AND tt.event_id = sqlc.arg('event_id')::uuid
       AND tt.id NOT IN (SELECT i.id FROM tier_input i WHERE i.id IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.tier_id = tt.id)
 ), tiers_updated AS (
     UPDATE ticket_tiers tt SET
         name = i.name, description = i.description, price_kobo = i.price_kobo, quantity = i.quantity,
@@ -126,7 +136,7 @@ WITH tier_input AS (
     DELETE FROM event_occurrences o
     WHERE sqlc.arg('set_dates')::boolean AND o.event_id = sqlc.arg('event_id')::uuid
       AND o.id = ANY(sqlc.arg('dropped_dates')::uuid[])
-      AND NOT EXISTS (SELECT 1 FROM tier_sales ts WHERE ts.occurrence_id = o.id AND ts.sold > 0)
+      AND NOT EXISTS (SELECT 1 FROM orders od WHERE od.date_id = o.id)
 )
 INSERT INTO event_occurrences (event_id, starts_at, ends_at)
 SELECT sqlc.arg('event_id')::uuid, (j->>'starts_at')::timestamptz, (j->>'ends_at')::timestamptz
@@ -164,7 +174,7 @@ WITH chosen AS (
 )
 SELECT
     e.id, e.organizer_id, e.status, e.name, e.description, e.image_url, e.address, e.city, e.country,
-    e.latitude, e.longitude, e.geofence_radius_m, e.starts_at, e.ends_at, e.timezone, e.currency,
+    e.latitude, e.longitude, e.geofence_radius_m, e.starts_at, e.ends_at, e.timezone, e.currency, e.door_opens_minutes,
     e.recurrence, e.recurrence_interval, e.recurrence_days, e.recurrence_day_of_month, e.recurrence_week_of_month,
     e.recurrence_weekday, e.recurrence_until, e.series_ends_at,
     e.is_paid, e.price_from_kobo, e.capacity, e.fee_mode, e.platform_fee_bps, e.published_at,
@@ -180,7 +190,7 @@ SELECT
     COALESCE((
         SELECT jsonb_agg(jsonb_build_object(
             'id', t.id, 'name', t.name, 'description', t.description, 'priceKobo', t.price_kobo,
-            'quantity', t.quantity, 'sold', COALESCE(ts.sold, 0),
+            'quantity', t.quantity, 'sold', COALESCE(ts.sold, 0), 'held', COALESCE(ts.held, 0),
             'availableFrom', t.available_from, 'availableUntil', t.available_until)
             ORDER BY t.sort_order, t.created_at)
         FROM ticket_tiers t
@@ -190,7 +200,36 @@ SELECT
         SELECT jsonb_agg(jsonb_build_object('slug', c.slug, 'name', c.name, 'iconKey', c.icon_key) ORDER BY c.sort_order)
         FROM event_categories ec JOIN categories c ON c.id = ec.category_id WHERE ec.event_id = e.id), '[]')::jsonb AS categories,
     EXISTS (SELECT 1 FROM saved_events s WHERE s.event_id = e.id AND s.user_id = sqlc.narg('viewer_id')::uuid) AS saved,
-    EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = sqlc.narg('viewer_id')::uuid) AS is_staff
+    EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = sqlc.narg('viewer_id')::uuid) AS is_staff,
+    e.rating_count, e.rating_total,
+    (SELECT jsonb_build_object('rating', r.rating, 'review', r.review, 'updatedAt', r.updated_at)
+        FROM event_ratings r WHERE r.event_id = e.id AND r.user_id = sqlc.narg('viewer_id')::uuid)::jsonb AS my_rating,
+    COALESCE((
+        SELECT jsonb_agg(x.item ORDER BY x.updated_at DESC)
+        FROM (SELECT r.updated_at, jsonb_build_object('rating', r.rating, 'review', r.review, 'updatedAt', r.updated_at,
+                'person', jsonb_build_object('id', u.id, 'fullName', u.full_name, 'handle', u.handle, 'avatarUrl', u.avatar_url)) AS item
+              FROM event_ratings r JOIN users u ON u.id = r.user_id
+              WHERE r.event_id = e.id AND r.review <> '' AND u.deleted_at IS NULL
+              ORDER BY r.updated_at DESC LIMIT 3) x), '[]')::jsonb AS recent_reviews,
+    (SELECT jsonb_build_object('enabled', rm.enabled, 'offsetsMinutes', rm.offsets_minutes)
+        FROM event_reminders rm WHERE rm.event_id = e.id AND rm.user_id = sqlc.narg('viewer_id')::uuid)::jsonb AS reminder,
+    (SELECT count(*) FROM tickets k WHERE k.holder_id = sqlc.narg('viewer_id')::uuid AND k.date_id = (SELECT c.id FROM chosen c)
+        AND k.status IN ('valid', 'used'))::integer AS my_ticket_count,
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('id', a.id, 'name', a.name, 'description', a.description, 'priceKobo', a.price_kobo,
+            'redemption', a.redemption, 'location', a.location, 'maxPerTicket', a.max_per_ticket,
+            'variants', (SELECT jsonb_agg(jsonb_build_object('id', v.id, 'name', v.name,
+                'remaining', greatest(v.stock - COALESCE(s.sold, 0) - COALESCE(s.held, 0), 0)) ORDER BY v.sort_order)
+                FROM add_on_variants v LEFT JOIN add_on_sales s ON s.variant_id = v.id AND s.date_id = (SELECT c.id FROM chosen c)
+                WHERE v.add_on_id = a.id)) ORDER BY a.sort_order)
+        FROM add_ons a WHERE a.event_id = e.id AND a.active), '[]')::jsonb AS add_ons,
+    -- Only codes the organizer chose to show everyone.
+    COALESCE((
+        SELECT jsonb_agg(jsonb_build_object('code', p.code, 'discountType', p.discount_type, 'discountValue', p.discount_value,
+            'appliesTo', p.applies_to, 'endsAt', p.ends_at))
+        FROM promo_codes p WHERE p.event_id = e.id AND p.is_public AND p.active
+            AND (p.ends_at IS NULL OR p.ends_at > now()) AND (p.max_uses = 0 OR p.uses < p.max_uses)), '[]')::jsonb AS public_promos,
+    EXISTS (SELECT 1 FROM waitlist_entries w WHERE w.date_id = (SELECT c.id FROM chosen c) AND w.user_id = sqlc.narg('viewer_id')::uuid) AS on_waitlist
 FROM events e
 JOIN users o ON o.id = e.organizer_id
 LEFT JOIN venues v ON v.id = e.venue_id
@@ -203,13 +242,15 @@ SELECT e.organizer_id, e.status, e.starts_at, e.ends_at, e.timezone, e.is_paid, 
     e.recurrence, e.recurrence_interval, e.recurrence_days, e.recurrence_day_of_month, e.recurrence_week_of_month,
     e.recurrence_weekday, e.recurrence_until, e.series_ends_at, v.name AS venue_name,
     EXISTS (SELECT 1 FROM event_staff st WHERE st.event_id = e.id AND st.user_id = sqlc.arg('viewer_id')::uuid) AS is_staff,
-    EXISTS (SELECT 1 FROM tier_sales ts JOIN ticket_tiers t ON t.id = ts.tier_id WHERE t.event_id = e.id AND ts.sold > 0) AS has_sales,
+    -- Any order at all, even an abandoned one, ties the event to its tiers and dates.
+    EXISTS (SELECT 1 FROM orders o WHERE o.event_id = e.id) AS has_sales,
     EXISTS (SELECT 1 FROM ticket_tiers t WHERE t.event_id = e.id) AS has_tiers,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('id', t.id,
-        'sold', COALESCE((SELECT max(ts.sold) FROM tier_sales ts WHERE ts.tier_id = t.id), 0)))
+        'sold', COALESCE((SELECT max(ts.sold + ts.held) FROM tier_sales ts WHERE ts.tier_id = t.id), 0),
+        'ordered', EXISTS (SELECT 1 FROM orders o WHERE o.tier_id = t.id)))
         FROM ticket_tiers t WHERE t.event_id = e.id), '[]')::jsonb AS tiers,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('id', d.id, 'startsAt', d.starts_at, 'endsAt', d.ends_at, 'status', d.status,
-        'hasSales', EXISTS (SELECT 1 FROM tier_sales ts WHERE ts.occurrence_id = d.id AND ts.sold > 0)) ORDER BY d.starts_at)
+        'hasSales', EXISTS (SELECT 1 FROM orders o WHERE o.date_id = d.id)) ORDER BY d.starts_at)
         FROM event_occurrences d WHERE d.event_id = e.id), '[]')::jsonb AS dates
 FROM events e LEFT JOIN venues v ON v.id = e.venue_id
 WHERE e.id = sqlc.arg('id')
@@ -222,32 +263,7 @@ WHERE id = $1 AND status = 'draft' AND series_ends_at > now();
 -- name: DeleteEvent :execrows
 -- Only while nobody holds a ticket; after that an event is cancelled, with refunds.
 DELETE FROM events e
-WHERE e.id = $1 AND NOT EXISTS (
-    SELECT 1 FROM tier_sales ts JOIN ticket_tiers t ON t.id = ts.tier_id WHERE t.event_id = e.id AND ts.sold > 0);
-
--- name: CancelDate :one
--- Calls off one date of a series. A date people hold tickets for needs its
--- refunds first (door milestone), so it is refused here.
-WITH target AS (
-    SELECT d.id FROM event_occurrences d
-    WHERE d.id = sqlc.arg('date_id') AND d.event_id = sqlc.arg('event_id') AND d.status = 'scheduled'
-), sales AS (
-    SELECT EXISTS (SELECT 1 FROM tier_sales ts JOIN target ON ts.occurrence_id = target.id WHERE ts.sold > 0) AS sold_any
-), cancelled AS (
-    UPDATE event_occurrences d SET status = 'cancelled', cancelled_at = now()
-    FROM target WHERE d.id = target.id AND NOT (SELECT sold_any FROM sales)
-    RETURNING d.id
-)
-SELECT EXISTS (SELECT 1 FROM target) AS found, (SELECT sold_any FROM sales) AS has_sales, EXISTS (SELECT 1 FROM cancelled) AS cancelled;
-
--- name: RefreshSeriesEnd :exec
--- When the last date still on ends. With every date called off, the event
--- keeps its last end so it reads as over.
-UPDATE events e SET series_ends_at = COALESCE(
-    (SELECT max(d.ends_at) FROM event_occurrences d WHERE d.event_id = e.id AND d.status = 'scheduled'),
-    (SELECT max(d.ends_at) FROM event_occurrences d WHERE d.event_id = e.id),
-    e.series_ends_at)
-WHERE e.id = $1;
+WHERE e.id = $1 AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.event_id = e.id);
 
 -- name: SeriesToExtend :many
 -- Open series whose stored dates run out within the horizon.
@@ -368,3 +384,38 @@ LIMIT sqlc.arg('row_limit');
 -- deleted out from under people holding tickets.
 SELECT count(*)::integer FROM events
 WHERE organizer_id = $1 AND status = 'published' AND series_ends_at > now();
+
+-- name: RateEvent :one
+-- Only for a date of this event that has ended, never by its organizer,
+-- and never on a draft. Rating again replaces the earlier rating.
+INSERT INTO event_ratings (event_id, user_id, date_id, rating, review)
+SELECT e.id, sqlc.arg('user_id')::uuid, d.id, sqlc.arg('rating')::smallint, sqlc.arg('review')::text
+FROM events e
+JOIN event_occurrences d ON d.event_id = e.id AND d.id = sqlc.arg('date_id')::uuid AND d.ends_at < now()
+WHERE e.id = sqlc.arg('event_id')::uuid AND e.status <> 'draft' AND e.organizer_id <> sqlc.arg('user_id')::uuid
+ON CONFLICT (event_id, user_id) DO UPDATE SET
+    rating = EXCLUDED.rating, review = EXCLUDED.review, date_id = EXCLUDED.date_id, updated_at = now()
+RETURNING rating, review, updated_at;
+
+-- name: DeleteRating :execrows
+DELETE FROM event_ratings WHERE event_id = $1 AND user_id = $2;
+
+-- name: ListReviews :many
+-- Everything people said, newest first, a page at a time.
+SELECT r.rating, r.review, r.updated_at, u.id AS user_id, u.full_name, u.handle, u.avatar_url
+FROM event_ratings r
+JOIN users u ON u.id = r.user_id
+JOIN events e ON e.id = r.event_id
+WHERE r.event_id = sqlc.arg('event_id') AND e.status <> 'draft' AND u.deleted_at IS NULL
+  AND (sqlc.narg('before_at')::timestamptz IS NULL
+       OR (r.updated_at, r.user_id) < (sqlc.narg('before_at')::timestamptz, sqlc.narg('before_id')::uuid))
+ORDER BY r.updated_at DESC, r.user_id DESC
+LIMIT sqlc.arg('row_limit');
+
+-- name: SetReminder :one
+INSERT INTO event_reminders (event_id, user_id, enabled, offsets_minutes)
+SELECT e.id, sqlc.arg('user_id')::uuid, sqlc.arg('enabled')::boolean, sqlc.arg('offsets_minutes')::integer[]
+FROM events e WHERE e.id = sqlc.arg('event_id')::uuid AND e.status <> 'draft'
+ON CONFLICT (event_id, user_id) DO UPDATE SET
+    enabled = EXCLUDED.enabled, offsets_minutes = EXCLUDED.offsets_minutes, updated_at = now()
+RETURNING enabled, offsets_minutes;

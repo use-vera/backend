@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"fmt"
 	"html/template"
+	"strings"
 )
 
 // A plain, readable layout. The full Vera email design from the first
@@ -13,7 +14,7 @@ var layout = template.Must(template.New("layout").Parse(`<!doctype html>
 <div style="max-width:480px;margin:0 auto;padding:40px 24px">
 <p style="font-size:22px;font-weight:800;margin:0 0 32px">vera</p>
 <p style="font-size:26px;font-weight:800;line-height:1.1;margin:0 0 16px">{{.Heading}}</p>
-<p style="font-size:16px;line-height:1.5;margin:0 0 24px">{{.Body}}</p>
+<p style="font-size:16px;line-height:1.5;margin:0 0 24px;white-space:pre-line">{{.Body}}</p>
 {{if .Code}}<p style="font-size:36px;font-weight:800;letter-spacing:6px;background:#16150F;color:#F5F3EF;border-radius:16px;padding:20px;text-align:center;margin:0 0 24px">{{.Code}}</p>{{end}}
 <p style="font-size:13px;line-height:1.5;color:#7A786C;margin:0">{{.Footnote}}</p>
 </div></body></html>`))
@@ -83,4 +84,58 @@ func Welcome(to, firstName string) Message {
 	return render(to, "Welcome to Vera",
 		layoutData{Heading: heading, Body: body, Footnote: "You're getting this because you just joined Vera."},
 		heading+"\n\n"+body)
+}
+
+// Naira formats kobo for people: ₦5,000 or ₦5,000.50.
+func Naira(kobo int64) string {
+	naira, rest := kobo/100, kobo%100
+	digits := fmt.Sprintf("%d", naira)
+	var out []byte
+	for i, d := range []byte(digits) {
+		if i > 0 && (len(digits)-i)%3 == 0 {
+			out = append(out, ',')
+		}
+		out = append(out, d)
+	}
+	if rest != 0 {
+		return fmt.Sprintf("₦%s.%02d", out, rest)
+	}
+	return "₦" + string(out)
+}
+
+// ReceiptLine is one line of a receipt.
+type ReceiptLine struct {
+	Label      string
+	AmountKobo int64
+}
+
+// Receipt confirms a purchase or an upgrade.
+func Receipt(to, eventName, when, where string, lines []ReceiptLine, totalKobo int64, reference string) Message {
+	var text strings.Builder
+	for _, line := range lines {
+		fmt.Fprintf(&text, "%s: %s\n", line.Label, Naira(line.AmountKobo))
+	}
+	fmt.Fprintf(&text, "Total: %s\n", Naira(totalKobo))
+	if reference != "" {
+		fmt.Fprintf(&text, "Payment reference: %s\n", reference)
+	}
+	body := fmt.Sprintf("%s, %s. %s", eventName, when, where)
+	return render(to, "Your tickets for "+eventName,
+		layoutData{Heading: "you're going.", Body: body + "\n\n" + text.String(), Footnote: "Your tickets are in the Vera app, under Tickets. Keep this email as your receipt."},
+		"You're going to "+body+"\n\n"+text.String()+"\nYour tickets are in the Vera app, under Tickets.")
+}
+
+// WaitlistOpen tells someone on a waitlist that seats came back.
+func WaitlistOpen(to, eventName, when string) Message {
+	body := fmt.Sprintf("Seats for %s on %s are available again. They go to whoever buys first.", eventName, when)
+	return render(to, "Tickets are back for "+eventName,
+		layoutData{Heading: "tickets are back.", Body: body, Footnote: "You're getting this because you joined the waitlist on Vera."},
+		body)
+}
+
+// EventUpdate tells ticket holders what changed, or what the organizer said.
+func EventUpdate(to, eventName, heading, message string) Message {
+	return render(to, eventName+": "+heading,
+		layoutData{Heading: strings.ToLower(heading) + ".", Body: message, Footnote: "You're getting this because you have tickets for " + eventName + " on Vera."},
+		message)
 }

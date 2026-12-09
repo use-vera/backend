@@ -16,7 +16,7 @@ import (
 var (
 	limitCreate     = ratelimit.Rule{Name: "event_create", Max: 30, Per: time.Hour}
 	limitEdit       = ratelimit.Rule{Name: "event_edit", Max: 300, Per: time.Hour}
-	limitPublicRead = ratelimit.Rule{Name: "public_read", Max: 600, Per: time.Minute}
+	limitPublicRead = ratelimit.Rule{Name: "public_read", Max: 6000, Per: time.Minute} // per address; see identity for why it is high
 )
 
 type Handlers struct {
@@ -36,6 +36,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Use(h.limiter.ByIP(limitPublicRead))
 		r.Get("/categories", h.categories)
 		r.With(auth.Optional(h.tokens, h.sessions)).Get("/events/{eventID}", h.page)
+		r.Get("/events/{eventID}/reviews", h.reviews)
 	})
 
 	router.Group(func(r chi.Router) {
@@ -49,9 +50,11 @@ func (h *Handlers) Routes(router chi.Router) {
 			r.Post("/events/{eventID}/publish", h.publish)
 			r.Post("/events/{eventID}/staff", h.addStaff)
 			r.Delete("/events/{eventID}/staff/{userID}", h.removeStaff)
-			r.Post("/events/{eventID}/dates/{dateID}/cancel", h.cancelDate)
 		})
 		r.Get("/events/{eventID}/staff", h.staff)
+		r.Put("/events/{eventID}/rating", h.rate)
+		r.Delete("/events/{eventID}/rating", h.deleteRating)
+		r.Put("/events/{eventID}/reminder", h.setReminder)
 		r.Post("/events/{eventID}/save", h.save)
 		r.Delete("/events/{eventID}/save", h.unsave)
 
@@ -357,7 +360,7 @@ func (h *Handlers) hosting(w http.ResponseWriter, r *http.Request) {
 	httpx.JSON(w, http.StatusOK, page)
 }
 
-func (h *Handlers) cancelDate(w http.ResponseWriter, r *http.Request) {
+func (h *Handlers) rate(w http.ResponseWriter, r *http.Request) {
 	p, ok := principal(w, r)
 	if !ok {
 		return
@@ -366,13 +369,74 @@ func (h *Handlers) cancelDate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	dateID, ok := pathID(w, r, "dateID", errDateNotFound)
-	if !ok {
-		return
+	var body struct {
+		Rating int    `json:"rating"`
+		Review string `json:"review"`
 	}
-	if err := h.service.CancelDate(r.Context(), p, id, dateID); err != nil {
+	if err := httpx.DecodeJSON(r, &body); err != nil {
 		httpx.Error(w, r, err)
 		return
 	}
-	h.respondWithPage(w, r, p, id)
+	review, err := h.service.Rate(r.Context(), p, id, body.Rating, body.Review)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"rating": review})
+}
+
+func (h *Handlers) deleteRating(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	id, ok := eventID(w, r)
+	if !ok {
+		return
+	}
+	if err := h.service.DeleteRating(r.Context(), p, id); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (h *Handlers) reviews(w http.ResponseWriter, r *http.Request) {
+	id, ok := eventID(w, r)
+	if !ok {
+		return
+	}
+	limit, err := limitParam(r, 20, 50)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	page, err := h.service.Reviews(r.Context(), id, r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, page)
+}
+
+func (h *Handlers) setReminder(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	id, ok := eventID(w, r)
+	if !ok {
+		return
+	}
+	var body Reminder
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	reminder, err := h.service.SetReminder(r.Context(), p, id, body)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"reminder": reminder})
 }

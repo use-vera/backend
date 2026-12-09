@@ -16,13 +16,18 @@ import (
 	"github.com/use-vera/backend/internal/ratelimit"
 )
 
-// Limits per caller address. The per-inbox rules (cooldown, sends per hour,
-// wrong attempts) are enforced separately, in the database.
+// Limits per caller address. They are generous on purpose: Nigerian mobile
+// networks put thousands of phones behind one address (carrier-grade NAT),
+// so a tight per-address limit would turn away real people at a launch or a
+// venue. The real protection is per inbox and per account, in the database:
+// a 30-second cooldown and 5 codes an hour per email, 5 wrong tries per
+// code, and a 6-digit code that dies after 10 minutes. These limits only
+// stop one machine hammering the API.
 var (
-	limitCodeRequest = ratelimit.Rule{Name: "auth_code_request", Max: 20, Per: time.Hour}
-	limitCodeVerify  = ratelimit.Rule{Name: "auth_code_verify", Max: 30, Per: 10 * time.Minute}
-	limitSignup      = ratelimit.Rule{Name: "auth_signup", Max: 10, Per: time.Hour}
-	limitRefresh     = ratelimit.Rule{Name: "auth_refresh", Max: 120, Per: time.Minute}
+	limitCodeRequest = ratelimit.Rule{Name: "auth_code_request", Max: 300, Per: time.Hour}
+	limitCodeVerify  = ratelimit.Rule{Name: "auth_code_verify", Max: 300, Per: 10 * time.Minute}
+	limitSignup      = ratelimit.Rule{Name: "auth_signup", Max: 200, Per: time.Hour}
+	limitRefresh     = ratelimit.Rule{Name: "auth_refresh", Max: 1200, Per: time.Minute}
 	limitHandleCheck = ratelimit.Rule{Name: "handle_check", Max: 60, Per: time.Minute}
 	// Per account: each of these sends an email or checks a code.
 	limitAccountCode = ratelimit.Rule{Name: "account_code", Max: 10, Per: time.Hour}

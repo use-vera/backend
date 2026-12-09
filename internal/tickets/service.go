@@ -1,0 +1,328 @@
+// Package tickets is buying tickets and holding them: checkout, Paystack,
+// and the wallet.
+//
+// Speed comes from doing each step in as few round trips as possible:
+// a checkout reads everything it needs in one query and takes seats in one
+// statement; a paid order is confirmed in one transaction; the wallet is
+// one read. Correctness comes from the database: seats can't be oversold
+// (one conditional upsert under a row lock), a payment can't issue tickets
+// twice (the order row is locked and its status checked), and a retried
+// "Pay" returns the same order (an idempotency key per buyer).
+package tickets
+
+import (
+	"context"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/use-vera/backend/internal/apierr"
+	"github.com/use-vera/backend/internal/audit"
+	"github.com/use-vera/backend/internal/auth"
+	"github.com/use-vera/backend/internal/events"
+	"github.com/use-vera/backend/internal/identity"
+	"github.com/use-vera/backend/internal/paystack"
+	"github.com/use-vera/backend/internal/secure"
+	"github.com/use-vera/backend/internal/tickets/ticketsdb"
+)
+
+const (
+	maxPerOrder = 10
+	// How long seats are held while someone pays, as in the first backend.
+	holdFor = 30 * time.Minute
+)
+
+var (
+	errEventNotFound = apierr.New(404, "EVENT_NOT_FOUND", "We couldn't find that event.")
+	errOrderNotFound = apierr.New(404, "ORDER_NOT_FOUND", "We couldn't find that order.")
+	errSoldOut       = apierr.Conflict("SOLD_OUT", "There aren't enough of these tickets left.")
+	errNoPayments    = apierr.New(503, "PAYMENTS_UNAVAILABLE", "Paying for tickets isn't available right now.")
+)
+
+type Service struct {
+	pool       *pgxpool.Pool
+	queries    *ticketsdb.Queries
+	paystack   *paystack.Client
+	signer     *secure.Signer
+	returnURLs []string
+	emails     EmailQueue
+	now        func() time.Time
+}
+
+type Options struct {
+	Pool       *pgxpool.Pool
+	Paystack   *paystack.Client
+	TicketKey  ed25519.PrivateKey
+	ReturnURLs []string
+	// Emails sends receipts and waitlist news; the worker supplies it.
+	Emails EmailQueue
+}
+
+func NewService(options Options) (*Service, error) {
+	signer, err := secure.NewSigner(options.TicketKey)
+	if err != nil {
+		return nil, err
+	}
+	return &Service{
+		pool: options.Pool, queries: ticketsdb.New(options.Pool), paystack: options.Paystack,
+		signer: signer, returnURLs: options.ReturnURLs, emails: options.Emails, now: time.Now,
+	}, nil
+}
+
+// ---- confirming payment ----
+
+// Verify asks Paystack about the buyer's payment and, if it went through,
+// issues the tickets. Safe to call any number of times.
+func (s *Service) Verify(ctx context.Context, buyer auth.Principal, orderID string) (Order, error) {
+	order, err := s.Order(ctx, buyer, orderID)
+	if err != nil {
+		return Order{}, err
+	}
+	// Pending, or a hold that ran out (or was cancelled) where the money may
+	// still have gone through: ask Paystack. Settled orders are final.
+	if order.Payment == nil || (order.Status != "pending" && order.Status != "expired" && order.Status != "cancelled") {
+		return order, nil
+	}
+	transaction, err := s.paystack.Verify(ctx, order.Payment.Reference)
+	if err != nil {
+		slog.ErrorContext(ctx, "verifying a Paystack payment failed", "order", orderID, "error", err)
+		return Order{}, apierr.New(502, "PAYMENT_CHECK_FAILED", "We couldn't check the payment just now. Try again in a moment.")
+	}
+	if err := s.confirm(ctx, "verify", "transaction.verify", order.Payment.Reference, transaction); err != nil {
+		return Order{}, err
+	}
+	return s.Order(ctx, buyer, orderID)
+}
+
+// Webhook handles a call from Paystack. A forged one is refused; a genuine
+// one about something Vera doesn't recognise is acknowledged and recorded.
+func (s *Service) Webhook(ctx context.Context, rawBody []byte, signature string) error {
+	if !s.paystack.ValidSignature(rawBody, signature) {
+		return apierr.Unauthorized("That isn't a genuine Paystack webhook.")
+	}
+	var hook paystack.Webhook
+	if err := decodeWebhook(rawBody, &hook); err != nil {
+		return apierr.BadRequest("INVALID_BODY", "That webhook couldn't be read.")
+	}
+	if hook.Event != "charge.success" || hook.Data.Reference == "" {
+		return nil
+	}
+	return s.confirm(ctx, "webhook", hook.Event, hook.Data.Reference, hook.Data)
+}
+
+// confirm settles an order from what Paystack reported. Locking the order
+// row makes the webhook and a verify arriving together safe: whichever is
+// second sees the order already paid and stops. It is 6 round trips.
+func (s *Service) confirm(ctx context.Context, source, eventType, reference string, txn paystack.Transaction) error {
+	for attempt := 1; ; attempt++ {
+		err := s.confirmOnce(ctx, source, eventType, reference, txn)
+		if codeCollision(err) && attempt < codeAttempts {
+			continue
+		}
+		return err
+	}
+}
+
+func (s *Service) confirmOnce(ctx context.Context, source, eventType, reference string, txn paystack.Transaction) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	queries := s.queries.WithTx(tx)
+
+	record := func(outcome string) error {
+		amount, currency := txn.AmountKobo, txn.Currency
+		return queries.RecordPaymentEvent(ctx, ticketsdb.RecordPaymentEventParams{
+			Source: source, EventType: eventType, Reference: reference, Status: txn.Status,
+			AmountKobo: &amount, Currency: &currency, Outcome: outcome,
+		})
+	}
+
+	order, err := queries.LockOrderByReference(ctx, &reference)
+	if errors.Is(err, pgx.ErrNoRows) {
+		if err := record("unknown_reference"); err != nil {
+			return err
+		}
+		return tx.Commit(ctx)
+	}
+	if err != nil {
+		return err
+	}
+
+	var outcome string
+	switch {
+	case order.Status == "paid" || order.Status == "refund_due":
+		outcome = "already_settled"
+	case txn.Status != "success":
+		outcome = "not_paid"
+	case txn.AmountKobo != order.TotalKobo || !strings.EqualFold(txn.Currency, order.Currency):
+		// Money arrived, but not what was asked: no tickets, and it goes back.
+		outcome = "amount_mismatch"
+		if err := s.markRefundDue(ctx, queries, order); err != nil {
+			return err
+		}
+	default:
+		if outcome, err = s.fulfil(ctx, tx, queries, order, txn); err != nil {
+			return err
+		}
+	}
+	if err := record(outcome); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// fulfil turns a paid order into tickets (or a moved ticket, for an
+// upgrade) in one all-or-nothing statement. If the hold had run out and
+// what it held has since gone, the order is marked for a refund.
+func (s *Service) fulfil(ctx context.Context, tx pgx.Tx, queries *ticketsdb.Queries, order ticketsdb.Order, txn paystack.Transaction) (string, error) {
+	paidAt := txn.PaidAt
+	if paidAt.IsZero() {
+		paidAt = s.now()
+	}
+	var err error
+	if order.Kind == "upgrade" {
+		_, err = queries.CompleteUpgrade(ctx, ticketsdb.CompleteUpgradeParams{OrderID: order.ID, PaidAt: paidAt})
+	} else {
+		var codes []string
+		if codes, err = ticketCodes(int(order.Quantity)); err != nil {
+			return "", err
+		}
+		_, err = queries.CompletePaidOrder(ctx, ticketsdb.CompletePaidOrderParams{OrderID: order.ID, PaidAt: paidAt, Codes: codes})
+	}
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "unfulfillable", s.markRefundDue(ctx, queries, order)
+	}
+	if err != nil {
+		return "", err
+	}
+	action := map[string]string{"purchase": "tickets.issued", "upgrade": "tickets.upgraded"}[order.Kind]
+	if err := audit.Record(ctx, tx, audit.Event{
+		ActorID: order.BuyerID, Action: action, SubjectType: "order", SubjectID: order.ID,
+		Metadata: map[string]any{"quantity": order.Quantity, "totalKobo": order.TotalKobo},
+	}); err != nil {
+		return "", err
+	}
+	return "issued", nil
+}
+
+// markRefundDue records that money came in that can't become tickets. Seats
+// still held for the order go back on sale.
+func (s *Service) markRefundDue(ctx context.Context, queries *ticketsdb.Queries, order ticketsdb.Order) error {
+	return queries.MarkRefundDue(ctx, order.ID)
+}
+
+// Cancel lets a buyer back out of a checkout they haven't paid for.
+func (s *Service) Cancel(ctx context.Context, buyer auth.Principal, orderID string) (Order, error) {
+	if _, err := s.queries.CancelOrder(ctx, ticketsdb.CancelOrderParams{ID: orderID, BuyerID: buyer.UserID}); err != nil {
+		return Order{}, err
+	}
+	return s.Order(ctx, buyer, orderID)
+}
+
+// ExpireHolds gives back seats from checkouts that ran out of time. The
+// worker runs it every minute.
+func (s *Service) ExpireHolds(ctx context.Context) (int32, error) {
+	return s.queries.ExpireOrders(ctx)
+}
+
+// ---- reading ----
+
+type Payment struct {
+	Reference        string  `json:"reference"`
+	AuthorizationURL *string `json:"authorizationUrl"`
+	AccessCode       *string `json:"accessCode"`
+}
+
+type Order struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	// Kind is "purchase", or "upgrade" for moving a ticket to a better tier.
+	Kind            string       `json:"kind"`
+	UpgradeTicketID *string      `json:"upgradeTicketId,omitempty"`
+	EventID         string       `json:"eventId"`
+	EventName       string       `json:"eventName"`
+	DateID          string       `json:"dateId"`
+	StartsAt        time.Time    `json:"startsAt"`
+	EndsAt          time.Time    `json:"endsAt"`
+	TierID          string       `json:"tierId"`
+	TierName        string       `json:"tierName"`
+	Quantity        int16        `json:"quantity"`
+	UnitPrice       Price        `json:"unitPrice"`
+	AddOns          []OrderAddOn `json:"addOns"`
+	AddOnsKobo      int64        `json:"addOnsKobo"`
+	TotalKobo       int64        `json:"totalKobo"`
+	Currency        string       `json:"currency"`
+	Payment         *Payment     `json:"payment"`
+	ExpiresAt       *time.Time   `json:"holdExpiresAt"`
+	PaidAt          *time.Time   `json:"paidAt"`
+	TicketIDs       []string     `json:"ticketIds"`
+	CreatedAt       time.Time    `json:"createdAt"`
+}
+
+func (s *Service) Order(ctx context.Context, buyer auth.Principal, orderID string) (Order, error) {
+	row, err := s.queries.GetOrder(ctx, ticketsdb.GetOrderParams{ID: orderID, BuyerID: buyer.UserID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Order{}, errOrderNotFound
+	}
+	if err != nil {
+		return Order{}, err
+	}
+	order := Order{
+		ID: row.ID, Status: row.Status, Kind: row.Kind, UpgradeTicketID: row.UpgradeTicketID, EventID: row.EventID,
+		EventName: row.EventName, DateID: row.DateID, StartsAt: row.StartsAt, EndsAt: row.EndsAt, TierID: row.TierID,
+		TierName: row.TierName, Quantity: row.Quantity,
+		UnitPrice:  Price{BaseKobo: row.UnitBaseKobo, FeeKobo: row.UnitFeeKobo, DiscountKobo: row.UnitDiscountKobo, TotalKobo: row.UnitTotalKobo},
+		AddOnsKobo: row.AddOnsKobo, TotalKobo: row.TotalKobo, Currency: row.Currency, PaidAt: row.PaidAt, TicketIDs: row.TicketIds,
+		CreatedAt: row.CreatedAt,
+	}
+	if err := json.Unmarshal(row.AddOns, &order.AddOns); err != nil {
+		return Order{}, fmt.Errorf("tickets: reading add-ons: %w", err)
+	}
+	if order.TicketIDs == nil {
+		order.TicketIDs = []string{}
+	}
+	if row.PaymentReference != nil {
+		order.Payment = &Payment{Reference: *row.PaymentReference, AuthorizationURL: row.AuthorizationUrl, AccessCode: row.AccessCode}
+	}
+	if row.Status == "pending" {
+		order.ExpiresAt = &row.ExpiresAt
+	}
+	return order, nil
+}
+
+// Attendance tells ratings who went: someone who held a ticket for a date
+// of the event that has ended. With check-in, a scanned ticket counts first.
+func (s *Service) Attendance(ctx context.Context, userID, eventID string) (string, bool, error) {
+	dateID, err := s.queries.Attended(ctx, ticketsdb.AttendedParams{UserID: userID, EventID: eventID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", false, nil
+	}
+	return dateID, err == nil, err
+}
+
+// DeletionBlockers stops an account being deleted while it holds tickets
+// for dates to come or is part-way through paying.
+func (s *Service) DeletionBlockers(ctx context.Context, userID string) ([]identity.Blocker, error) {
+	row, err := s.queries.TicketBlockers(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	var blockers []identity.Blocker
+	if row.UpcomingTickets > 0 {
+		blockers = append(blockers, identity.Blocker{Code: "UPCOMING_TICKETS", Count: int(row.UpcomingTickets), Message: "Resell or send them, or they're lost."})
+	}
+	if row.PendingOrders > 0 {
+		blockers = append(blockers, identity.Blocker{Code: "PURCHASE_IN_PROGRESS", Count: int(row.PendingOrders), Message: "Finish or cancel the checkout first."})
+	}
+	return blockers, nil
+}
+
+var _ events.Attendance = (*Service)(nil).Attendance

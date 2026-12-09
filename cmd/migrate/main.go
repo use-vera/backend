@@ -5,6 +5,8 @@ package main
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivermigrate"
 	dbfiles "github.com/use-vera/backend/db"
+	"github.com/use-vera/backend/internal/config"
 )
 
 func main() {
@@ -31,6 +34,12 @@ func run() error {
 
 	// Migrations need only the database; they run without the API's secrets
 	// and without its statement timeout, since building an index can be slow.
+	if err := config.LoadDotEnv(".env"); err != nil {
+		return fmt.Errorf("reading .env: %w", err)
+	}
+	if os.Getenv("DATABASE_URL") == "" {
+		return errors.New("DATABASE_URL is required (set it in .env or the environment)")
+	}
 	pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
 	if err != nil {
 		return err

@@ -184,8 +184,8 @@ func TestCallingOffOneDate(t *testing.T) {
 
 	a.Call("POST", "/events/"+id+"/dates/"+all[2]["id"].(string)+"/cancel", mallory.Access, nil).Expect(t, 403, "FORBIDDEN")
 
-	cancelled := a.Call("POST", "/events/"+id+"/dates/"+all[2]["id"].(string)+"/cancel", host.Access, nil).Expect(t, 200, "")
-	if got := len(dates(cancelled)); got != 5 {
+	a.Call("POST", "/events/"+id+"/dates/"+all[2]["id"].(string)+"/cancel", host.Access, nil).Expect(t, 200, "")
+	if got := len(dates(a.Call("GET", "/events/"+id, "", nil).Expect(t, 200, ""))); got != 5 {
 		t.Fatalf("a called-off date should leave the list: %d dates", got)
 	}
 	page := a.Call("GET", "/events/"+id+"?date="+all[2]["id"].(string), "", nil).Expect(t, 200, "")
@@ -193,13 +193,17 @@ func TestCallingOffOneDate(t *testing.T) {
 		t.Fatalf("a called-off date can't sell: %v", page.Data["date"])
 	}
 
+	// A date people paid for can be called off too: their orders are queued for refunds.
 	sell(t, a, vipID, all[3]["id"].(string), 1)
-	a.Call("POST", "/events/"+id+"/dates/"+all[3]["id"].(string)+"/cancel", host.Access, nil).Expect(t, 409, "DATE_HAS_SALES")
+	off := a.Call("POST", "/events/"+id+"/dates/"+all[3]["id"].(string)+"/cancel", host.Access, map[string]any{"reason": "Rain"}).Expect(t, 200, "")
+	if off.Data["dates"] != float64(1) {
+		t.Fatalf("cancelling a sold date: %v", off.Data)
+	}
 
 	// Calling off the last date pulls the series' end in.
 	last := all[5]["id"].(string)
-	ended := a.Call("POST", "/events/"+id+"/dates/"+last+"/cancel", host.Access, nil).Expect(t, 200, "")
-	seriesEnds, _ := time.Parse(time.RFC3339, data(ended, "event")["seriesEndsAt"].(string))
+	a.Call("POST", "/events/"+id+"/dates/"+last+"/cancel", host.Access, nil).Expect(t, 200, "")
+	seriesEnds, _ := time.Parse(time.RFC3339, data(a.Call("GET", "/events/"+id, "", nil).Expect(t, 200, ""), "event")["seriesEndsAt"].(string))
 	fifth, _ := time.Parse(time.RFC3339, all[4]["endsAt"].(string))
 	if !seriesEnds.Equal(fifth) {
 		t.Fatalf("series ends %v, want %v", seriesEnds, fifth)

@@ -785,6 +785,603 @@ paths:
       responses:
         "200": { description: "events[] (at their next date), people[], venues[{id, name, verified, upcomingEvents}]" }
 
+  /v2/events/{eventId}/rating:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Rate an event you went to
+      description: >
+        Only after a date you attended has ended, never your own event.
+        Rating again replaces your earlier rating. Attendance comes from
+        tickets and check-in (milestones 3 and 4); until then this answers 403.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [rating]
+              properties:
+                rating: { type: integer, minimum: 1, maximum: 5 }
+                review: { type: string, maxLength: 600 }
+      responses:
+        "200": { description: "rating: rating, review, updatedAt" }
+        "403": { description: Not attended yet }
+    delete:
+      summary: Remove your rating
+      responses:
+        "200": { description: Deleted }
+
+  /v2/events/{eventId}/reviews:
+    get:
+      summary: What people said, newest first
+      security: [{}, { bearer: [] }]
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200": { description: "items: rating, review, updatedAt, person; nextCursor" }
+
+  /v2/events/{eventId}/reminder:
+    put:
+      summary: When to be reminded before each date you hold a ticket for
+      description: Sent by the notifications milestone. The event page returns your reminder (defaults 1 day, 3 hours and 30 minutes before).
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                enabled: { type: boolean }
+                offsetsMinutes: { type: array, minItems: 1, maxItems: 5, items: { type: integer, minimum: 5, maximum: 20160 } }
+      responses:
+        "200": { description: "reminder: enabled, offsetsMinutes (largest first)" }
+
+  /v2/events/{eventId}/page:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: The page builder's starting point (organizer only)
+      responses:
+        "200": { description: "page (or null), suggestedSlug, starterBlocks (before a page exists)" }
+    put:
+      summary: Create or update the event's page (organizer only)
+      description: >
+        Send only what changes. Every block is checked against its type's
+        fields: unknown fields, text over its limit and pictures not uploaded
+        through Vera are refused. A new slug is claimed for good; old ones
+        keep working.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                slug: { type: string, maxLength: 60 }
+                theme:
+                  type: object
+                  properties:
+                    preset: { type: string, enum: [paper, midnight, ink, sun, noir, forest, plum, ocean, bloom, slate, sand, mint] }
+                    accent: { type: string, pattern: "^#[0-9A-Fa-f]{6}$" }
+                    font: { type: string, enum: [gilroy, editorial, poster, brutal, soft, club, modern, classic, condensed, quirky, statement, humanist] }
+                blocks:
+                  type: array
+                  maxItems: 40
+                  items:
+                    type: object
+                    required: [id, type]
+                    properties:
+                      id: { type: string, pattern: "^[A-Za-z0-9_-]{1,40}$" }
+                      type: { type: string, enum: [hero, text, lineup, faq, sponsors, tickets, venue, countdown, progress, phase, organizer, reviews, resale, footer] }
+                      props: { type: object }
+                seo:
+                  type: object
+                  properties:
+                    title: { type: string, maxLength: 120 }
+                    description: { type: string, maxLength: 300 }
+                    imageUrl: { type: string }
+                    indexable: { type: boolean }
+      responses:
+        "200": { description: "page" }
+        "400": { description: VALIDATION_FAILED, SLUG_INVALID or BLOCKS_REQUIRED }
+        "409": { description: SLUG_TAKEN or SLUG_RESERVED }
+
+  /v2/events/{eventId}/page/slug:
+    get:
+      summary: Whether an address is free for this event's page
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: slug, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "slug (tidied), available, reason" }
+
+  /v2/events/{eventId}/page/publish:
+    post:
+      summary: Put the page live (needs tickets and footer sections)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: page }
+        "400": { description: BLOCKS_REQUIRED }
+
+  /v2/events/{eventId}/page/unpublish:
+    post:
+      summary: Take the page down
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: page }
+
+  /v2/pages/{slug}:
+    get:
+      summary: A public event page, by any address it has had
+      description: >
+        canonicalSlug is the current address; redirected is true when an old
+        one was used. An unpublished page shows only to its organizer, as a
+        preview. event is the full event page for one date (?date=).
+      security: [{}, { bearer: [] }]
+      parameters:
+        - { name: slug, in: path, required: true, schema: { type: string } }
+        - { name: date, in: query, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "canonicalSlug, redirected, preview, theme, seo, blocks, event" }
+        "404": { description: PAGE_NOT_FOUND }
+
+  /v2/events/{eventId}/checkout:
+    post:
+      summary: Buy tickets
+      description: >
+        Free tickets are issued at once (2 queries). Paid ones hold the seats
+        for 30 minutes and return a Paystack checkout (3 queries plus
+        Paystack). Prices and Vera's fee are worked out on the server. Seats
+        can't be oversold. Send an Idempotency-Key header to make retries
+        return the same order.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: Idempotency-Key, in: header, schema: { type: string, pattern: "^[A-Za-z0-9_-]{8,100}$" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [dateId, tierId]
+              properties:
+                dateId: { type: string, format: uuid }
+                tierId: { type: string, format: uuid }
+                quantity: { type: integer, minimum: 1, maximum: 10, default: 1 }
+                attendeeName: { type: string, maxLength: 140 }
+                promoCode: { type: string }
+                addOns: { type: array, maxItems: 20, items: { type: object, properties: { variantId: { type: string, format: uuid }, quantity: { type: integer } } } }
+                returnUrl: { type: string, description: "One of the server's CHECKOUT_RETURN_URLS; the first by default." }
+      responses:
+        "201":
+          description: The order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrderEnvelope" }
+        "400": { description: VALIDATION_FAILED or UNKNOWN_FIELD }
+        "404": { description: EVENT_NOT_FOUND }
+        "409": { description: "SOLD_OUT, ADD_ON_SOLD_OUT, PROMO_USED_UP, PROMO_LIMIT, NOT_ON_SALE_YET, SALE_ENDED, DATE_OVER or DATE_CANCELLED" }
+        "502": { description: "PAYMENT_START_FAILED: nothing charged, seats released" }
+        "503": { description: "PAYMENTS_UNAVAILABLE: no Paystack key configured" }
+
+  /v2/orders/{orderId}:
+    get:
+      summary: An order (its buyer only)
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { content: { application/json: { schema: { $ref: "#/components/schemas/OrderEnvelope" } } }, description: The order }
+        "404": { description: ORDER_NOT_FOUND }
+
+  /v2/orders/{orderId}/verify:
+    post:
+      summary: Check the payment and issue the tickets
+      description: >
+        Asks Paystack. Safe to repeat, and safe alongside the webhook: an
+        order is settled once. A payment for the wrong amount, or one that
+        lands after the seats are gone or the date was called off, issues no
+        tickets and marks the order refund_due.
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { content: { application/json: { schema: { $ref: "#/components/schemas/OrderEnvelope" } } }, description: The order }
+        "502": { description: PAYMENT_CHECK_FAILED }
+
+  /v2/orders/{orderId}/cancel:
+    post:
+      summary: Back out of an unpaid checkout; the seats go back at once
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { content: { application/json: { schema: { $ref: "#/components/schemas/OrderEnvelope" } } }, description: The order }
+
+  /v2/webhooks/paystack:
+    post:
+      summary: Paystack's webhook
+      description: Authenticated by the x-paystack-signature header (HMAC-SHA512 of the raw body). charge.success issues the tickets.
+      security: []
+      responses:
+        "200": { description: Received }
+        "401": { description: Not signed by Paystack }
+
+  /v2/me/tickets:
+    get:
+      summary: My tickets, grouped by date (one query)
+      parameters:
+        - { name: when, in: query, schema: { type: string, enum: [upcoming, past], default: upcoming } }
+      responses:
+        "200": { description: "dates[{eventId, eventName, dateId, startsAt, endsAt, venue..., tickets[WalletTicket]}]" }
+
+  /v2/tickets/{ticketId}:
+    get:
+      summary: One ticket (its holder only)
+      parameters:
+        - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: The ticket's date with the ticket }
+        "404": { description: TICKET_NOT_FOUND }
+
+  /v2/tickets/{ticketId}/upgrade:
+    post:
+      summary: Move a ticket to a better tier on its date, paying the difference
+      description: >
+        Held while paying; paying moves the ticket and frees its old seat. Only up.
+      parameters:
+        - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                tierId: { type: string, format: uuid }
+                returnUrl: { type: string }
+      responses:
+        "201": { description: "The upgrade order (kind: upgrade)" }
+
+  /v2/events/{eventId}/add-ons:
+    get:
+      summary: An event's add-ons (organizer)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "addOns with variants, stock, taken, sold, ordered" }
+    put:
+      summary: Set an event's add-ons (organizer)
+      description: >
+        The list becomes the add-ons; keep one by sending its id. Every add-on has 1-20 variants (one with an empty name if it has no sizes). Stock is per variant, per date. Something ordered can't be removed (set active false); stock can't drop below what's gone.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                addOns: { type: array, maxItems: 20, items: { type: object } }
+      responses:
+        "200": { description: "addOns" }
+
+  /v2/events/{eventId}/promo-codes:
+    get:
+      summary: An event's promo codes (organizer)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "promoCodes with uses" }
+    post:
+      summary: Create a promo code (organizer)
+      description: >
+        percent (1-100) or fixed (kobo off each item, whole naira), on tickets or add-ons. The discount comes out of the organizer's share; Vera's fee is on the full price. isPublic lists it on the event page.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                code: { type: string, pattern: "^[A-Za-z0-9-]{3,24}$" }
+                discountType: { type: string, enum: [percent, fixed] }
+                discountValue: { type: integer }
+                appliesTo: { type: string, enum: [ticket, addons] }
+                maxUses: { type: integer, description: 0 is no limit }
+                perUserLimit: { type: integer }
+                endsAt: { type: string, format: date-time }
+                isPublic: { type: boolean }
+      responses:
+        "201": { description: "promoCodes" }
+
+  /v2/events/{eventId}/promo-codes/{promoId}:
+    patch:
+      summary: Change a promo code (organizer)
+      description: >
+        The code and discount are fixed; name, active, isPublic, perUserLimit, maxUses (not below uses) and endsAt can change.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: promoId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "promoCodes" }
+    delete:
+      summary: Delete an unused promo code (organizer)
+      description: >
+        A used code is turned off instead.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: promoId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "promoCodes" }
+
+  /v2/events/{eventId}/promo-codes/check:
+    post:
+      summary: What a code takes off, before buying
+      description: >
+        Rate limited against guessing.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                code: { type: string }
+                tierId: { type: string, format: uuid }
+      responses:
+        "200": { description: "code, appliesTo, unitPrice (for tickets)" }
+
+  /v2/events/{eventId}/dates/{dateId}/waitlist:
+    post:
+      summary: Wait for a sold-out date
+      description: >
+        Only when every tier is sold out. People are emailed, earliest first, when seats come back.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                quantity: { type: integer, minimum: 1, maximum: 10 }
+      responses:
+        "200": { description: "onWaitlist" }
+    delete:
+      summary: Stop waiting
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "onWaitlist" }
+
+  /v2/events/{eventId}/dates/{dateId}/check-in:
+    post:
+      summary: Check a ticket in, online (organizer or door staff)
+      description: >
+        One database statement; a forged code or another date's never reaches the database. Always 200 with admitted true or false and a reason: forged, wrong_date, already_in (usedAt, usedBy), old_barcode (sent on since), not_valid, too_early, too_late, date_cancelled, unknown_ticket.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                barcode: { type: string }
+                code: { type: string, description: the 8-character code, typed }
+      responses:
+        "200": { description: "admitted, reason, ticket (name, tier, door add-ons)" }
+
+  /v2/events/{eventId}/dates/{dateId}/roster:
+    get:
+      summary: Download a date's tickets for offline check-in
+      description: >
+        The verification key, the door window and every ticket (or, with since, those changed since the last sync). Send the returned since next time.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "verificationKey, doorOpens, doorShuts, tickets, since, ticketCount, checkedIn" }
+
+  /v2/events/{eventId}/dates/{dateId}/check-ins:
+    post:
+      summary: Upload offline scans
+      description: >
+        Up to 500. Each scan has the phone's own clientScanId, so uploading a batch again changes nothing. Each scan comes back admitted, duplicate (already in) or rejected, with a reason.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                deviceId: { type: string, format: uuid }
+                scans: { type: array, maxItems: 500, items: { type: object, properties: { clientScanId: { type: string }, barcode: { type: string }, scannedAt: { type: string, format: date-time } } } }
+      responses:
+        "200": { description: "results" }
+
+  /v2/events/{eventId}/dates/{dateId}/check-in/conflicts:
+    get:
+      summary: Offline scans that didn't let anyone in
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "items" }
+
+  /v2/events/{eventId}/check-in/devices:
+    post:
+      summary: Register a door phone
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+      responses:
+        "201": { description: "device" }
+    get:
+      summary: The event's door phones
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "items" }
+
+  /v2/events/{eventId}/check-in/devices/{deviceId}:
+    delete:
+      summary: Switch a door phone off; its later uploads are refused
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: deviceId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "revoked" }
+
+  /v2/tickets/{ticketId}/send:
+    post:
+      summary: Offer a ticket to someone
+      description: >
+        By userId or handle. It stays yours until they accept (72 hours, or until the date).
+      parameters:
+        - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                userId: { type: string, format: uuid }
+                handle: { type: string }
+      responses:
+        "201": { description: "transferId" }
+
+  /v2/me/transfers:
+    get:
+      summary: Open ticket offers to and from me
+      responses:
+        "200": { description: "items" }
+
+  /v2/transfers/{transferId}/accept:
+    post:
+      summary: Take an offered ticket
+      description: >
+        It gets a new code and barcode; the sender's copy stops working.
+      parameters:
+        - { name: transferId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "The ticket" }
+
+  /v2/transfers/{transferId}/decline:
+    post:
+      summary: Turn an offer down
+      parameters:
+        - { name: transferId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "Done" }
+
+  /v2/transfers/{transferId}/cancel:
+    post:
+      summary: Withdraw an offer you made
+      parameters:
+        - { name: transferId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "Done" }
+
+  /v2/events/{eventId}/cancel:
+    post:
+      summary: Cancel an event (organizer)
+      description: >
+        Every date still to come is called off, tickets stop working, checkouts in progress are let go, every paid order is refunded in full (sent to Paystack by the worker, with retries) and ticket holders are emailed.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 300 }
+      responses:
+        "200": { description: "dates, tickets, refunds, refundKobo" }
+
+  /v2/events/{eventId}/dates/{dateId}/cancel:
+    post:
+      summary: Call off one date (organizer)
+      description: >
+        The same as cancelling, for one date.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 300 }
+      responses:
+        "200": { description: "dates, tickets, refunds, refundKobo" }
+
+  /v2/events/{eventId}/announcements:
+    post:
+      summary: Message everyone holding tickets (organizer)
+      description: >
+        Emailed within a few minutes, grouped with any edits made around the same time. Edits to a live event send their own message automatically.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                message: { type: string, maxLength: 2000 }
+                dateId: { type: string, format: uuid }
+      responses:
+        "201": { description: "queued" }
+
 components:
   securitySchemes:
     bearer:
@@ -956,6 +1553,7 @@ components:
         endsAt: { type: string, format: date-time, description: After startsAt, and at most 31 days later. }
         timezone: { type: string, default: Africa/Lagos, description: An IANA zone name. }
         feeMode: { type: string, enum: [absorbed, passed_on], default: absorbed }
+        doorOpensMinutes: { type: integer, minimum: 0, maximum: 1440, default: 120, description: "How long before each date starts the door opens and tickets start working." }
         recurrence:
           type: object
           additionalProperties: false
@@ -1040,6 +1638,12 @@ components:
                 signedIn: { type: boolean }
                 role: { type: string, enum: [organizer, staff, guest] }
                 saved: { type: boolean }
+            ratings:
+              type: object
+              properties:
+                average: { type: number }
+                count: { type: integer }
+                recent: { type: array, maxItems: 3, items: { type: object } }
             manage:
               type: object
               description: Organizer only.
@@ -1058,6 +1662,54 @@ components:
         status: { type: string, enum: [scheduled, cancelled] }
         ticketsValidFrom: { type: string, format: date-time }
         ticketsValidUntil: { type: string, format: date-time, description: "The date's end plus 8 hours; after this its tickets have expired." }
+
+    OrderEnvelope:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          properties:
+            order:
+              type: object
+              properties:
+                id: { type: string, format: uuid }
+                status: { type: string, enum: [pending, paid, expired, cancelled, refund_due] }
+                eventId: { type: string, format: uuid }
+                dateId: { type: string, format: uuid }
+                tierId: { type: string, format: uuid }
+                quantity: { type: integer }
+                unitPrice:
+                  type: object
+                  properties:
+                    baseKobo: { type: integer }
+                    feeKobo: { type: integer, description: "Vera's fee; added to the price only when the organizer passes it on." }
+                    totalKobo: { type: integer }
+                totalKobo: { type: integer }
+                payment:
+                  type: [object, "null"]
+                  properties:
+                    reference: { type: string }
+                    authorizationUrl: { type: string }
+                    accessCode: { type: string }
+                holdExpiresAt: { type: [string, "null"], format: date-time }
+                paidAt: { type: [string, "null"], format: date-time }
+                ticketIds: { type: array, items: { type: string, format: uuid } }
+
+    WalletTicket:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        code: { type: string, description: 8 characters people can read out. }
+        barcode:
+          type: string
+          description: >
+            What the QR code holds: version byte, ticket id and date id, signed
+            with Vera's ticket key (Ed25519), as "<payload>.<signature>" in
+            base64url. Scanners verify it offline with the public key.
+        state: { type: string, enum: [upcoming, open, used, expired, date_cancelled] }
+        validFrom: { type: string, format: date-time }
+        validUntil: { type: string, format: date-time }
 
     DeletionCheck:
       type: object

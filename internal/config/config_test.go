@@ -89,7 +89,21 @@ func TestDeployedEnvironmentsRequireEncryptedConnections(t *testing.T) {
 	t.Setenv("EMAIL_FROM", "Vera <hello@vera.app>")
 	t.Setenv("DATABASE_URL", "postgres://vera:vera@db.internal:5432/vera?sslmode=verify-full")
 	t.Setenv("REDIS_URL", "rediss://cache.internal:6379")
+	t.Setenv("PAYSTACK_SECRET_KEY", "sk_live_example")
 	if _, err := Load(); err != nil {
 		t.Fatalf("Load with TLS: %v", err)
+	}
+}
+
+func TestPaystackKeysMatchTheEnvironment(t *testing.T) {
+	validEnv(t)
+	t.Setenv("PAYSTACK_SECRET_KEY", "sk_live_example")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "use a test key") {
+		t.Fatalf("a live key must be refused outside production, got %v", err)
+	}
+	t.Setenv("PAYSTACK_SECRET_KEY", "sk_test_example")
+	t.Setenv("CHECKOUT_RETURN_URLS", "vera://checkout/done,not a url")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "CHECKOUT_RETURN_URLS") {
+		t.Fatalf("a bad return address must be refused, got %v", err)
 	}
 }
