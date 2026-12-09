@@ -31,7 +31,7 @@ WITH listing AS (
     FROM accepted a, listing WHERE l.id = listing.id
     RETURNING l.reserved_until
 )
-SELECT a.bidder_id, a.amount_kobo, r.reserved_until, u.email AS bidder_email, e.name AS event_name
+SELECT a.bidder_id, a.amount_kobo, r.reserved_until, u.email AS bidder_email, e.id AS event_id, e.name AS event_name
 FROM accepted a, reserved r, users u, resale_listings l JOIN events e ON e.id = l.event_id
 WHERE u.id = a.bidder_id AND l.id = $1::uuid
 `
@@ -47,6 +47,7 @@ type AcceptBidRow struct {
 	AmountKobo    int64
 	ReservedUntil *time.Time
 	BidderEmail   string
+	EventID       string
 	EventName     string
 }
 
@@ -61,6 +62,7 @@ func (q *Queries) AcceptBid(ctx context.Context, arg AcceptBidParams) (AcceptBid
 		&i.AmountKobo,
 		&i.ReservedUntil,
 		&i.BidderEmail,
+		&i.EventID,
 		&i.EventName,
 	)
 	return i, err
@@ -2420,13 +2422,13 @@ func (q *Queries) RespondToTransfer(ctx context.Context, arg RespondToTransferPa
 const sendTicket = `-- name: SendTicket :one
 WITH recipient AS (
     SELECT u.id FROM users u
-    WHERE u.deleted_at IS NULL AND (u.id = $1::uuid OR u.handle = $2::citext)
-      AND u.id <> $3::uuid
-      AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = u.id AND b.blocked_id = $3::uuid)
-                                              OR (b.blocker_id = $3::uuid AND b.blocked_id = u.id))
+    WHERE u.deleted_at IS NULL AND (u.id = $2::uuid OR u.handle = $3::citext)
+      AND u.id <> $1::uuid
+      AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = u.id AND b.blocked_id = $1::uuid)
+                                              OR (b.blocker_id = $1::uuid AND b.blocked_id = u.id))
 ), ticket AS (
-    SELECT k.id, d.ends_at FROM tickets k JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
-    WHERE k.id = $4::uuid AND k.holder_id = $3::uuid AND k.status = 'valid' AND d.ends_at > now()
+    SELECT k.id, d.ends_at, k.event_id, d.id AS date_id FROM tickets k JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
+    WHERE k.id = $4::uuid AND k.holder_id = $1::uuid AND k.status = 'valid' AND d.ends_at > now()
       -- A ticket up for resale has to come off sale before it can be sent.
       AND NOT EXISTS (SELECT 1 FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed')
 ), stale AS (
@@ -2434,18 +2436,23 @@ WITH recipient AS (
     WHERE ticket_id = $4::uuid AND status = 'pending' AND expires_at <= now()
 ), offered AS (
     INSERT INTO ticket_transfers (ticket_id, from_user_id, to_user_id, expires_at)
-    SELECT t.id, $3::uuid, r.id, least(now() + interval '72 hours', t.ends_at)
+    SELECT t.id, $1::uuid, r.id, least(now() + interval '72 hours', t.ends_at)
     FROM ticket t, recipient r
     RETURNING id
 )
 SELECT EXISTS (SELECT 1 FROM ticket) AS ticket_ok, EXISTS (SELECT 1 FROM recipient) AS recipient_ok,
-    COALESCE((SELECT id::text FROM offered), '')::text AS transfer_id
+    COALESCE((SELECT id::text FROM offered), '')::text AS transfer_id,
+    -- For telling the recipient: who sent it, for what.
+    COALESCE((SELECT id::text FROM recipient), '')::text AS recipient_id,
+    COALESCE((SELECT event_id::text FROM ticket), '')::text AS event_id,
+    COALESCE((SELECT e.name FROM ticket t JOIN events e ON e.id = t.event_id), '')::text AS event_name,
+    COALESCE((SELECT f.full_name FROM users f WHERE f.id = $1::uuid), '')::text AS sender_name
 `
 
 type SendTicketParams struct {
+	FromUserID string
 	ToUserID   *string
 	ToHandle   *string
-	FromUserID string
 	TicketID   string
 }
 
@@ -2453,6 +2460,10 @@ type SendTicketRow struct {
 	TicketOk    bool
 	RecipientOk bool
 	TransferID  string
+	RecipientID string
+	EventID     string
+	EventName   string
+	SenderName  string
 }
 
 // Offers a ticket to someone. It stays the sender's until they accept.
@@ -2461,13 +2472,21 @@ type SendTicketRow struct {
 // first, so the ticket can be offered again.
 func (q *Queries) SendTicket(ctx context.Context, arg SendTicketParams) (SendTicketRow, error) {
 	row := q.db.QueryRow(ctx, sendTicket,
+		arg.FromUserID,
 		arg.ToUserID,
 		arg.ToHandle,
-		arg.FromUserID,
 		arg.TicketID,
 	)
 	var i SendTicketRow
-	err := row.Scan(&i.TicketOk, &i.RecipientOk, &i.TransferID)
+	err := row.Scan(
+		&i.TicketOk,
+		&i.RecipientOk,
+		&i.TransferID,
+		&i.RecipientID,
+		&i.EventID,
+		&i.EventName,
+		&i.SenderName,
+	)
 	return i, err
 }
 
@@ -2709,7 +2728,7 @@ func (q *Queries) UpdatePromoCode(ctx context.Context, arg UpdatePromoCodeParams
 }
 
 const updateRecipients = `-- name: UpdateRecipients :many
-SELECT DISTINCT u.email, u.full_name
+SELECT DISTINCT u.id AS user_id, u.email, u.full_name
 FROM tickets k
 JOIN users u ON u.id = k.holder_id AND u.deleted_at IS NULL
 JOIN event_occurrences d ON d.id = k.date_id
@@ -2726,6 +2745,7 @@ type UpdateRecipientsParams struct {
 }
 
 type UpdateRecipientsRow struct {
+	UserID   string
 	Email    string
 	FullName string
 }
@@ -2741,7 +2761,7 @@ func (q *Queries) UpdateRecipients(ctx context.Context, arg UpdateRecipientsPara
 	var items []UpdateRecipientsRow
 	for rows.Next() {
 		var i UpdateRecipientsRow
-		if err := rows.Scan(&i.Email, &i.FullName); err != nil {
+		if err := rows.Scan(&i.UserID, &i.Email, &i.FullName); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -2847,10 +2867,11 @@ UPDATE waitlist_entries w SET notified_at = now()
 FROM ranked r, users u, event_occurrences d, events e
 WHERE w.date_id = r.date_id AND w.user_id = r.user_id AND r.running - r.quantity < r.available
   AND u.id = w.user_id AND u.deleted_at IS NULL AND d.id = w.date_id AND e.id = d.event_id
-RETURNING u.email, u.full_name, e.id AS event_id, e.name AS event_name, d.id AS date_id, d.starts_at, e.timezone
+RETURNING u.id AS user_id, u.email, u.full_name, e.id AS event_id, e.name AS event_name, d.id AS date_id, d.starts_at, e.timezone
 `
 
 type WaitlistToNotifyRow struct {
+	UserID    string
 	Email     string
 	FullName  string
 	EventID   string
@@ -2873,6 +2894,7 @@ func (q *Queries) WaitlistToNotify(ctx context.Context) ([]WaitlistToNotifyRow, 
 	for rows.Next() {
 		var i WaitlistToNotifyRow
 		if err := rows.Scan(
+			&i.UserID,
 			&i.Email,
 			&i.FullName,
 			&i.EventID,

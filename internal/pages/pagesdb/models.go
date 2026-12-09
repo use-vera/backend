@@ -274,6 +274,21 @@ type LedgerEntry struct {
 	FeaturedBookingID *string
 }
 
+type Notification struct {
+	ID        string
+	UserID    string
+	Kind      string
+	Topic     *string
+	Title     string
+	Body      string
+	Data      []byte
+	ActorID   *string
+	EventID   *string
+	DedupeKey *string
+	CreatedAt time.Time
+	ReadAt    *time.Time
+}
+
 type Order struct {
 	ID               string
 	BuyerID          string

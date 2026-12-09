@@ -87,6 +87,10 @@ type Config struct {
 	// CheckoutReturnURLs are the only places Paystack may send a buyer back
 	// to after paying. The app picks one; it can't name its own.
 	CheckoutReturnURLs []string
+	// ExpoBaseURL is Expo's push service. ExpoAccessToken is optional; when
+	// the Expo project requires it, pushes are refused without it.
+	ExpoBaseURL     string
+	ExpoAccessToken string
 }
 
 // Load reads the environment and reports every problem at once.
@@ -118,6 +122,8 @@ func Load() (*Config, error) {
 		PaystackSecretKey:   os.Getenv("PAYSTACK_SECRET_KEY"),
 		PaystackBaseURL:     getDefault("PAYSTACK_BASE_URL", "https://api.paystack.co"),
 		CheckoutReturnURLs:  listVar("CHECKOUT_RETURN_URLS"),
+		ExpoBaseURL:         getDefault("EXPO_BASE_URL", "https://exp.host"),
+		ExpoAccessToken:     os.Getenv("EXPO_ACCESS_TOKEN"),
 		CORSOrigins:         listVar("CORS_ORIGINS"),
 		TrustedProxyHops:    intVar("TRUSTED_PROXY_HOPS", 0, fail),
 		MaxBodyBytes:        int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
@@ -192,6 +198,9 @@ func Load() (*Config, error) {
 	}
 	if cfg.Env.Deployed() && !strings.HasPrefix(cfg.PaystackBaseURL, "https://") {
 		fail("PAYSTACK_BASE_URL must be https in %s", cfg.Env)
+	}
+	if cfg.Env.Deployed() && !strings.HasPrefix(cfg.ExpoBaseURL, "https://") {
+		fail("EXPO_BASE_URL must be https in %s", cfg.Env)
 	}
 	for _, raw := range cfg.CheckoutReturnURLs {
 		parsed, err := url.Parse(raw)

@@ -320,7 +320,10 @@ WITH target AS (
 )
 SELECT EXISTS (SELECT 1 FROM target) AS found,
        EXISTS (SELECT 1 FROM added) AS added,
-       EXISTS (SELECT 1 FROM event_staff es WHERE es.event_id = sqlc.arg('event_id')::uuid AND es.user_id = sqlc.arg('user_id')::uuid) AS already;
+       EXISTS (SELECT 1 FROM event_staff es WHERE es.event_id = sqlc.arg('event_id')::uuid AND es.user_id = sqlc.arg('user_id')::uuid) AS already,
+       -- For telling the new staff member who added them, and to what.
+       (SELECT e.name FROM events e WHERE e.id = sqlc.arg('event_id')::uuid)::text AS event_name,
+       (SELECT o.full_name FROM users o WHERE o.id = sqlc.arg('organizer_id')::uuid)::text AS organizer_name;
 
 -- name: RemoveStaff :execrows
 DELETE FROM event_staff WHERE event_id = $1 AND user_id = $2;

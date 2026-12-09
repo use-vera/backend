@@ -36,6 +36,7 @@ import (
 	"github.com/use-vera/backend/internal/featured"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/mail"
+	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/pages"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/people"
@@ -58,6 +59,7 @@ func (o *Outbox) EnqueueEmails(ctx context.Context, tx pgx.Tx, messages []mail.M
 type Outbox struct {
 	mu       sync.Mutex
 	messages map[string]mail.Message
+	pushes   []string
 }
 
 func (o *Outbox) EnqueueEmail(_ context.Context, _ pgx.Tx, message mail.Message) error {
@@ -95,6 +97,9 @@ type App struct {
 	Tickets  *tickets.Service
 	Wallet   *wallet.Service
 	Featured *featured.Service
+	// Notify sends notifications; Expo catches their pushes.
+	Notify *notify.Service
+	Expo   *FakeExpo
 	// TicketPublicKey checks barcodes, as a door scanner would.
 	TicketPublicKey ed25519.PublicKey
 }
@@ -123,7 +128,10 @@ func New(t *testing.T) *App {
 	revocations := identity.NewRevocations(cache, 15*time.Minute)
 	box := &Outbox{messages: map[string]mail.Message{}}
 
+	expo := newFakeExpo(t)
+	notifyService := notify.NewService(pool, box, cipher, notify.NewExpo(expo.server.URL, ""))
 	eventsService := events.NewService(pool, events.Fees{Bps: 500, FlatKobo: 10000})
+	eventsService.SetNotifier(notifyService)
 	fake := newFakePaystack(t)
 	paystackClient := paystack.New(fakePaystackSecret, fake.server.URL)
 	walletService, err := wallet.NewService(wallet.Options{
@@ -136,7 +144,7 @@ func New(t *testing.T) *App {
 	ticketsService, err := tickets.NewService(tickets.Options{
 		Pool: pool, Paystack: paystackClient,
 		TicketKey: ticketKey, ReturnURLs: []string{"vera://checkout/done", "https://vera.tickets/checkout/done"},
-		Emails: box, Transfers: walletService.TransferWebhook,
+		Emails: box, Notifier: notifyService, Transfers: walletService.TransferWebhook,
 		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
 	})
 	if err != nil {
@@ -155,7 +163,8 @@ func New(t *testing.T) *App {
 	walletService.SetCodes(service)
 	limiter := ratelimit.New(cache)
 	handlers := identity.NewHandlers(service, tokens, revocations, limiter)
-	peopleService := people.NewService(pool)
+	notifyHandlers := notify.NewHandlers(notifyService, tokens, revocations)
+	peopleService := people.NewService(pool, notifyService)
 	peopleHandlers := people.NewHandlers(peopleService, tokens, revocations, limiter)
 	eventsHandlers := events.NewHandlers(eventsService, tokens, revocations, limiter)
 	pagesHandlers := pages.NewHandlers(pages.NewService(pool, eventsService), tokens, revocations, limiter)
@@ -167,10 +176,11 @@ func New(t *testing.T) *App {
 
 	return &App{
 		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService,
+		Notify: notifyService, Expo: expo,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes},
 		}),
 	}
 }

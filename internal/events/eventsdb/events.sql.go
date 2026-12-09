@@ -27,7 +27,10 @@ WITH target AS (
 )
 SELECT EXISTS (SELECT 1 FROM target) AS found,
        EXISTS (SELECT 1 FROM added) AS added,
-       EXISTS (SELECT 1 FROM event_staff es WHERE es.event_id = $1::uuid AND es.user_id = $2::uuid) AS already
+       EXISTS (SELECT 1 FROM event_staff es WHERE es.event_id = $1::uuid AND es.user_id = $2::uuid) AS already,
+       -- For telling the new staff member who added them, and to what.
+       (SELECT e.name FROM events e WHERE e.id = $1::uuid)::text AS event_name,
+       (SELECT o.full_name FROM users o WHERE o.id = $3::uuid)::text AS organizer_name
 `
 
 type AddStaffParams struct {
@@ -38,9 +41,11 @@ type AddStaffParams struct {
 }
 
 type AddStaffRow struct {
-	Found   bool
-	Added   bool
-	Already bool
+	Found         bool
+	Added         bool
+	Already       bool
+	EventName     string
+	OrganizerName string
 }
 
 // Only a real, live account, never the organizer, and never across a block.
@@ -52,7 +57,13 @@ func (q *Queries) AddStaff(ctx context.Context, arg AddStaffParams) (AddStaffRow
 		arg.MaxStaff,
 	)
 	var i AddStaffRow
-	err := row.Scan(&i.Found, &i.Added, &i.Already)
+	err := row.Scan(
+		&i.Found,
+		&i.Added,
+		&i.Already,
+		&i.EventName,
+		&i.OrganizerName,
+	)
 	return i, err
 }
 

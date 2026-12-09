@@ -3,6 +3,7 @@ package tickets
 import (
 	"context"
 	"errors"
+	"github.com/use-vera/backend/internal/notify"
 	"log/slog"
 	"strings"
 	"time"
@@ -34,7 +35,12 @@ func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID, toU
 	default:
 		return "", invalid("to", "Say who to send it to.")
 	}
-	row, err := s.queries.SendTicket(ctx, params)
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	row, err := s.queries.WithTx(tx).SendTicket(ctx, params)
 	if isUnique(err, "ticket_transfers_open_idx") {
 		return "", apierr.Conflict("ALREADY_OFFERED", "This ticket is already on offer to someone. Cancel that first.")
 	}
@@ -46,6 +52,16 @@ func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID, toU
 		return "", apierr.Conflict("TICKET_NOT_SENDABLE", "Only an unused ticket for a date still to come, not up for resale, can be sent.")
 	case !row.RecipientOk:
 		return "", apierr.New(404, "USER_NOT_FOUND", "We couldn't find that person.")
+	}
+	if err := s.notify(ctx, tx, notify.Notification{
+		UserID: row.RecipientID, ActorID: sender.UserID, EventID: row.EventID, Kind: notify.KindTicketReceived,
+		Title: row.EventName, Body: row.SenderName + " sent you a ticket. Accept it to make it yours.",
+		Data: map[string]string{"transferId": row.TransferID},
+	}); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
 	}
 	return row.TransferID, nil
 }
@@ -350,10 +366,22 @@ func (s *Service) SendEventUpdates(ctx context.Context) (int, error) {
 		}
 		body := strings.Join(g.parts, "\n\n")
 		messages := make([]mail.Message, 0, len(recipients))
+		notifications := make([]notify.Notification, 0, len(recipients))
+		data := map[string]string{}
+		if g.dateID != nil {
+			data["dateId"] = *g.dateID
+		}
 		for _, r := range recipients {
 			messages = append(messages, mail.EventUpdate(r.Email, g.eventName, heading, body))
+			notifications = append(notifications, notify.Notification{
+				UserID: r.UserID, EventID: g.eventID, Kind: notify.KindEventUpdate,
+				Title: heading + ": " + g.eventName, Body: body, Data: data,
+			})
 		}
 		if err := s.emails.EnqueueEmails(ctx, tx, messages); err != nil {
+			return 0, err
+		}
+		if err := s.notify(ctx, tx, notifications...); err != nil {
 			return 0, err
 		}
 		sent += len(messages)

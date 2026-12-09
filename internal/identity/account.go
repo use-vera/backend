@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/use-vera/backend/internal/notify"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -301,7 +302,8 @@ func (s *Service) DeleteAccount(ctx context.Context, principal auth.Principal, c
 
 // ---- push tokens ----
 
-func pushContext(sessionID string) string { return "sessions.push_token:" + sessionID }
+// The worker opens push tokens with the same context, in package notify.
+func pushContext(sessionID string) string { return notify.PushTokenContext(sessionID) }
 
 // RegisterPushToken attaches the device's push token to the session making
 // the request. Signing that session out drops the token with it.

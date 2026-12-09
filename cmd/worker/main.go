@@ -18,6 +18,7 @@ import (
 	"github.com/use-vera/backend/internal/featured"
 	"github.com/use-vera/backend/internal/jobs"
 	"github.com/use-vera/backend/internal/mail"
+	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets"
@@ -63,11 +64,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	notifyService := notify.NewService(pool, queue, cipher, notify.NewExpo(cfg.ExpoBaseURL, cfg.ExpoAccessToken))
 	eventsService := events.NewService(pool, events.Fees{Bps: cfg.PlatformFeeBps, FlatKobo: cfg.PlatformFeeFlatKobo})
+	eventsService.SetNotifier(notifyService)
 	paystackClient := paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL)
 	ticketsService, err := tickets.NewService(tickets.Options{
 		Pool: pool, Paystack: paystackClient,
-		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Emails: queue,
+		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Emails: queue, Notifier: notifyService,
 	})
 	if err != nil {
 		return err
@@ -89,7 +92,9 @@ func run() error {
 			return err
 		}}
 	}
-	runner, err := jobs.NewRunner(pool, cipher, mailer,
+	runner, err := jobs.NewRunner(pool, cipher, mailer, notifyService,
+		every("send_reminders", time.Minute, notifyService.SendReminders, "sent event reminders"),
+		every("delete_old_notifications", time.Hour, notifyService.Cleanup, "deleted old notifications"),
 		every("send_receipts", time.Minute, ticketsService.SendReceipts, "sent receipts"),
 		every("notify_waitlists", time.Minute, ticketsService.NotifyWaitlists, "told waitlists seats are back"),
 		every("send_refunds", time.Minute, ticketsService.SendRefunds, "sent refunds to Paystack"),

@@ -102,6 +102,43 @@ func (w *sendEmailWorker) Work(ctx context.Context, job *river.Job[SendEmailArgs
 	return w.mailer.Send(ctx, message)
 }
 
+// SendPushArgs names stored notifications to push. Only ids travel in the
+// job; the worker reads the rest from the notifications table.
+type SendPushArgs struct {
+	NotificationIDs []string `json:"notificationIds"`
+}
+
+func (SendPushArgs) Kind() string { return "send_push" }
+
+// InsertOpts gives up after a few tries: a push that late is stale, and the
+// inbox still has the notification.
+func (SendPushArgs) InsertOpts() river.InsertOpts { return river.InsertOpts{MaxAttempts: 4} }
+
+// EnqueuePush queues the push for notifications stored in tx.
+func (q *Queue) EnqueuePush(ctx context.Context, tx pgx.Tx, notificationIDs []string) error {
+	if len(notificationIDs) == 0 {
+		return nil
+	}
+	if _, err := q.client.InsertTx(ctx, tx, SendPushArgs{NotificationIDs: notificationIDs}, nil); err != nil {
+		return fmt.Errorf("jobs: queueing push: %w", err)
+	}
+	return nil
+}
+
+// Pusher delivers stored notifications to phones.
+type Pusher interface {
+	Deliver(ctx context.Context, notificationIDs []string) error
+}
+
+type sendPushWorker struct {
+	river.WorkerDefaults[SendPushArgs]
+	pusher Pusher
+}
+
+func (w *sendPushWorker) Work(ctx context.Context, job *river.Job[SendPushArgs]) error {
+	return w.pusher.Deliver(ctx, job.Args.NotificationIDs)
+}
+
 // Periodic is housekeeping that runs on a timer, such as storing the next
 // dates of repeating events.
 type Periodic struct {
@@ -133,9 +170,12 @@ func (w *periodicWorker) Work(ctx context.Context, job *river.Job[PeriodicArgs])
 
 // NewRunner returns the client that works jobs. Only the worker process
 // starts one, so scaling the API never runs a job twice.
-func NewRunner(pool *pgxpool.Pool, cipher *secure.FieldCipher, mailer mail.Mailer, periodic ...Periodic) (*river.Client[pgx.Tx], error) {
+func NewRunner(pool *pgxpool.Pool, cipher *secure.FieldCipher, mailer mail.Mailer, pusher Pusher, periodic ...Periodic) (*river.Client[pgx.Tx], error) {
 	workers := river.NewWorkers()
 	if err := river.AddWorkerSafely(workers, &sendEmailWorker{mailer: mailer, cipher: cipher}); err != nil {
+		return nil, err
+	}
+	if err := river.AddWorkerSafely(workers, &sendPushWorker{pusher: pusher}); err != nil {
 		return nil, err
 	}
 	tasks := map[string]Periodic{}

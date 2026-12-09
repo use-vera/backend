@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/use-vera/backend/internal/notify"
 	"strings"
 	"time"
 
@@ -36,6 +37,7 @@ type Service struct {
 	platformFeeBps  int32
 	platformFeeFlat int64
 	attendance      Attendance
+	notifier        Notifier
 	now             func() time.Time
 }
 
@@ -565,8 +567,7 @@ func (s *Service) Staff(ctx context.Context, organizer auth.Principal, eventID s
 	return staff, nil
 }
 
-// AddStaff lets someone check tickets in at the door. The notification
-// telling them arrives with the notifications milestone.
+// AddStaff lets someone check tickets in at the door, and tells them.
 func (s *Service) AddStaff(ctx context.Context, organizer auth.Principal, eventID, userID string) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -602,6 +603,14 @@ func (s *Service) AddStaff(ctx context.Context, organizer auth.Principal, eventI
 		Metadata: map[string]any{"userId": userID},
 	}); err != nil {
 		return err
+	}
+	if s.notifier != nil {
+		if _, err := s.notifier.Send(ctx, tx, notify.Notification{
+			UserID: userID, ActorID: organizer.UserID, EventID: eventID, Kind: notify.KindDoorStaffAdded,
+			Title: result.EventName, Body: result.OrganizerName + " added you to the door team. You can check tickets in.",
+		}); err != nil {
+			return err
+		}
 	}
 	return tx.Commit(ctx)
 }

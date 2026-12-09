@@ -24,6 +24,7 @@ import (
 	"github.com/use-vera/backend/internal/featured"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/jobs"
+	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/pages"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/people"
@@ -79,7 +80,9 @@ func run() error {
 
 	tokens := auth.NewTokens(cfg.AccessTokenKey, cfg.AccessTokenTTL)
 	revocations := identity.NewRevocations(cache, cfg.AccessTokenTTL)
+	notifyService := notify.NewService(pool, queue, cipher, notify.NewExpo(cfg.ExpoBaseURL, cfg.ExpoAccessToken))
 	eventsService := events.NewService(pool, events.Fees{Bps: cfg.PlatformFeeBps, FlatKobo: cfg.PlatformFeeFlatKobo})
+	eventsService.SetNotifier(notifyService)
 	paystackClient := paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL)
 	walletService, err := wallet.NewService(wallet.Options{
 		Pool: pool, Paystack: paystackClient, Emails: queue,
@@ -90,7 +93,7 @@ func run() error {
 	}
 	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
 	ticketsService, err := tickets.NewService(tickets.Options{
-		Pool: pool, Paystack: paystackClient, Emails: queue,
+		Pool: pool, Paystack: paystackClient, Emails: queue, Notifier: notifyService,
 		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Transfers: walletService.TransferWebhook,
 		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
 	})
@@ -109,7 +112,8 @@ func run() error {
 	walletService.SetCodes(identityService)
 	limiter := ratelimit.New(cache)
 	identityHandlers := identity.NewHandlers(identityService, tokens, revocations, limiter)
-	peopleService := people.NewService(pool)
+	notifyHandlers := notify.NewHandlers(notifyService, tokens, revocations)
+	peopleService := people.NewService(pool, notifyService)
 	peopleHandlers := people.NewHandlers(peopleService, tokens, revocations, limiter)
 	eventsHandlers := events.NewHandlers(eventsService, tokens, revocations, limiter)
 	pagesHandlers := pages.NewHandlers(pages.NewService(pool, eventsService), tokens, revocations, limiter)
@@ -124,7 +128,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

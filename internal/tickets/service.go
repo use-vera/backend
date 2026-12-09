@@ -52,6 +52,7 @@ type Service struct {
 	signer     *secure.Signer
 	returnURLs []string
 	emails     EmailQueue
+	notifier   Notifier
 	transfers  func(ctx context.Context, event, reference string) error
 	featured   func(ctx context.Context, txn paystack.Transaction) error
 	featuredAt string
@@ -65,6 +66,8 @@ type Options struct {
 	ReturnURLs []string
 	// Emails sends receipts and waitlist news; the worker supplies it.
 	Emails EmailQueue
+	// Notifier puts news in people's inboxes and on their phones.
+	Notifier Notifier
 	// Transfers handles Paystack's transfer.* webhooks (payouts), which
 	// arrive at the same address as payment webhooks.
 	Transfers func(ctx context.Context, event, reference string) error
@@ -81,7 +84,7 @@ func NewService(options Options) (*Service, error) {
 	}
 	return &Service{
 		pool: options.Pool, queries: ticketsdb.New(options.Pool), paystack: options.Paystack,
-		signer: signer, returnURLs: options.ReturnURLs, emails: options.Emails, transfers: options.Transfers,
+		signer: signer, returnURLs: options.ReturnURLs, emails: options.Emails, notifier: options.Notifier, transfers: options.Transfers,
 		featured: options.Featured, featuredAt: options.FeaturedPrefix, now: time.Now,
 	}, nil
 }

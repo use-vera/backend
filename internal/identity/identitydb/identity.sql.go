@@ -246,6 +246,10 @@ WITH code AS (
     DELETE FROM event_reminders rm USING wiped WHERE rm.user_id = wiped.id
 ), other_codes AS (
     DELETE FROM email_codes e USING wiped WHERE e.email = $1::citext AND e.purpose <> 'account_delete'
+), unnotified AS (
+    -- Their inbox, and everyone else's notifications about them (whose
+    -- titles carry their name).
+    DELETE FROM notifications n USING wiped WHERE n.user_id = wiped.id OR n.actor_id = wiped.id
 )
 SELECT EXISTS (SELECT 1 FROM wiped) AS deleted, ARRAY(SELECT id FROM ended)::uuid[] AS ended_sessions
 `
@@ -266,7 +270,8 @@ type DeleteAccountRow struct {
 //
 //	the profile is wiped and the email freed, so the person can sign up
 //	again (the row stays, anonymised, for receipts the law asks us to keep);
-//	follows, blocks, saved events, ratings, reminders and door-staff places go (follows and
+//	follows, blocks, saved events, ratings, reminders, door-staff places and
+//	notifications (theirs, and others' about them) go (follows and
 //	saves through their triggers, so everyone else's counts stay right);
 //	every session ends and loses its push token;
 //	any other codes for the address are dropped.

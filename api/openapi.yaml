@@ -827,7 +827,7 @@ paths:
   /v2/events/{eventId}/reminder:
     put:
       summary: When to be reminded before each date you hold a ticket for
-      description: Sent by the notifications milestone. The event page returns your reminder (defaults 1 day, 3 hours and 30 minutes before).
+      description: Sent by the worker at each chosen time, once. The event page returns your reminder (defaults 1 day, 3 hours and 30 minutes before).
       parameters:
         - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
       requestBody:
@@ -1701,6 +1701,32 @@ paths:
         - { name: bookingId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "200": { description: "booking" }
+
+  /v2/me/notifications:
+    get:
+      summary: My notifications, newest first
+      description: >
+        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, door_staff_added, event_reminder, event_update, waitlist_open, resale_bid_accepted, ticket_received. Two queries at most.
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200": { description: "items (id, kind, title, body, data, actor, eventId, createdAt, readAt), nextCursor, unreadCount" }
+
+  /v2/me/notifications/{notificationId}/read:
+    post:
+      summary: Mark one notification read
+      description: Marking someone else's, or one already read, changes nothing.
+      parameters:
+        - { name: notificationId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "unreadCount" }
+
+  /v2/me/notifications/read-all:
+    post:
+      summary: Mark every notification read
+      responses:
+        "200": { description: "unreadCount (0)" }
 
 components:
   securitySchemes:

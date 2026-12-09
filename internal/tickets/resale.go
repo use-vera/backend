@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/use-vera/backend/internal/notify"
 	"log/slog"
 	"time"
 
@@ -232,11 +233,18 @@ func (s *Service) AcceptBid(ctx context.Context, seller auth.Principal, listingI
 		return time.Time{}, err
 	}
 	reservedUntil := *row.ReservedUntil
+	until := reservedUntil.In(lagosTime).Format("Mon 2 Jan, 3:04pm")
 	if s.emails != nil {
-		until := reservedUntil.In(lagosTime).Format("Mon 2 Jan, 3:04pm")
 		if err := s.emails.EnqueueEmail(ctx, tx, mail.BidAccepted(row.BidderEmail, row.EventName, mail.Naira(row.AmountKobo), until)); err != nil {
 			return time.Time{}, err
 		}
+	}
+	if err := s.notify(ctx, tx, notify.Notification{
+		UserID: row.BidderID, ActorID: seller.UserID, EventID: row.EventID, Kind: notify.KindResaleBidAccepted,
+		Title: row.EventName, Body: "Your offer of " + mail.Naira(row.AmountKobo) + " was accepted. Pay by " + until + " to get the ticket.",
+		Data: map[string]string{"listingId": listingID},
+	}); err != nil {
+		return time.Time{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return time.Time{}, err

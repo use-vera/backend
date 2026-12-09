@@ -78,7 +78,7 @@ func TestAQueuedEmailIsSealedAtRestAndDeliveredByTheWorker(t *testing.T) {
 	}
 
 	delivered := make(inbox, 8)
-	runner, err := jobs.NewRunner(pool, cipher, delivered)
+	runner, err := jobs.NewRunner(pool, cipher, delivered, noPush{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,3 +102,7 @@ func TestAQueuedEmailIsSealedAtRestAndDeliveredByTheWorker(t *testing.T) {
 		}
 	}
 }
+
+type noPush struct{}
+
+func (noPush) Deliver(context.Context, []string) error { return nil }

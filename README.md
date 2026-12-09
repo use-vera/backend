@@ -8,7 +8,7 @@ Status: milestones 1 to 5 are built: identity; events and discovery;
 tickets and payments; the door; and money (a double-entry wallet,
 settlement, payout accounts, withdrawals, resale with offers, featured
 days, sales, insights and exports). Milestone 6 (social and realtime) is
-next.
+under way: the notification inbox and push are built.
 
 To try the API, import `api/postman/vera-v2.postman_collection.json` into
 Postman, set `email`, and run "1. Sign in" (the code is in `make worker`'s output).
@@ -99,6 +99,7 @@ other projects.
 | `internal/door` | Check-in online and offline, the door list, door phones |
 | `internal/wallet` | The ledger, balances, settlement, payout accounts, withdrawals |
 | `internal/featured` | Paid days on Home |
+| `internal/notify` | The notification inbox, push through Expo, event reminders |
 | `internal/paystack` | The Paystack client and webhook signatures |
 | `internal/geo` | Which country a point is in |
 | `internal/cursor` | Page cursors for lists |
@@ -134,6 +135,7 @@ Each feature gets its own `internal/<domain>` package with its SQL, handlers and
 - Codes for changes made while signed in (new email, deleting the account) are bound to the account, so one account's code can't act on another.
 - Changing the email tells the old address; requesting it doesn't reveal whether another account uses the new one.
 - Push tokens belong to a session and are encrypted; signing a device out stops its pushes.
+- A push job carries only notification ids; the worker reads the rest. Nobody is notified about someone they've blocked, or who blocked them.
 - Someone who has blocked you looks exactly like someone who doesn't exist.
 - Postgres and Redis must use TLS in staging and production.
 - CORS is an exact allowlist; there is no wildcard and no cookies.

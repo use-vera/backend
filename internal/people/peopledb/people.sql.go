@@ -39,16 +39,20 @@ func (q *Queries) Block(ctx context.Context, arg BlockParams) (bool, error) {
 	return found, err
 }
 
-const follow = `-- name: Follow :execrows
-INSERT INTO follows (follower_id, following_id)
-SELECT $1::uuid, u.id
-FROM users u
-WHERE u.id = $2 AND u.deleted_at IS NULL AND u.id <> $1::uuid
-  AND NOT EXISTS (
-      SELECT 1 FROM blocks b
-      WHERE (b.blocker_id = $1::uuid AND b.blocked_id = u.id)
-         OR (b.blocker_id = u.id AND b.blocked_id = $1::uuid))
-ON CONFLICT DO NOTHING
+const follow = `-- name: Follow :many
+WITH added AS (
+    INSERT INTO follows (follower_id, following_id)
+    SELECT $1::uuid, u.id
+    FROM users u
+    WHERE u.id = $2 AND u.deleted_at IS NULL AND u.id <> $1::uuid
+      AND NOT EXISTS (
+          SELECT 1 FROM blocks b
+          WHERE (b.blocker_id = $1::uuid AND b.blocked_id = u.id)
+             OR (b.blocker_id = u.id AND b.blocked_id = $1::uuid))
+    ON CONFLICT DO NOTHING
+    RETURNING follower_id
+)
+SELECT f.full_name FROM added JOIN users f ON f.id = added.follower_id
 `
 
 type FollowParams struct {
@@ -57,12 +61,26 @@ type FollowParams struct {
 }
 
 // Nobody can follow a deleted account, themselves, or across a block.
-func (q *Queries) Follow(ctx context.Context, arg FollowParams) (int64, error) {
-	result, err := q.db.Exec(ctx, follow, arg.ViewerID, arg.TargetID)
+// Returns the follower's name when a new follow was made (nothing when
+// they already followed), so the notification is written in the same trip.
+func (q *Queries) Follow(ctx context.Context, arg FollowParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, follow, arg.ViewerID, arg.TargetID)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return result.RowsAffected(), nil
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var full_name string
+		if err := rows.Scan(&full_name); err != nil {
+			return nil, err
+		}
+		items = append(items, full_name)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const followState = `-- name: FollowState :one

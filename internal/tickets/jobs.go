@@ -3,6 +3,7 @@ package tickets
 import (
 	"context"
 	"fmt"
+	"github.com/use-vera/backend/internal/notify"
 	"strings"
 	"time"
 
@@ -14,6 +15,20 @@ import (
 )
 
 // EmailQueue queues an email inside the caller's transaction.
+// Notifier tells people what happened, inside the change's transaction.
+type Notifier interface {
+	Send(ctx context.Context, tx pgx.Tx, notifications ...notify.Notification) (int, error)
+}
+
+// notify sends through the notifier when there is one.
+func (s *Service) notify(ctx context.Context, tx pgx.Tx, notifications ...notify.Notification) error {
+	if s.notifier == nil {
+		return nil
+	}
+	_, err := s.notifier.Send(ctx, tx, notifications...)
+	return err
+}
+
 type EmailQueue interface {
 	EnqueueEmail(ctx context.Context, tx pgx.Tx, message mail.Message) error
 	EnqueueEmails(ctx context.Context, tx pgx.Tx, messages []mail.Message) error
@@ -69,7 +84,15 @@ func (s *Service) NotifyWaitlists(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	for _, row := range rows {
-		if err := s.emails.EnqueueEmail(ctx, tx, mail.WaitlistOpen(row.Email, row.EventName, localTime(row.StartsAt, row.Timezone))); err != nil {
+		when := localTime(row.StartsAt, row.Timezone)
+		if err := s.emails.EnqueueEmail(ctx, tx, mail.WaitlistOpen(row.Email, row.EventName, when)); err != nil {
+			return 0, err
+		}
+		if err := s.notify(ctx, tx, notify.Notification{
+			UserID: row.UserID, EventID: row.EventID, Kind: notify.KindWaitlistOpen,
+			Title: row.EventName, Body: "Tickets are back for " + when + ". Get yours before they go.",
+			Data: map[string]string{"dateId": row.DateID},
+		}); err != nil {
 			return 0, err
 		}
 	}

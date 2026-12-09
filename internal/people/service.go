@@ -14,19 +14,26 @@ import (
 	"github.com/use-vera/backend/internal/audit"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/cursor"
+	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/people/peopledb"
 )
 
 // Blocked either way looks exactly like someone who doesn't exist.
 var errNotFound = apierr.New(404, "USER_NOT_FOUND", "We couldn't find that person.")
 
-type Service struct {
-	pool    *pgxpool.Pool
-	queries *peopledb.Queries
+// Notifier tells people what happened, inside the change's transaction.
+type Notifier interface {
+	Send(ctx context.Context, tx pgx.Tx, notifications ...notify.Notification) (int, error)
 }
 
-func NewService(pool *pgxpool.Pool) *Service {
-	return &Service{pool: pool, queries: peopledb.New(pool)}
+type Service struct {
+	pool     *pgxpool.Pool
+	queries  *peopledb.Queries
+	notifier Notifier
+}
+
+func NewService(pool *pgxpool.Pool, notifier Notifier) *Service {
+	return &Service{pool: pool, queries: peopledb.New(pool), notifier: notifier}
 }
 
 // Card is a person as they appear in a list or search result.
@@ -118,10 +125,29 @@ func (s *Service) Follow(ctx context.Context, viewer auth.Principal, targetID st
 	if targetID == viewer.UserID {
 		return FollowState{}, apierr.BadRequest("FOLLOW_SELF", "You can't follow yourself.")
 	}
-	if _, err := s.queries.Follow(ctx, peopledb.FollowParams{ViewerID: viewer.UserID, TargetID: targetID}); err != nil {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
 		return FollowState{}, err
 	}
-	// The follow notification is sent by the notifications milestone.
+	defer tx.Rollback(ctx)
+	followers, err := s.queries.WithTx(tx).Follow(ctx, peopledb.FollowParams{ViewerID: viewer.UserID, TargetID: targetID})
+	if err != nil {
+		return FollowState{}, err
+	}
+	if len(followers) == 1 {
+		// Following, unfollowing and following again tells them once.
+		if _, err := s.notifier.Send(ctx, tx, notify.Notification{
+			UserID: targetID, ActorID: viewer.UserID, Kind: notify.KindFollowed,
+			Title: followers[0], Body: "started following you.",
+			Data:      map[string]string{"userId": viewer.UserID},
+			DedupeKey: "follow:" + viewer.UserID,
+		}); err != nil {
+			return FollowState{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return FollowState{}, err
+	}
 	return s.followState(ctx, viewer, targetID)
 }
 

@@ -30,17 +30,23 @@ SELECT EXISTS (
       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = u.id AND b.blocked_id = sqlc.arg('viewer_id'))
 );
 
--- name: Follow :execrows
+-- name: Follow :many
 -- Nobody can follow a deleted account, themselves, or across a block.
-INSERT INTO follows (follower_id, following_id)
-SELECT sqlc.arg('viewer_id')::uuid, u.id
-FROM users u
-WHERE u.id = sqlc.arg('target_id') AND u.deleted_at IS NULL AND u.id <> sqlc.arg('viewer_id')::uuid
-  AND NOT EXISTS (
-      SELECT 1 FROM blocks b
-      WHERE (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = u.id)
-         OR (b.blocker_id = u.id AND b.blocked_id = sqlc.arg('viewer_id')::uuid))
-ON CONFLICT DO NOTHING;
+-- Returns the follower's name when a new follow was made (nothing when
+-- they already followed), so the notification is written in the same trip.
+WITH added AS (
+    INSERT INTO follows (follower_id, following_id)
+    SELECT sqlc.arg('viewer_id')::uuid, u.id
+    FROM users u
+    WHERE u.id = sqlc.arg('target_id') AND u.deleted_at IS NULL AND u.id <> sqlc.arg('viewer_id')::uuid
+      AND NOT EXISTS (
+          SELECT 1 FROM blocks b
+          WHERE (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = u.id)
+             OR (b.blocker_id = u.id AND b.blocked_id = sqlc.arg('viewer_id')::uuid))
+    ON CONFLICT DO NOTHING
+    RETURNING follower_id
+)
+SELECT f.full_name FROM added JOIN users f ON f.id = added.follower_id;
 
 -- name: Unfollow :execrows
 DELETE FROM follows WHERE follower_id = sqlc.arg('viewer_id') AND following_id = sqlc.arg('target_id');

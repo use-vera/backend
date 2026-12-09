@@ -112,3 +112,12 @@ sql:
         out: internal/featured/featureddb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/notify.sql
+    gen:
+      go:
+        package: notifydb
+        out: internal/notify/notifydb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true

@@ -3,6 +3,7 @@ package events
 import (
 	"context"
 	"errors"
+	"github.com/use-vera/backend/internal/notify"
 	"slices"
 	"strings"
 	"time"
@@ -24,6 +25,14 @@ func noAttendance(context.Context, string, string) (string, bool, error) { retur
 
 // SetAttendance plugs in how attendance is known.
 func (s *Service) SetAttendance(attendance Attendance) { s.attendance = attendance }
+
+// Notifier tells people what happened, inside the change's transaction.
+type Notifier interface {
+	Send(ctx context.Context, tx pgx.Tx, notifications ...notify.Notification) (int, error)
+}
+
+// SetNotifier lets the service tell people they were added to an event's door team.
+func (s *Service) SetNotifier(notifier Notifier) { s.notifier = notifier }
 
 var errNotAttended = apierr.Forbidden("You can rate an event after you've been to it.")
 
@@ -100,7 +109,7 @@ func (s *Service) Reviews(ctx context.Context, eventID, rawCursor string, limit 
 // ---- reminders ----
 
 // Reminder is when someone wants a push before each date they hold a
-// ticket for. The notifications milestone sends them.
+// ticket for. notify.SendReminders sends them.
 type Reminder struct {
 	Enabled        bool  `json:"enabled"`
 	OffsetsMinutes []int `json:"offsetsMinutes"`

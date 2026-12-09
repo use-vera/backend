@@ -463,7 +463,7 @@ UPDATE waitlist_entries w SET notified_at = now()
 FROM ranked r, users u, event_occurrences d, events e
 WHERE w.date_id = r.date_id AND w.user_id = r.user_id AND r.running - r.quantity < r.available
   AND u.id = w.user_id AND u.deleted_at IS NULL AND d.id = w.date_id AND e.id = d.event_id
-RETURNING u.email, u.full_name, e.id AS event_id, e.name AS event_name, d.id AS date_id, d.starts_at, e.timezone;
+RETURNING u.id AS user_id, u.email, u.full_name, e.id AS event_id, e.name AS event_name, d.id AS date_id, d.starts_at, e.timezone;
 
 -- name: ReceiptsDue :many
 -- Paid orders still owed a receipt, marked as sent in the same statement.
@@ -488,7 +488,7 @@ WITH recipient AS (
       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = u.id AND b.blocked_id = sqlc.arg('from_user_id')::uuid)
                                               OR (b.blocker_id = sqlc.arg('from_user_id')::uuid AND b.blocked_id = u.id))
 ), ticket AS (
-    SELECT k.id, d.ends_at FROM tickets k JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
+    SELECT k.id, d.ends_at, k.event_id, d.id AS date_id FROM tickets k JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
     WHERE k.id = sqlc.arg('ticket_id')::uuid AND k.holder_id = sqlc.arg('from_user_id')::uuid AND k.status = 'valid' AND d.ends_at > now()
       -- A ticket up for resale has to come off sale before it can be sent.
       AND NOT EXISTS (SELECT 1 FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed')
@@ -502,7 +502,12 @@ WITH recipient AS (
     RETURNING id
 )
 SELECT EXISTS (SELECT 1 FROM ticket) AS ticket_ok, EXISTS (SELECT 1 FROM recipient) AS recipient_ok,
-    COALESCE((SELECT id::text FROM offered), '')::text AS transfer_id;
+    COALESCE((SELECT id::text FROM offered), '')::text AS transfer_id,
+    -- For telling the recipient: who sent it, for what.
+    COALESCE((SELECT id::text FROM recipient), '')::text AS recipient_id,
+    COALESCE((SELECT event_id::text FROM ticket), '')::text AS event_id,
+    COALESCE((SELECT e.name FROM ticket t JOIN events e ON e.id = t.event_id), '')::text AS event_name,
+    COALESCE((SELECT f.full_name FROM users f WHERE f.id = sqlc.arg('from_user_id')::uuid), '')::text AS sender_name;
 
 -- name: AcceptTransfer :one
 -- Taking an offered ticket. In one statement the ticket changes hands, gets
@@ -636,7 +641,7 @@ RETURNING u.id, u.event_id, u.date_id, u.kind, u.message, u.created_at, e.name A
 -- name: UpdateRecipients :many
 -- Everyone holding a ticket for a date still to come (or the one date
 -- named). For a cancellation, the tickets just called off count.
-SELECT DISTINCT u.email, u.full_name
+SELECT DISTINCT u.id AS user_id, u.email, u.full_name
 FROM tickets k
 JOIN users u ON u.id = k.holder_id AND u.deleted_at IS NULL
 JOIN event_occurrences d ON d.id = k.date_id
@@ -835,7 +840,7 @@ WITH listing AS (
     FROM accepted a, listing WHERE l.id = listing.id
     RETURNING l.reserved_until
 )
-SELECT a.bidder_id, a.amount_kobo, r.reserved_until, u.email AS bidder_email, e.name AS event_name
+SELECT a.bidder_id, a.amount_kobo, r.reserved_until, u.email AS bidder_email, e.id AS event_id, e.name AS event_name
 FROM accepted a, reserved r, users u, resale_listings l JOIN events e ON e.id = l.event_id
 WHERE u.id = a.bidder_id AND l.id = sqlc.arg('listing_id')::uuid;
 
