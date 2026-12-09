@@ -1,6 +1,30 @@
 # Typed Go from hand-written SQL: `make sqlc`. Each domain adds its own
 # queries file and output package as its milestone lands.
 version: "2"
+# Type mappings shared by every package.
+overrides:
+  go:
+    overrides:
+      - db_type: citext
+        go_type: string
+      - db_type: citext
+        nullable: true
+        go_type: { type: string, pointer: true }
+      - db_type: uuid
+        go_type: string
+      - db_type: uuid
+        nullable: true
+        go_type: { type: string, pointer: true }
+      - db_type: timestamptz
+        go_type: time.Time
+      - db_type: timestamptz
+        nullable: true
+        go_type: { import: time, type: Time, pointer: true }
+      - db_type: inet
+        nullable: true
+        go_type: { import: net/netip, type: Addr, pointer: true }
+      - db_type: pg_catalog.interval
+        go_type: time.Duration
 sql:
   - engine: postgresql
     schema: db/migrations
@@ -11,24 +35,12 @@ sql:
         out: internal/identity/identitydb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true
-        overrides:
-          - db_type: citext
-            go_type: string
-          - db_type: citext
-            nullable: true
-            go_type: { type: string, pointer: true }
-          - db_type: uuid
-            go_type: string
-          - db_type: uuid
-            nullable: true
-            go_type: { type: string, pointer: true }
-          - db_type: timestamptz
-            go_type: time.Time
-          - db_type: timestamptz
-            nullable: true
-            go_type: { import: time, type: Time, pointer: true }
-          - db_type: inet
-            nullable: true
-            go_type: { import: net/netip, type: Addr, pointer: true }
-          - db_type: pg_catalog.interval
-            go_type: time.Duration
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/people.sql
+    gen:
+      go:
+        package: peopledb
+        out: internal/people/peopledb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true

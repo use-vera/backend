@@ -29,7 +29,9 @@ const (
 	maxSends       = 5
 	maxAttempts    = 5
 
-	purposeSignIn = "sign_in"
+	purposeSignIn        = "sign_in"
+	purposeEmailChange   = "email_change"
+	purposeAccountDelete = "account_delete"
 
 	// Two refreshes can race on a flaky connection. For this long after a
 	// rotation, the replaced token is treated as that race, not as theft.
@@ -50,6 +52,7 @@ type Service struct {
 	emails      EmailQueue
 	revocations *Revocations
 	refreshTTL  time.Duration
+	blockers    []DeletionBlockers
 }
 
 type Options struct {
@@ -60,6 +63,9 @@ type Options struct {
 	Emails      EmailQueue
 	Revocations *Revocations
 	RefreshTTL  time.Duration
+	// DeletionBlockers are asked, before an account is deleted, what still
+	// has to be settled. Tickets and money register theirs as they land.
+	DeletionBlockers []DeletionBlockers
 }
 
 func NewService(options Options) (*Service, error) {
@@ -76,6 +82,7 @@ func NewService(options Options) (*Service, error) {
 		emails:      options.Emails,
 		revocations: options.Revocations,
 		refreshTTL:  options.RefreshTTL,
+		blockers:    options.DeletionBlockers,
 	}, nil
 }
 
@@ -95,29 +102,82 @@ type SessionTokens struct {
 	RefreshToken         string    `json:"refreshToken"`
 }
 
+// Profile is the signed-in person's own account, with everything the
+// Profile and Settings screens need, so neither has to call twice.
 type Profile struct {
-	ID                  string    `json:"id"`
-	Email               string    `json:"email"`
-	FullName            string    `json:"fullName"`
-	Handle              *string   `json:"handle"`
-	AvatarURL           string    `json:"avatarUrl"`
-	Bio                 string    `json:"bio"`
-	Title               string    `json:"title"`
-	City                string    `json:"city"`
-	OnboardingCompleted bool      `json:"onboardingCompleted"`
-	CreatedAt           time.Time `json:"createdAt"`
+	ID                  string      `json:"id"`
+	Email               string      `json:"email"`
+	PendingEmail        *string     `json:"pendingEmail"`
+	FullName            string      `json:"fullName"`
+	Handle              *string     `json:"handle"`
+	AvatarURL           string      `json:"avatarUrl"`
+	Bio                 string      `json:"bio"`
+	Title               string      `json:"title"`
+	City                string      `json:"city"`
+	PhoneNumber         string      `json:"phoneNumber"`
+	FollowersCount      int32       `json:"followersCount"`
+	FollowingCount      int32       `json:"followingCount"`
+	OnboardingCompleted bool        `json:"onboardingCompleted"`
+	Preferences         Preferences `json:"preferences"`
+	CreatedAt           time.Time   `json:"createdAt"`
 }
 
-func profileOf(user identitydb.User) Profile {
-	return Profile{
-		ID: user.ID, Email: user.Email, FullName: user.FullName, Handle: user.Handle,
-		AvatarURL: user.AvatarUrl, Bio: user.Bio, Title: user.Title, City: user.City,
-		OnboardingCompleted: user.OnboardingCompletedAt != nil, CreatedAt: user.CreatedAt,
+type Preferences struct {
+	Theme               string          `json:"theme"`
+	WeeklyDigest        bool            `json:"weeklyDigest"`
+	ShareActivity       bool            `json:"shareActivity"`
+	MarketingOptIn      bool            `json:"marketingOptIn"`
+	PreferredCategories []string        `json:"preferredCategories"`
+	Push                PushPreferences `json:"push"`
+}
+
+// PushPreferences has one switch per push topic.
+type PushPreferences struct {
+	Reminders bool `json:"reminders"`
+	Resale    bool `json:"resale"`
+	EventChat bool `json:"eventChat"`
+	Social    bool `json:"social"`
+	Watches   bool `json:"watches"`
+}
+
+func phoneContext(userID string) string { return "users.phone:" + userID }
+
+// profileOf presents a user row to its owner. The phone is unsealed here and
+// nowhere else: only the account holder ever sees it.
+func (s *Service) profileOf(user identitydb.User) (Profile, error) {
+	phone := ""
+	if user.PhoneEncrypted != nil {
+		opened, err := s.cipher.Decrypt(*user.PhoneEncrypted, phoneContext(user.ID))
+		if err != nil {
+			return Profile{}, fmt.Errorf("identity: opening phone: %w", err)
+		}
+		phone = opened
 	}
+	categories := user.PreferredCategories
+	if categories == nil {
+		categories = []string{}
+	}
+	return Profile{
+		ID: user.ID, Email: user.Email, PendingEmail: user.PendingEmail, FullName: user.FullName, Handle: user.Handle,
+		AvatarURL: user.AvatarUrl, Bio: user.Bio, Title: user.Title, City: user.City, PhoneNumber: phone,
+		FollowersCount: user.FollowersCount, FollowingCount: user.FollowingCount,
+		OnboardingCompleted: user.OnboardingCompletedAt != nil, CreatedAt: user.CreatedAt,
+		Preferences: Preferences{
+			Theme: user.Theme, WeeklyDigest: user.WeeklyDigest, ShareActivity: user.ShareActivity,
+			MarketingOptIn: user.MarketingOptIn, PreferredCategories: categories,
+			Push: PushPreferences{
+				Reminders: user.PushReminders, Resale: user.PushResale, EventChat: user.PushEventChat,
+				Social: user.PushSocial, Watches: user.PushWatches,
+			},
+		},
+	}, nil
 }
 
-func (s *Service) codeHash(purpose, email, code string) string {
-	return secure.KeyedHash(s.codeKey, purpose, email, code)
+// codeHash binds a code to what it is for and who it is for. subject is the
+// email for sign-in, and email plus account for changes made while signed
+// in, so a code sent for one account can never act on another.
+func (s *Service) codeHash(purpose, subject, code string) string {
+	return secure.KeyedHash(s.codeKey, purpose, subject, code)
 }
 
 type CodeReceipt struct {
@@ -129,6 +189,12 @@ type CodeReceipt struct {
 // RequestCode emails a fresh sign-in code. It answers the same whether or
 // not an account exists, so it can't be used to find out who is on Vera.
 func (s *Service) RequestCode(ctx context.Context, email string) (CodeReceipt, error) {
+	return s.issueCode(ctx, email, purposeSignIn, email, mail.SignInCode)
+}
+
+// issueCode stores a fresh code for one inbox and purpose and queues the
+// email that carries it.
+func (s *Service) issueCode(ctx context.Context, email, purpose, subject string, compose func(to, code string, minutes int) mail.Message) (CodeReceipt, error) {
 	code, err := secure.RandomDigits(codeLength)
 	if err != nil {
 		return CodeReceipt{}, err
@@ -141,11 +207,11 @@ func (s *Service) RequestCode(ctx context.Context, email string) (CodeReceipt, e
 	defer tx.Rollback(ctx)
 
 	_, err = s.queries.WithTx(tx).SaveEmailCode(ctx, identitydb.SaveEmailCodeParams{
-		Email: email, Purpose: purposeSignIn, CodeHash: s.codeHash(purposeSignIn, email, code),
+		Email: email, Purpose: purpose, CodeHash: s.codeHash(purpose, subject, code),
 		ExpiresAt: time.Now().Add(codeTTL), SendWindow: sendWindow, Cooldown: resendCooldown, MaxSends: maxSends,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return CodeReceipt{}, s.explainCodeRefusal(ctx, email)
+		return CodeReceipt{}, s.explainCodeRefusal(ctx, email, purpose)
 	}
 	if err != nil {
 		return CodeReceipt{}, err
@@ -153,7 +219,7 @@ func (s *Service) RequestCode(ctx context.Context, email string) (CodeReceipt, e
 
 	// Queued in the same transaction: the code is only stored if its email
 	// will be sent, so an inbox is never held in a cooldown for nothing.
-	if err := s.emails.EnqueueEmail(ctx, tx, mail.SignInCode(email, code, int(codeTTL.Minutes()))); err != nil {
+	if err := s.emails.EnqueueEmail(ctx, tx, compose(email, code, int(codeTTL.Minutes()))); err != nil {
 		return CodeReceipt{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -167,8 +233,8 @@ func (s *Service) RequestCode(ctx context.Context, email string) (CodeReceipt, e
 	}, nil
 }
 
-func (s *Service) explainCodeRefusal(ctx context.Context, email string) error {
-	existing, err := s.queries.GetEmailCode(ctx, identitydb.GetEmailCodeParams{Email: email, Purpose: purposeSignIn})
+func (s *Service) explainCodeRefusal(ctx context.Context, email, purpose string) error {
+	existing, err := s.queries.GetEmailCode(ctx, identitydb.GetEmailCodeParams{Email: email, Purpose: purpose})
 	if err != nil {
 		return err
 	}
@@ -205,24 +271,9 @@ type VerifyResult struct {
 // VerifyCode checks an emailed code. An existing account is signed in; a new
 // address gets a short-lived sign-up token and no account until a name is given.
 func (s *Service) VerifyCode(ctx context.Context, email, code string, device Device) (VerifyResult, error) {
-	storedHash, err := s.queries.CountCodeAttempt(ctx, identitydb.CountCodeAttemptParams{
-		Email: email, Purpose: purposeSignIn, MaxAttempts: maxAttempts,
-	})
-	if errors.Is(err, pgx.ErrNoRows) {
-		existing, lookupErr := s.queries.GetEmailCode(ctx, identitydb.GetEmailCodeParams{Email: email, Purpose: purposeSignIn})
-		if lookupErr == nil && existing.ExpiresAt.After(time.Now()) && existing.Attempts >= maxAttempts {
-			return VerifyResult{}, errCodeLocked
-		}
-		if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
-			return VerifyResult{}, lookupErr
-		}
-		return VerifyResult{}, errCodeExpired
-	}
+	storedHash, err := s.checkCode(ctx, email, purposeSignIn, email, code)
 	if err != nil {
 		return VerifyResult{}, err
-	}
-	if !secure.EqualHash(storedHash, s.codeHash(purposeSignIn, email, code)) {
-		return VerifyResult{}, errCodeInvalid
 	}
 
 	tx, err := s.pool.Begin(ctx)
@@ -266,8 +317,36 @@ func (s *Service) VerifyCode(ctx context.Context, email, code string, device Dev
 		return VerifyResult{}, err
 	}
 
-	profile := profileOf(user)
+	profile, err := s.profileOf(user)
+	if err != nil {
+		return VerifyResult{}, err
+	}
 	return VerifyResult{Status: "signed_in", Session: &session, User: &profile}, nil
+}
+
+// checkCode counts an attempt and compares the code. It returns the stored
+// hash, which the caller deletes inside its own transaction to use the code up.
+func (s *Service) checkCode(ctx context.Context, email, purpose, subject, code string) (string, error) {
+	storedHash, err := s.queries.CountCodeAttempt(ctx, identitydb.CountCodeAttemptParams{
+		Email: email, Purpose: purpose, MaxAttempts: maxAttempts,
+	})
+	if errors.Is(err, pgx.ErrNoRows) {
+		existing, lookupErr := s.queries.GetEmailCode(ctx, identitydb.GetEmailCodeParams{Email: email, Purpose: purpose})
+		if lookupErr == nil && existing.ExpiresAt.After(time.Now()) && existing.Attempts >= maxAttempts {
+			return "", errCodeLocked
+		}
+		if lookupErr != nil && !errors.Is(lookupErr, pgx.ErrNoRows) {
+			return "", lookupErr
+		}
+		return "", errCodeExpired
+	}
+	if err != nil {
+		return "", err
+	}
+	if !secure.EqualHash(storedHash, s.codeHash(purpose, subject, code)) {
+		return "", errCodeInvalid
+	}
+	return storedHash, nil
 }
 
 type SignupInput struct {
@@ -313,13 +392,14 @@ func (s *Service) CompleteSignup(ctx context.Context, input SignupInput) (Signup
 	} else if err != nil {
 		return SignupResult{}, err
 	} else if input.PhoneNumber != "" {
-		sealed, err := s.cipher.Encrypt(input.PhoneNumber, "users.phone:"+user.ID)
+		sealed, err := s.cipher.Encrypt(input.PhoneNumber, phoneContext(user.ID))
 		if err != nil {
 			return SignupResult{}, err
 		}
 		if err := queries.SetUserPhone(ctx, identitydb.SetUserPhoneParams{ID: user.ID, PhoneEncrypted: &sealed}); err != nil {
 			return SignupResult{}, err
 		}
+		user.PhoneEncrypted = &sealed
 	}
 
 	session, err := s.startSession(ctx, tx, user.ID, input.Device, action)
@@ -329,7 +409,11 @@ func (s *Service) CompleteSignup(ctx context.Context, input SignupInput) (Signup
 	if err := tx.Commit(ctx); err != nil {
 		return SignupResult{}, err
 	}
-	return SignupResult{Session: session, User: profileOf(user)}, nil
+	profile, err := s.profileOf(user)
+	if err != nil {
+		return SignupResult{}, err
+	}
+	return SignupResult{Session: session, User: profile}, nil
 }
 
 func clientAddr(ctx context.Context) *netip.Addr {
@@ -540,7 +624,7 @@ func (s *Service) Me(ctx context.Context, principal auth.Principal) (Profile, er
 	if err != nil {
 		return Profile{}, err
 	}
-	return profileOf(user), nil
+	return s.profileOf(user)
 }
 
 // ProfilePatch holds only the fields the caller sent; nil leaves a field as it is.
@@ -551,12 +635,23 @@ type ProfilePatch struct {
 	Bio       *string
 	Title     *string
 	City      *string
+	// Phone is nil to leave it alone; a pointer to "" clears it.
+	Phone *string
 }
 
 func (s *Service) UpdateProfile(ctx context.Context, principal auth.Principal, patch ProfilePatch) (Profile, error) {
+	var sealedPhone *string
+	if patch.Phone != nil && *patch.Phone != "" {
+		sealed, err := s.cipher.Encrypt(*patch.Phone, phoneContext(principal.UserID))
+		if err != nil {
+			return Profile{}, err
+		}
+		sealedPhone = &sealed
+	}
 	user, err := s.queries.UpdateProfile(ctx, identitydb.UpdateProfileParams{
 		ID: principal.UserID, FullName: patch.FullName, Handle: patch.Handle,
 		AvatarUrl: patch.AvatarURL, Bio: patch.Bio, Title: patch.Title, City: patch.City,
+		SetPhone: patch.Phone != nil, PhoneEncrypted: sealedPhone,
 	})
 	var pgErr *pgconn.PgError
 	switch {
@@ -568,7 +663,7 @@ func (s *Service) UpdateProfile(ctx context.Context, principal auth.Principal, p
 	case err != nil:
 		return Profile{}, fmt.Errorf("identity: updating profile: %w", err)
 	}
-	return profileOf(user), nil
+	return s.profileOf(user)
 }
 
 type HandleAvailability struct {

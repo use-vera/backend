@@ -11,6 +11,127 @@ import (
 	"time"
 )
 
+const clearPendingEmail = `-- name: ClearPendingEmail :exec
+UPDATE users SET pending_email = NULL, updated_at = now() WHERE id = $1
+`
+
+func (q *Queries) ClearPendingEmail(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, clearPendingEmail, id)
+	return err
+}
+
+const clearPushToken = `-- name: ClearPushToken :exec
+UPDATE sessions SET push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
+WHERE id = $1 AND user_id = $2
+`
+
+type ClearPushTokenParams struct {
+	SessionID string
+	UserID    string
+}
+
+func (q *Queries) ClearPushToken(ctx context.Context, arg ClearPushTokenParams) error {
+	_, err := q.db.Exec(ctx, clearPushToken, arg.SessionID, arg.UserID)
+	return err
+}
+
+const completeOnboarding = `-- name: CompleteOnboarding :one
+UPDATE users SET onboarding_completed_at = now(), updated_at = now()
+WHERE id = $1 AND deleted_at IS NULL AND handle IS NOT NULL AND onboarding_completed_at IS NULL
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
+`
+
+// Finishing needs a handle; the app's say-so isn't enough. No row back means
+// there is no handle yet, or onboarding was already finished.
+func (q *Queries) CompleteOnboarding(ctx context.Context, id string) (User, error) {
+	row := q.db.QueryRow(ctx, completeOnboarding, id)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.FullName,
+		&i.Handle,
+		&i.AvatarUrl,
+		&i.Bio,
+		&i.Title,
+		&i.City,
+		&i.PhoneEncrypted,
+		&i.MarketingOptIn,
+		&i.TermsAcceptedAt,
+		&i.OnboardingCompletedAt,
+		&i.IsAdmin,
+		&i.LastSignInAt,
+		&i.DeletedAt,
+		&i.PurgeAfter,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Theme,
+		&i.WeeklyDigest,
+		&i.ShareActivity,
+		&i.PreferredCategories,
+		&i.PushReminders,
+		&i.PushResale,
+		&i.PushEventChat,
+		&i.PushSocial,
+		&i.PushWatches,
+		&i.PendingEmail,
+		&i.FollowersCount,
+		&i.FollowingCount,
+	)
+	return i, err
+}
+
+const confirmEmailChange = `-- name: ConfirmEmailChange :one
+UPDATE users SET email = pending_email, pending_email = NULL, updated_at = now()
+WHERE id = $1 AND deleted_at IS NULL AND pending_email = $2
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
+`
+
+type ConfirmEmailChangeParams struct {
+	ID           string
+	PendingEmail *string
+}
+
+// Only the address the code was sent to can become the email. Another
+// account already using it fails on the unique index.
+func (q *Queries) ConfirmEmailChange(ctx context.Context, arg ConfirmEmailChangeParams) (User, error) {
+	row := q.db.QueryRow(ctx, confirmEmailChange, arg.ID, arg.PendingEmail)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.FullName,
+		&i.Handle,
+		&i.AvatarUrl,
+		&i.Bio,
+		&i.Title,
+		&i.City,
+		&i.PhoneEncrypted,
+		&i.MarketingOptIn,
+		&i.TermsAcceptedAt,
+		&i.OnboardingCompletedAt,
+		&i.IsAdmin,
+		&i.LastSignInAt,
+		&i.DeletedAt,
+		&i.PurgeAfter,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Theme,
+		&i.WeeklyDigest,
+		&i.ShareActivity,
+		&i.PreferredCategories,
+		&i.PushReminders,
+		&i.PushResale,
+		&i.PushEventChat,
+		&i.PushSocial,
+		&i.PushWatches,
+		&i.PendingEmail,
+		&i.FollowersCount,
+		&i.FollowingCount,
+	)
+	return i, err
+}
+
 const countCodeAttempt = `-- name: CountCodeAttempt :one
 UPDATE email_codes SET attempts = attempts + 1
 WHERE email = $1 AND purpose = $2 AND expires_at > now() AND attempts < $3::int
@@ -36,7 +157,7 @@ const createUser = `-- name: CreateUser :one
 INSERT INTO users (email, full_name, phone_encrypted, marketing_opt_in, terms_accepted_at, last_sign_in_at)
 VALUES ($1, $2, $3, $4, now(), now())
 ON CONFLICT (email) DO NOTHING
-RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
 `
 
 type CreateUserParams struct {
@@ -75,7 +196,75 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		&i.PurgeAfter,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Theme,
+		&i.WeeklyDigest,
+		&i.ShareActivity,
+		&i.PreferredCategories,
+		&i.PushReminders,
+		&i.PushResale,
+		&i.PushEventChat,
+		&i.PushSocial,
+		&i.PushWatches,
+		&i.PendingEmail,
+		&i.FollowersCount,
+		&i.FollowingCount,
 	)
+	return i, err
+}
+
+const deleteAccount = `-- name: DeleteAccount :one
+WITH code AS (
+    DELETE FROM email_codes c
+    WHERE c.email = $1::citext AND c.purpose = 'account_delete' AND c.code_hash = $2
+    RETURNING 1
+), wiped AS (
+    UPDATE users SET
+        full_name = 'Deleted user',
+        email = 'deleted+' || users.id::text || '@deleted.vera.invalid',
+        handle = NULL, avatar_url = '', bio = '', title = '', city = '',
+        phone_encrypted = NULL, pending_email = NULL, marketing_opt_in = false,
+        preferred_categories = '{}', share_activity = false,
+        deleted_at = now(), purge_after = now() + interval '30 days', updated_at = now()
+    WHERE users.id = $3 AND users.deleted_at IS NULL AND EXISTS (SELECT 1 FROM code)
+    RETURNING users.id
+), unfollowed AS (
+    DELETE FROM follows f USING wiped WHERE f.follower_id = wiped.id OR f.following_id = wiped.id
+), unblocked AS (
+    DELETE FROM blocks b USING wiped WHERE b.blocker_id = wiped.id OR b.blocked_id = wiped.id
+), ended AS (
+    UPDATE sessions s SET revoked_at = now(), revoked_reason = 'account_deleted',
+        push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
+    FROM wiped WHERE s.user_id = wiped.id AND s.revoked_at IS NULL
+    RETURNING s.id
+), other_codes AS (
+    DELETE FROM email_codes e USING wiped WHERE e.email = $1::citext AND e.purpose <> 'account_delete'
+)
+SELECT EXISTS (SELECT 1 FROM wiped) AS deleted, ARRAY(SELECT id FROM ended)::uuid[] AS ended_sessions
+`
+
+type DeleteAccountParams struct {
+	Email    string
+	CodeHash string
+	ID       string
+}
+
+type DeleteAccountRow struct {
+	Deleted       bool
+	EndedSessions []string
+}
+
+// Everything that happens at the moment of deletion, in one statement, and
+// only if the confirmation code is still there to be used up:
+//
+//	the profile is wiped and the email freed, so the person can sign up
+//	again (the row stays, anonymised, for receipts the law asks us to keep);
+//	follows and blocks go (follows through their trigger, so everyone
+//	else's counts stay right); every session ends and loses its push token;
+//	any other codes for the address are dropped.
+func (q *Queries) DeleteAccount(ctx context.Context, arg DeleteAccountParams) (DeleteAccountRow, error) {
+	row := q.db.QueryRow(ctx, deleteAccount, arg.Email, arg.CodeHash, arg.ID)
+	var i DeleteAccountRow
+	err := row.Scan(&i.Deleted, &i.EndedSessions)
 	return i, err
 }
 
@@ -100,7 +289,7 @@ func (q *Queries) DeleteEmailCode(ctx context.Context, arg DeleteEmailCodeParams
 }
 
 const findUserByEmail = `-- name: FindUserByEmail :one
-SELECT id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at FROM users WHERE email = $1
+SELECT id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count FROM users WHERE email = $1
 `
 
 // Includes accounts being deleted, so sign-in can say so instead of
@@ -127,6 +316,18 @@ func (q *Queries) FindUserByEmail(ctx context.Context, email string) (User, erro
 		&i.PurgeAfter,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Theme,
+		&i.WeeklyDigest,
+		&i.ShareActivity,
+		&i.PreferredCategories,
+		&i.PushReminders,
+		&i.PushResale,
+		&i.PushEventChat,
+		&i.PushSocial,
+		&i.PushWatches,
+		&i.PendingEmail,
+		&i.FollowersCount,
+		&i.FollowingCount,
 	)
 	return i, err
 }
@@ -205,7 +406,7 @@ func (q *Queries) GetSessionForRefresh(ctx context.Context, refreshHash string) 
 }
 
 const getUser = `-- name: GetUser :one
-SELECT id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at FROM users WHERE id = $1 AND deleted_at IS NULL
+SELECT id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count FROM users WHERE id = $1 AND deleted_at IS NULL
 `
 
 func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
@@ -230,6 +431,18 @@ func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
 		&i.PurgeAfter,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Theme,
+		&i.WeeklyDigest,
+		&i.ShareActivity,
+		&i.PreferredCategories,
+		&i.PushReminders,
+		&i.PushResale,
+		&i.PushEventChat,
+		&i.PushSocial,
+		&i.PushWatches,
+		&i.PendingEmail,
+		&i.FollowersCount,
+		&i.FollowingCount,
 	)
 	return i, err
 }
@@ -289,8 +502,26 @@ func (q *Queries) ListSessions(ctx context.Context, userID string) ([]ListSessio
 	return items, nil
 }
 
+const movePushToken = `-- name: MovePushToken :exec
+UPDATE sessions SET push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
+WHERE push_token_hash = $1 AND id <> $2
+`
+
+type MovePushTokenParams struct {
+	TokenHash *string
+	SessionID string
+}
+
+// One session per device token: a phone that signs in again moves its token
+// to the new session, and the old one stops getting pushes.
+func (q *Queries) MovePushToken(ctx context.Context, arg MovePushTokenParams) error {
+	_, err := q.db.Exec(ctx, movePushToken, arg.TokenHash, arg.SessionID)
+	return err
+}
+
 const revokeOtherSessions = `-- name: RevokeOtherSessions :many
-UPDATE sessions SET revoked_at = now(), revoked_reason = $1
+UPDATE sessions SET revoked_at = now(), revoked_reason = $1,
+    push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
 WHERE user_id = $2 AND id <> $3 AND revoked_at IS NULL
 RETURNING id
 `
@@ -322,7 +553,9 @@ func (q *Queries) RevokeOtherSessions(ctx context.Context, arg RevokeOtherSessio
 }
 
 const revokeSession = `-- name: RevokeSession :execrows
-UPDATE sessions SET revoked_at = now(), revoked_reason = $1
+
+UPDATE sessions SET revoked_at = now(), revoked_reason = $1,
+    push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
 WHERE id = $2 AND user_id = $3 AND revoked_at IS NULL
 `
 
@@ -332,6 +565,7 @@ type RevokeSessionParams struct {
 	UserID string
 }
 
+// Ending a session also drops its push token: a signed-out phone gets no pushes.
 // Scoped to the owner: another person's session id matches nothing.
 func (q *Queries) RevokeSession(ctx context.Context, arg RevokeSessionParams) (int64, error) {
 	result, err := q.db.Exec(ctx, revokeSession, arg.Reason, arg.ID, arg.UserID)
@@ -342,7 +576,8 @@ func (q *Queries) RevokeSession(ctx context.Context, arg RevokeSessionParams) (i
 }
 
 const revokeSessionByRefreshHash = `-- name: RevokeSessionByRefreshHash :one
-UPDATE sessions SET revoked_at = now(), revoked_reason = 'signed_out'
+UPDATE sessions SET revoked_at = now(), revoked_reason = 'signed_out',
+    push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
 WHERE refresh_hash = $1 AND revoked_at IS NULL
 RETURNING id, user_id
 `
@@ -441,6 +676,53 @@ func (q *Queries) SaveEmailCode(ctx context.Context, arg SaveEmailCodeParams) (i
 	return sends_in_window, err
 }
 
+const setPendingEmail = `-- name: SetPendingEmail :execrows
+UPDATE users SET pending_email = $1, updated_at = now()
+WHERE id = $2 AND deleted_at IS NULL AND email <> $1
+`
+
+type SetPendingEmailParams struct {
+	PendingEmail *string
+	ID           string
+}
+
+// No row changed means the address is already this account's email.
+func (q *Queries) SetPendingEmail(ctx context.Context, arg SetPendingEmailParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPendingEmail, arg.PendingEmail, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setPushToken = `-- name: SetPushToken :execrows
+UPDATE sessions s SET
+    push_token_encrypted = $1,
+    push_token_hash      = $2,
+    push_registered_at   = now()
+WHERE s.id = $3 AND s.user_id = $4 AND s.revoked_at IS NULL
+`
+
+type SetPushTokenParams struct {
+	TokenEncrypted *string
+	TokenHash      *string
+	SessionID      string
+	UserID         string
+}
+
+func (q *Queries) SetPushToken(ctx context.Context, arg SetPushTokenParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPushToken,
+		arg.TokenEncrypted,
+		arg.TokenHash,
+		arg.SessionID,
+		arg.UserID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const setUserPhone = `-- name: SetUserPhone :exec
 UPDATE users SET phone_encrypted = $2, updated_at = now() WHERE id = $1
 `
@@ -493,38 +775,49 @@ func (q *Queries) StartSession(ctx context.Context, arg StartSessionParams) (str
 	return id, err
 }
 
-const updateProfile = `-- name: UpdateProfile :one
+const updatePreferences = `-- name: UpdatePreferences :one
 UPDATE users SET
-    full_name  = COALESCE($1, full_name),
-    handle     = COALESCE($2, handle),
-    avatar_url = COALESCE($3, avatar_url),
-    bio        = COALESCE($4, bio),
-    title      = COALESCE($5, title),
-    city       = COALESCE($6, city),
-    updated_at = now()
-WHERE id = $7 AND deleted_at IS NULL
-RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at
+    theme                = COALESCE($1, theme),
+    weekly_digest        = COALESCE($2, weekly_digest),
+    share_activity       = COALESCE($3, share_activity),
+    marketing_opt_in     = COALESCE($4, marketing_opt_in),
+    preferred_categories = COALESCE($5::text[], preferred_categories),
+    push_reminders       = COALESCE($6, push_reminders),
+    push_resale          = COALESCE($7, push_resale),
+    push_event_chat      = COALESCE($8, push_event_chat),
+    push_social          = COALESCE($9, push_social),
+    push_watches         = COALESCE($10, push_watches),
+    updated_at           = now()
+WHERE id = $11 AND deleted_at IS NULL
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
 `
 
-type UpdateProfileParams struct {
-	FullName  *string
-	Handle    *string
-	AvatarUrl *string
-	Bio       *string
-	Title     *string
-	City      *string
-	ID        string
+type UpdatePreferencesParams struct {
+	Theme               *string
+	WeeklyDigest        *bool
+	ShareActivity       *bool
+	MarketingOptIn      *bool
+	PreferredCategories []string
+	PushReminders       *bool
+	PushResale          *bool
+	PushEventChat       *bool
+	PushSocial          *bool
+	PushWatches         *bool
+	ID                  string
 }
 
-// Only the fields the caller sent change; the rest keep their values.
-func (q *Queries) UpdateProfile(ctx context.Context, arg UpdateProfileParams) (User, error) {
-	row := q.db.QueryRow(ctx, updateProfile,
-		arg.FullName,
-		arg.Handle,
-		arg.AvatarUrl,
-		arg.Bio,
-		arg.Title,
-		arg.City,
+func (q *Queries) UpdatePreferences(ctx context.Context, arg UpdatePreferencesParams) (User, error) {
+	row := q.db.QueryRow(ctx, updatePreferences,
+		arg.Theme,
+		arg.WeeklyDigest,
+		arg.ShareActivity,
+		arg.MarketingOptIn,
+		arg.PreferredCategories,
+		arg.PushReminders,
+		arg.PushResale,
+		arg.PushEventChat,
+		arg.PushSocial,
+		arg.PushWatches,
 		arg.ID,
 	)
 	var i User
@@ -547,6 +840,94 @@ func (q *Queries) UpdateProfile(ctx context.Context, arg UpdateProfileParams) (U
 		&i.PurgeAfter,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Theme,
+		&i.WeeklyDigest,
+		&i.ShareActivity,
+		&i.PreferredCategories,
+		&i.PushReminders,
+		&i.PushResale,
+		&i.PushEventChat,
+		&i.PushSocial,
+		&i.PushWatches,
+		&i.PendingEmail,
+		&i.FollowersCount,
+		&i.FollowingCount,
+	)
+	return i, err
+}
+
+const updateProfile = `-- name: UpdateProfile :one
+UPDATE users SET
+    full_name  = COALESCE($1, full_name),
+    handle     = COALESCE($2, handle),
+    avatar_url = COALESCE($3, avatar_url),
+    bio        = COALESCE($4, bio),
+    title      = COALESCE($5, title),
+    city       = COALESCE($6, city),
+    phone_encrypted = CASE WHEN $7::boolean THEN $8 ELSE phone_encrypted END,
+    updated_at = now()
+WHERE id = $9 AND deleted_at IS NULL
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
+`
+
+type UpdateProfileParams struct {
+	FullName       *string
+	Handle         *string
+	AvatarUrl      *string
+	Bio            *string
+	Title          *string
+	City           *string
+	SetPhone       bool
+	PhoneEncrypted *string
+	ID             string
+}
+
+// Only the fields the caller sent change; the rest keep their values.
+// The phone is set (or cleared) only when set_phone is true.
+func (q *Queries) UpdateProfile(ctx context.Context, arg UpdateProfileParams) (User, error) {
+	row := q.db.QueryRow(ctx, updateProfile,
+		arg.FullName,
+		arg.Handle,
+		arg.AvatarUrl,
+		arg.Bio,
+		arg.Title,
+		arg.City,
+		arg.SetPhone,
+		arg.PhoneEncrypted,
+		arg.ID,
+	)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.FullName,
+		&i.Handle,
+		&i.AvatarUrl,
+		&i.Bio,
+		&i.Title,
+		&i.City,
+		&i.PhoneEncrypted,
+		&i.MarketingOptIn,
+		&i.TermsAcceptedAt,
+		&i.OnboardingCompletedAt,
+		&i.IsAdmin,
+		&i.LastSignInAt,
+		&i.DeletedAt,
+		&i.PurgeAfter,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Theme,
+		&i.WeeklyDigest,
+		&i.ShareActivity,
+		&i.PreferredCategories,
+		&i.PushReminders,
+		&i.PushResale,
+		&i.PushEventChat,
+		&i.PushSocial,
+		&i.PushWatches,
+		&i.PendingEmail,
+		&i.FollowersCount,
+		&i.FollowingCount,
 	)
 	return i, err
 }

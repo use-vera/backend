@@ -21,6 +21,12 @@ type AuditLog struct {
 	Metadata    []byte
 }
 
+type Block struct {
+	BlockerID string
+	BlockedID string
+	CreatedAt time.Time
+}
+
 type EmailCode struct {
 	Email           string
 	Purpose         string
@@ -30,6 +36,12 @@ type EmailCode struct {
 	LastSentAt      time.Time
 	WindowStartedAt time.Time
 	SendsInWindow   int32
+}
+
+type Follow struct {
+	FollowerID  string
+	FollowingID string
+	CreatedAt   time.Time
 }
 
 type Session struct {
@@ -48,6 +60,9 @@ type Session struct {
 	ExpiresAt           time.Time
 	RevokedAt           *time.Time
 	RevokedReason       *string
+	PushTokenEncrypted  *string
+	PushTokenHash       *string
+	PushRegisteredAt    *time.Time
 }
 
 type User struct {
@@ -69,4 +84,16 @@ type User struct {
 	PurgeAfter            *time.Time
 	CreatedAt             time.Time
 	UpdatedAt             time.Time
+	Theme                 string
+	WeeklyDigest          bool
+	ShareActivity         bool
+	PreferredCategories   []string
+	PushReminders         bool
+	PushResale            bool
+	PushEventChat         bool
+	PushSocial            bool
+	PushWatches           bool
+	PendingEmail          *string
+	FollowersCount        int32
+	FollowingCount        int32
 }

@@ -12,6 +12,8 @@ var reservedHandles = map[string]bool{
 	"mod": true, "moderator": true, "official": true, "root": true, "security": true,
 	"settings": true, "support": true, "system": true, "team": true, "vera": true,
 	"veraapp": true, "vera.app": true, "verahq": true,
+	// Words the API uses in paths next to a handle.
+	"search": true, "deleted": true,
 }
 
 // NormalizeHandle lowercases and strips a leading @, the way people type it.

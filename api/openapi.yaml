@@ -216,6 +216,7 @@ paths:
                 bio: { type: string, maxLength: 280 }
                 title: { type: string, maxLength: 80 }
                 city: { type: string, maxLength: 80 }
+                phoneNumber: { type: string, description: "Stored encrypted. An empty string removes it." }
       responses:
         "200":
           description: The updated profile
@@ -254,6 +255,281 @@ paths:
       responses:
         "200": { description: Ended }
         "404": { description: Not one of this account's sessions }
+
+  /v2/me/preferences:
+    patch:
+      summary: Change settings
+      description: Send only the settings to change. An empty preferredCategories list clears it.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                theme: { type: string, enum: [system, light, dark] }
+                weeklyDigest: { type: boolean }
+                shareActivity: { type: boolean, description: Whether followers see the events this person goes to. }
+                marketingOptIn: { type: boolean }
+                preferredCategories: { type: array, maxItems: 20, items: { type: string, pattern: "^[a-z0-9][a-z0-9-]{0,47}$" } }
+                push:
+                  type: object
+                  additionalProperties: false
+                  properties:
+                    reminders: { type: boolean }
+                    resale: { type: boolean }
+                    eventChat: { type: boolean }
+                    social: { type: boolean }
+                    watches: { type: boolean }
+      responses:
+        "200":
+          description: The updated profile, settings included
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserEnvelope" }
+        "400": { description: VALIDATION_FAILED or UNKNOWN_FIELD }
+
+  /v2/me/onboarding/complete:
+    post:
+      summary: Finish onboarding
+      description: Needs a handle. Sends the welcome email the first time; calling it again changes nothing.
+      responses:
+        "200":
+          description: The profile
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserEnvelope" }
+        "400": { description: HANDLE_REQUIRED }
+
+  /v2/me/email/change:
+    post:
+      summary: Start changing the sign-in email
+      description: >
+        Emails a code to the new address. Whether another account uses that
+        address is only said once the code is entered, so this can't be used
+        to find out who is on Vera.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "200":
+          description: Code sent
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodeReceipt" }
+        "400": { description: EMAIL_UNCHANGED or VALIDATION_FAILED }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    delete:
+      summary: Cancel a pending email change
+      responses:
+        "200": { description: Cancelled; any code already sent stops working }
+
+  /v2/me/email/confirm:
+    post:
+      summary: Finish changing the sign-in email
+      description: The old address is told the email changed.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [email, code]
+              properties:
+                email: { type: string, format: email }
+                code: { type: string, pattern: "^\\d{6}$" }
+      responses:
+        "200":
+          description: The profile with its new email
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UserEnvelope" }
+        "400": { description: OTP_INVALID or OTP_EXPIRED }
+        "409": { description: EMAIL_TAKEN }
+        "429": { description: OTP_LOCKED or RATE_LIMITED }
+
+  /v2/me/deletion:
+    get:
+      summary: Whether the account can be deleted now
+      description: Lists what has to be settled first, such as tickets for upcoming events or money still owed.
+      responses:
+        "200":
+          description: The check
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DeletionCheck" }
+    post:
+      summary: Delete the account
+      description: >
+        Needs the code from /v2/me/deletion/code. The profile is wiped and the
+        email freed at once, every device is signed out, and follows and
+        blocks are removed. Everything else the person made is erased within
+        30 days.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [code]
+              properties:
+                code: { type: string, pattern: "^\\d{6}$" }
+      responses:
+        "200": { description: Deleted }
+        "400": { description: OTP_INVALID or OTP_EXPIRED }
+        "409": { description: "DELETION_BLOCKED, with details.blockers" }
+
+  /v2/me/deletion/code:
+    post:
+      summary: Email the code that confirms deletion
+      responses:
+        "200":
+          description: Code sent
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CodeReceipt" }
+        "409": { description: "DELETION_BLOCKED, with details.blockers" }
+
+  /v2/me/blocks:
+    get:
+      summary: People this account has blocked
+      responses:
+        "200": { description: "items: id, fullName, handle, avatarUrl, blockedAt" }
+
+  /v2/sessions/current/push-token:
+    put:
+      summary: Register this device for push notifications
+      description: >
+        The token belongs to the session making the request. Signing that
+        session out removes it, and registering the same token from a newer
+        session moves it there.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, description: An Expo push token. }
+      responses:
+        "200": { description: Registered }
+        "400": { description: VALIDATION_FAILED }
+    delete:
+      summary: Stop push notifications to this device
+      responses:
+        "200": { description: Removed }
+
+  /v2/people/search:
+    get:
+      summary: Find people by name or handle
+      description: Never by email. Leaves out the viewer and anyone blocked either way. Fewer than 2 characters returns nothing.
+      parameters:
+        - { name: q, in: query, schema: { type: string, maxLength: 60 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 20, default: 10 } }
+      responses:
+        "200": { description: "items: PersonCard[]" }
+
+  /v2/people/{ref}:
+    get:
+      summary: A person's profile
+      description: >
+        By id or by @handle. Someone who has blocked the viewer is answered
+        exactly like someone who doesn't exist.
+      parameters:
+        - { name: ref, in: path, required: true, schema: { type: string }, description: "A user id, or a handle with or without @" }
+      responses:
+        "200":
+          description: The profile header
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicProfile" }
+        "404": { description: USER_NOT_FOUND }
+
+  /v2/people/{userId}/followers:
+    get:
+      summary: Who follows this person, newest first
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: q, in: query, schema: { type: string, maxLength: 60 }, description: Narrows by name or handle. }
+        - { name: cursor, in: query, schema: { type: string }, description: nextCursor from the previous page. }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConnectionPage" }
+        "400": { description: CURSOR_INVALID or VALIDATION_FAILED }
+        "404": { description: USER_NOT_FOUND }
+
+  /v2/people/{userId}/following:
+    get:
+      summary: Who this person follows, newest first
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: q, in: query, schema: { type: string, maxLength: 60 } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200":
+          description: One page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ConnectionPage" }
+
+  /v2/people/{userId}/follow:
+    post:
+      summary: Follow
+      description: Following twice changes nothing.
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The new state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FollowState" }
+        "400": { description: FOLLOW_SELF }
+        "404": { description: USER_NOT_FOUND, including across a block }
+    delete:
+      summary: Unfollow
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The new state
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FollowState" }
+
+  /v2/people/{userId}/block:
+    post:
+      summary: Block
+      description: Ends following both ways. The blocked person isn't told.
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Blocked }
+        "400": { description: BLOCK_SELF }
+        "404": { description: USER_NOT_FOUND }
+    delete:
+      summary: Unblock
+      parameters:
+        - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Unblocked }
 
 components:
   securitySchemes:
@@ -299,18 +575,135 @@ components:
 
     User:
       type: object
-      required: [id, email, fullName, handle, avatarUrl, bio, title, city, onboardingCompleted, createdAt]
+      description: The signed-in person's own account. Only its owner ever receives this.
+      required: [id, email, pendingEmail, fullName, handle, avatarUrl, bio, title, city, phoneNumber,
+                 followersCount, followingCount, onboardingCompleted, preferences, createdAt]
       properties:
         id: { type: string, format: uuid }
         email: { type: string, format: email }
+        pendingEmail: { type: [string, "null"], description: A new email waiting on its code. }
         fullName: { type: string }
         handle: { type: [string, "null"] }
         avatarUrl: { type: string }
         bio: { type: string }
         title: { type: string }
         city: { type: string }
+        phoneNumber: { type: string }
+        followersCount: { type: integer }
+        followingCount: { type: integer }
         onboardingCompleted: { type: boolean }
+        preferences: { $ref: "#/components/schemas/Preferences" }
         createdAt: { type: string, format: date-time }
+
+    Preferences:
+      type: object
+      properties:
+        theme: { type: string, enum: [system, light, dark] }
+        weeklyDigest: { type: boolean }
+        shareActivity: { type: boolean }
+        marketingOptIn: { type: boolean }
+        preferredCategories: { type: array, items: { type: string } }
+        push:
+          type: object
+          properties:
+            reminders: { type: boolean }
+            resale: { type: boolean }
+            eventChat: { type: boolean }
+            social: { type: boolean }
+            watches: { type: boolean }
+
+    PersonCard:
+      type: object
+      required: [id, fullName, handle, avatarUrl]
+      properties:
+        id: { type: string, format: uuid }
+        fullName: { type: string }
+        handle: { type: [string, "null"] }
+        avatarUrl: { type: string }
+        title: { type: string }
+
+    PublicProfile:
+      type: object
+      description: >
+        The profile page header. The events someone hosts, is going to and
+        has been to are added by the events and tickets milestones.
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          properties:
+            person: { $ref: "#/components/schemas/PersonCard" }
+            bio: { type: string }
+            city: { type: string }
+            scenes: { type: array, items: { type: string } }
+            relationship:
+              type: object
+              properties:
+                isMe: { type: boolean }
+                isFollowing: { type: boolean }
+                followsYou: { type: boolean }
+                blockedByYou: { type: boolean }
+            followersCount: { type: integer }
+            followingCount: { type: integer }
+            mutuals:
+              type: object
+              properties:
+                count: { type: integer }
+                names: { type: array, maxItems: 3, items: { type: string } }
+            activity:
+              type: object
+              properties:
+                visible: { type: boolean, description: Whether this viewer may see where the person goes. }
+                sharing: { type: boolean }
+
+    ConnectionPage:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items:
+                allOf:
+                  - { $ref: "#/components/schemas/PersonCard" }
+                  - type: object
+                    properties:
+                      viewerFollows: { type: boolean }
+            nextCursor: { type: [string, "null"] }
+
+    FollowState:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          properties:
+            isFollowing: { type: boolean }
+            followersCount: { type: integer }
+            followingCount: { type: integer }
+
+    DeletionCheck:
+      type: object
+      properties:
+        success: { type: boolean, const: true }
+        data:
+          type: object
+          properties:
+            canDelete: { type: boolean }
+            email: { type: string }
+            eraseWithinDays: { type: integer }
+            blockers:
+              type: array
+              items:
+                type: object
+                properties:
+                  code: { type: string }
+                  message: { type: string }
+                  count: { type: integer }
+                  amountKobo: { type: integer }
+                  untilUnixMs: { type: integer }
 
     UserEnvelope:
       type: object

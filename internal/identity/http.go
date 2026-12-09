@@ -24,6 +24,9 @@ var (
 	limitSignup      = ratelimit.Rule{Name: "auth_signup", Max: 10, Per: time.Hour}
 	limitRefresh     = ratelimit.Rule{Name: "auth_refresh", Max: 120, Per: time.Minute}
 	limitHandleCheck = ratelimit.Rule{Name: "handle_check", Max: 60, Per: time.Minute}
+	// Per account: each of these sends an email or checks a code.
+	limitAccountCode = ratelimit.Rule{Name: "account_code", Max: 10, Per: time.Hour}
+	limitAccountTry  = ratelimit.Rule{Name: "account_code_verify", Max: 20, Per: 10 * time.Minute}
 )
 
 type Handlers struct {
@@ -52,11 +55,23 @@ func (h *Handlers) Routes(router chi.Router) {
 
 		r.Get("/me", h.me)
 		r.Patch("/me", h.updateMe)
+		r.Patch("/me/preferences", h.updatePreferences)
+		r.Post("/me/onboarding/complete", h.completeOnboarding)
 		r.With(h.limiter.Middleware(limitHandleCheck, principalKey)).Get("/handles/{handle}", h.handleAvailability)
+
+		r.With(h.limiter.Middleware(limitAccountCode, principalKey)).Post("/me/email/change", h.requestEmailChange)
+		r.With(h.limiter.Middleware(limitAccountTry, principalKey)).Post("/me/email/confirm", h.confirmEmailChange)
+		r.Delete("/me/email/change", h.cancelEmailChange)
+
+		r.Get("/me/deletion", h.deletionCheck)
+		r.With(h.limiter.Middleware(limitAccountCode, principalKey)).Post("/me/deletion/code", h.requestDeletionCode)
+		r.With(h.limiter.Middleware(limitAccountTry, principalKey)).Post("/me/deletion", h.deleteAccount)
 
 		r.Get("/sessions", h.listSessions)
 		r.Post("/sessions/revoke-others", h.revokeOtherSessions)
 		r.Delete("/sessions/{sessionID}", h.revokeSession)
+		r.Put("/sessions/current/push-token", h.registerPushToken)
+		r.Delete("/sessions/current/push-token", h.removePushToken)
 	})
 }
 
@@ -292,6 +307,7 @@ func (h *Handlers) updateMe(w http.ResponseWriter, r *http.Request) {
 		Bio       *string `json:"bio"`
 		Title     *string `json:"title"`
 		City      *string `json:"city"`
+		Phone     *string `json:"phoneNumber"`
 	}
 	if err := httpx.DecodeJSON(r, &body); err != nil {
 		httpx.Error(w, r, err)
@@ -325,6 +341,14 @@ func (h *Handlers) updateMe(w http.ResponseWriter, r *http.Request) {
 		var avatar string
 		if avatar, err = cleanAvatarURL(*body.AvatarURL); err == nil {
 			patch.AvatarURL = &avatar
+		}
+	}
+	if err == nil && body.Phone != nil {
+		phone := strings.TrimSpace(*body.Phone)
+		if phone != "" && !phoneLike.MatchString(phone) {
+			err = invalid("phoneNumber", "Enter a valid phone number.")
+		} else {
+			patch.Phone = &phone
 		}
 	}
 	if err != nil {
@@ -390,4 +414,245 @@ func (h *Handlers) revokeOtherSessions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, map[string]int{"revoked": count})
+}
+
+var (
+	categorySlug = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,47}$`)
+	// Expo push tokens, the only kind the app registers.
+	expoPushToken = regexp.MustCompile(`^Expo(nent)?PushToken\[[A-Za-z0-9_-]{10,200}\]$`)
+)
+
+func (h *Handlers) updatePreferences(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Theme               *string   `json:"theme"`
+		WeeklyDigest        *bool     `json:"weeklyDigest"`
+		ShareActivity       *bool     `json:"shareActivity"`
+		MarketingOptIn      *bool     `json:"marketingOptIn"`
+		PreferredCategories *[]string `json:"preferredCategories"`
+		Push                *struct {
+			Reminders *bool `json:"reminders"`
+			Resale    *bool `json:"resale"`
+			EventChat *bool `json:"eventChat"`
+			Social    *bool `json:"social"`
+			Watches   *bool `json:"watches"`
+		} `json:"push"`
+	}
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+
+	patch := PreferencesPatch{
+		Theme: body.Theme, WeeklyDigest: body.WeeklyDigest, ShareActivity: body.ShareActivity, MarketingOptIn: body.MarketingOptIn,
+	}
+	if body.Theme != nil {
+		switch *body.Theme {
+		case "system", "light", "dark":
+		default:
+			httpx.Error(w, r, invalid("theme", "Pick system, light or dark."))
+			return
+		}
+	}
+	if body.PreferredCategories != nil {
+		picked := *body.PreferredCategories
+		if len(picked) > 20 {
+			httpx.Error(w, r, invalid("preferredCategories", "Pick up to 20."))
+			return
+		}
+		seen := map[string]bool{}
+		patch.PreferredCategories = make([]string, 0, len(picked))
+		for _, slug := range picked {
+			if !categorySlug.MatchString(slug) {
+				httpx.Error(w, r, invalid("preferredCategories", "That category doesn't exist."))
+				return
+			}
+			if !seen[slug] {
+				seen[slug] = true
+				patch.PreferredCategories = append(patch.PreferredCategories, slug)
+			}
+		}
+	}
+	if body.Push != nil {
+		patch.PushReminders, patch.PushResale, patch.PushEventChat = body.Push.Reminders, body.Push.Resale, body.Push.EventChat
+		patch.PushSocial, patch.PushWatches = body.Push.Social, body.Push.Watches
+	}
+
+	profile, err := h.service.UpdatePreferences(r.Context(), p, patch)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"user": profile})
+}
+
+func (h *Handlers) completeOnboarding(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	profile, err := h.service.CompleteOnboarding(r.Context(), p)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"user": profile})
+}
+
+func (h *Handlers) requestEmailChange(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Email string `json:"email"`
+	}
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	email, err := cleanEmail(body.Email)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	receipt, err := h.service.RequestEmailChange(r.Context(), p, email)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, receipt)
+}
+
+func (h *Handlers) confirmEmailChange(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Email string `json:"email"`
+		Code  string `json:"code"`
+	}
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	email, err := cleanEmail(body.Email)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	code := strings.TrimSpace(body.Code)
+	if !sixDigits.MatchString(code) {
+		httpx.Error(w, r, invalid("code", "Enter the 6-digit code."))
+		return
+	}
+	profile, err := h.service.ConfirmEmailChange(r.Context(), p, email, code)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"user": profile})
+}
+
+func (h *Handlers) cancelEmailChange(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	if err := h.service.CancelEmailChange(r.Context(), p); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]bool{"cancelled": true})
+}
+
+func (h *Handlers) deletionCheck(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	check, err := h.service.DeletionCheck(r.Context(), p)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, check)
+}
+
+func (h *Handlers) requestDeletionCode(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	receipt, err := h.service.RequestDeletionCode(r.Context(), p)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, receipt)
+}
+
+func (h *Handlers) deleteAccount(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Code string `json:"code"`
+	}
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	code := strings.TrimSpace(body.Code)
+	if !sixDigits.MatchString(code) {
+		httpx.Error(w, r, invalid("code", "Enter the 6-digit code."))
+		return
+	}
+	result, err := h.service.DeleteAccount(r.Context(), p, code)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"deleted": true, "eraseWithinDays": result.EraseWithinDays})
+}
+
+func (h *Handlers) registerPushToken(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	var body struct {
+		Token string `json:"token"`
+	}
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	token := strings.TrimSpace(body.Token)
+	if !expoPushToken.MatchString(token) {
+		httpx.Error(w, r, invalid("token", "That isn't a push token Vera can use."))
+		return
+	}
+	if err := h.service.RegisterPushToken(r.Context(), p, token); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]bool{"registered": true})
+}
+
+func (h *Handlers) removePushToken(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	if err := h.service.RemovePushToken(r.Context(), p); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]bool{"removed": true})
 }

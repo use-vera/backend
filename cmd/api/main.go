@@ -20,6 +20,7 @@ import (
 	"github.com/use-vera/backend/internal/db"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/jobs"
+	"github.com/use-vera/backend/internal/people"
 	"github.com/use-vera/backend/internal/ratelimit"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/server"
@@ -77,14 +78,16 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	identityHandlers := identity.NewHandlers(identityService, tokens, revocations, ratelimit.New(cache))
+	limiter := ratelimit.New(cache)
+	identityHandlers := identity.NewHandlers(identityService, tokens, revocations, limiter)
+	peopleHandlers := people.NewHandlers(people.NewService(pool), tokens, revocations, limiter)
 
 	httpServer := &http.Server{
 		Addr: fmt.Sprintf(":%d", cfg.Port),
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

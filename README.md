@@ -4,7 +4,13 @@ The Go and Postgres backend for Vera. It replaces the Node.js and MongoDB
 backend on the `main` branch of this repository. The full plan is in the app
 repository at `strategy/backend-v2-plan.md`.
 
-Status: milestone 1 in progress. Sign-in, sessions and the user's own profile are built; follows, blocks, onboarding preferences, device tokens and account deletion are next.
+Status: milestone 1 (identity) is built: sign-in by emailed code, sessions,
+the user's own profile and settings, onboarding, email change, account
+deletion, push tokens, public profiles, following, blocking and people search.
+Milestone 2 (events and discovery) is next.
+
+There are no passwords. The app and the web both sign in with a code sent to
+the person's email.
 
 ## Run it locally
 
@@ -77,7 +83,9 @@ other projects.
 | `internal/db` | The Postgres pool, statement timeout and query counting |
 | `internal/jobs` | The background queue (River); payloads are encrypted |
 | `internal/mail` | Email sending and templates |
-| `internal/identity` | Sign-in codes, sessions, the user's own profile |
+| `internal/identity` | Sign-in codes, sessions, the user's own account, settings, email change, deletion, push tokens |
+| `internal/people` | Public profiles, following, blocking, people search |
+| `internal/testapp` | The whole API against the local database, for integration tests |
 
 Each feature gets its own `internal/<domain>` package with its SQL, handlers and tests.
 
@@ -105,7 +113,11 @@ Each feature gets its own `internal/<domain>` package with its SQL, handlers and
 - Access tokens last 15 minutes and are signed with Ed25519; only that algorithm is accepted.
 - Refresh tokens are stored hashed, work once, and are replaced on every use. A replaced token used again later ends the session.
 - Signing out, or ending a session, takes effect immediately through Redis, with no database query per request.
-- Sign-in codes are stored as keyed hashes, expire in 10 minutes, work once and lock after 5 wrong tries.
+- No passwords anywhere: nothing to guess, reuse or leak. Sign-in codes are stored as keyed hashes, expire in 10 minutes, work once and lock after 5 wrong tries.
+- Codes for changes made while signed in (new email, deleting the account) are bound to the account, so one account's code can't act on another.
+- Changing the email tells the old address; requesting it doesn't reveal whether another account uses the new one.
+- Push tokens belong to a session and are encrypted; signing a device out stops its pushes.
+- Someone who has blocked you looks exactly like someone who doesn't exist.
 - Postgres and Redis must use TLS in staging and production.
 - CORS is an exact allowlist; there is no wildcard and no cookies.
 - The caller's address comes from the trusted end of `X-Forwarded-For`, so it can't be spoofed to dodge rate limits.

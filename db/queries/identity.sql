@@ -14,6 +14,7 @@ UPDATE users SET phone_encrypted = $2, updated_at = now() WHERE id = $1;
 
 -- name: UpdateProfile :one
 -- Only the fields the caller sent change; the rest keep their values.
+-- The phone is set (or cleared) only when set_phone is true.
 UPDATE users SET
     full_name  = COALESCE(sqlc.narg('full_name'), full_name),
     handle     = COALESCE(sqlc.narg('handle'), handle),
@@ -21,9 +22,101 @@ UPDATE users SET
     bio        = COALESCE(sqlc.narg('bio'), bio),
     title      = COALESCE(sqlc.narg('title'), title),
     city       = COALESCE(sqlc.narg('city'), city),
+    phone_encrypted = CASE WHEN sqlc.arg('set_phone')::boolean THEN sqlc.narg('phone_encrypted') ELSE phone_encrypted END,
     updated_at = now()
 WHERE id = sqlc.arg('id') AND deleted_at IS NULL
 RETURNING *;
+
+-- name: UpdatePreferences :one
+UPDATE users SET
+    theme                = COALESCE(sqlc.narg('theme'), theme),
+    weekly_digest        = COALESCE(sqlc.narg('weekly_digest'), weekly_digest),
+    share_activity       = COALESCE(sqlc.narg('share_activity'), share_activity),
+    marketing_opt_in     = COALESCE(sqlc.narg('marketing_opt_in'), marketing_opt_in),
+    preferred_categories = COALESCE(sqlc.narg('preferred_categories')::text[], preferred_categories),
+    push_reminders       = COALESCE(sqlc.narg('push_reminders'), push_reminders),
+    push_resale          = COALESCE(sqlc.narg('push_resale'), push_resale),
+    push_event_chat      = COALESCE(sqlc.narg('push_event_chat'), push_event_chat),
+    push_social          = COALESCE(sqlc.narg('push_social'), push_social),
+    push_watches         = COALESCE(sqlc.narg('push_watches'), push_watches),
+    updated_at           = now()
+WHERE id = sqlc.arg('id') AND deleted_at IS NULL
+RETURNING *;
+
+-- name: CompleteOnboarding :one
+-- Finishing needs a handle; the app's say-so isn't enough. No row back means
+-- there is no handle yet, or onboarding was already finished.
+UPDATE users SET onboarding_completed_at = now(), updated_at = now()
+WHERE id = $1 AND deleted_at IS NULL AND handle IS NOT NULL AND onboarding_completed_at IS NULL
+RETURNING *;
+
+-- name: SetPendingEmail :execrows
+-- No row changed means the address is already this account's email.
+UPDATE users SET pending_email = sqlc.arg('pending_email'), updated_at = now()
+WHERE id = sqlc.arg('id') AND deleted_at IS NULL AND email <> sqlc.arg('pending_email');
+
+-- name: ClearPendingEmail :exec
+UPDATE users SET pending_email = NULL, updated_at = now() WHERE id = $1;
+
+-- name: ConfirmEmailChange :one
+-- Only the address the code was sent to can become the email. Another
+-- account already using it fails on the unique index.
+UPDATE users SET email = pending_email, pending_email = NULL, updated_at = now()
+WHERE id = sqlc.arg('id') AND deleted_at IS NULL AND pending_email = sqlc.arg('pending_email')
+RETURNING *;
+
+-- name: DeleteAccount :one
+-- Everything that happens at the moment of deletion, in one statement, and
+-- only if the confirmation code is still there to be used up:
+--   the profile is wiped and the email freed, so the person can sign up
+--   again (the row stays, anonymised, for receipts the law asks us to keep);
+--   follows and blocks go (follows through their trigger, so everyone
+--   else's counts stay right); every session ends and loses its push token;
+--   any other codes for the address are dropped.
+WITH code AS (
+    DELETE FROM email_codes c
+    WHERE c.email = sqlc.arg('email')::citext AND c.purpose = 'account_delete' AND c.code_hash = sqlc.arg('code_hash')
+    RETURNING 1
+), wiped AS (
+    UPDATE users SET
+        full_name = 'Deleted user',
+        email = 'deleted+' || users.id::text || '@deleted.vera.invalid',
+        handle = NULL, avatar_url = '', bio = '', title = '', city = '',
+        phone_encrypted = NULL, pending_email = NULL, marketing_opt_in = false,
+        preferred_categories = '{}', share_activity = false,
+        deleted_at = now(), purge_after = now() + interval '30 days', updated_at = now()
+    WHERE users.id = sqlc.arg('id') AND users.deleted_at IS NULL AND EXISTS (SELECT 1 FROM code)
+    RETURNING users.id
+), unfollowed AS (
+    DELETE FROM follows f USING wiped WHERE f.follower_id = wiped.id OR f.following_id = wiped.id
+), unblocked AS (
+    DELETE FROM blocks b USING wiped WHERE b.blocker_id = wiped.id OR b.blocked_id = wiped.id
+), ended AS (
+    UPDATE sessions s SET revoked_at = now(), revoked_reason = 'account_deleted',
+        push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
+    FROM wiped WHERE s.user_id = wiped.id AND s.revoked_at IS NULL
+    RETURNING s.id
+), other_codes AS (
+    DELETE FROM email_codes e USING wiped WHERE e.email = sqlc.arg('email')::citext AND e.purpose <> 'account_delete'
+)
+SELECT EXISTS (SELECT 1 FROM wiped) AS deleted, ARRAY(SELECT id FROM ended)::uuid[] AS ended_sessions;
+
+-- name: MovePushToken :exec
+-- One session per device token: a phone that signs in again moves its token
+-- to the new session, and the old one stops getting pushes.
+UPDATE sessions SET push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
+WHERE push_token_hash = sqlc.arg('token_hash') AND id <> sqlc.arg('session_id');
+
+-- name: SetPushToken :execrows
+UPDATE sessions s SET
+    push_token_encrypted = sqlc.arg('token_encrypted'),
+    push_token_hash      = sqlc.arg('token_hash'),
+    push_registered_at   = now()
+WHERE s.id = sqlc.arg('session_id') AND s.user_id = sqlc.arg('user_id') AND s.revoked_at IS NULL;
+
+-- name: ClearPushToken :exec
+UPDATE sessions SET push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
+WHERE id = sqlc.arg('session_id') AND user_id = sqlc.arg('user_id');
 
 -- name: HandleTaken :one
 SELECT EXISTS (SELECT 1 FROM users WHERE handle = $1);
@@ -91,18 +184,23 @@ WHERE user_id = $1 AND revoked_at IS NULL AND expires_at > now()
 ORDER BY last_used_at DESC
 LIMIT 50;
 
+-- Ending a session also drops its push token: a signed-out phone gets no pushes.
+
 -- name: RevokeSession :execrows
 -- Scoped to the owner: another person's session id matches nothing.
-UPDATE sessions SET revoked_at = now(), revoked_reason = sqlc.arg('reason')
+UPDATE sessions SET revoked_at = now(), revoked_reason = sqlc.arg('reason'),
+    push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
 WHERE id = sqlc.arg('id') AND user_id = sqlc.arg('user_id') AND revoked_at IS NULL;
 
 -- name: RevokeSessionByRefreshHash :one
-UPDATE sessions SET revoked_at = now(), revoked_reason = 'signed_out'
+UPDATE sessions SET revoked_at = now(), revoked_reason = 'signed_out',
+    push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
 WHERE refresh_hash = $1 AND revoked_at IS NULL
 RETURNING id, user_id;
 
 -- name: RevokeOtherSessions :many
-UPDATE sessions SET revoked_at = now(), revoked_reason = sqlc.arg('reason')
+UPDATE sessions SET revoked_at = now(), revoked_reason = sqlc.arg('reason'),
+    push_token_encrypted = NULL, push_token_hash = NULL, push_registered_at = NULL
 WHERE user_id = sqlc.arg('user_id') AND id <> sqlc.arg('keep_id') AND revoked_at IS NULL
 RETURNING id;
 
