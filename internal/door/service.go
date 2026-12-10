@@ -346,9 +346,11 @@ func shortName(full string) string {
 }
 
 type UploadedScan struct {
-	ClientScanID string    `json:"clientScanId"`
-	Barcode      string    `json:"barcode"`
-	ScannedAt    time.Time `json:"scannedAt"`
+	ClientScanID string `json:"clientScanId"`
+	Barcode      string `json:"barcode"`
+	// Code is a ticket's code typed in at the door, for a scan with no barcode.
+	Code      string    `json:"code"`
+	ScannedAt time.Time `json:"scannedAt"`
 }
 
 type ScanResult struct {
@@ -359,10 +361,12 @@ type ScanResult struct {
 }
 
 type scanRow struct {
-	ClientScanID string    `json:"client_scan_id"`
-	TicketID     *string   `json:"ticket_id"`
-	Version      int32     `json:"version"`
-	ScannedAt    time.Time `json:"scanned_at"`
+	ClientScanID string `json:"client_scan_id"`
+	// A barcode names its ticket and version; a typed code is looked up.
+	TicketID  *string   `json:"ticket_id,omitempty"`
+	Version   *int32    `json:"version,omitempty"`
+	Code      string    `json:"code,omitempty"`
+	ScannedAt time.Time `json:"scanned_at"`
 }
 
 // Upload records what a phone scanned while offline. Two queries for the
@@ -388,6 +392,13 @@ func (s *Service) Upload(ctx context.Context, user auth.Principal, eventID, date
 		if scan.ScannedAt.After(now.Add(clockSkew)) {
 			return nil, apierr.BadRequest("VALIDATION_FAILED", "A scan's time is in the future. Check the phone's clock.")
 		}
+		if typed := strings.ToUpper(strings.TrimSpace(scan.Code)); scan.Barcode == "" && typed != "" {
+			if len(typed) > 40 {
+				return nil, apierr.BadRequest("VALIDATION_FAILED", "A typed code is up to 40 characters.")
+			}
+			rows = append(rows, scanRow{ClientScanID: id, Code: typed, ScannedAt: scan.ScannedAt})
+			continue
+		}
 		read, ok := s.readBarcode(scan.Barcode)
 		if !ok || read.dateID != dateID {
 			// Forged, or another date's: recorded as rejected with no ticket.
@@ -399,7 +410,8 @@ func (s *Service) Upload(ctx context.Context, user auth.Principal, eventID, date
 			continue
 		}
 		ticket := read.ticketID
-		rows = append(rows, scanRow{ClientScanID: id, TicketID: &ticket, Version: read.version, ScannedAt: scan.ScannedAt})
+		version := read.version
+		rows = append(rows, scanRow{ClientScanID: id, TicketID: &ticket, Version: &version, ScannedAt: scan.ScannedAt})
 	}
 
 	if _, err := s.queries.UseDevice(ctx, doordb.UseDeviceParams{DeviceID: deviceID, EventID: eventID, UserID: user.UserID}); errors.Is(err, pgx.ErrNoRows) {

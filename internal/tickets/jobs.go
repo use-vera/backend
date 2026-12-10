@@ -169,6 +169,40 @@ func (s *Service) NotifyWaitlistResales(ctx context.Context) (int, error) {
 	return len(rows), tx.Commit(ctx)
 }
 
+// NotifySavedResales tells people who saved an event that's sold out that
+// resale tickets for it went up: saving an event watches it. In the inbox
+// and by push (the watches switch), at most hourly, never by email.
+func (s *Service) NotifySavedResales(ctx context.Context) (int, error) {
+	if s.notifier == nil {
+		return 0, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := s.queries.WithTx(tx).SavedResaleToNotify(ctx)
+	if err != nil {
+		return 0, err
+	}
+	notifications := make([]notify.Notification, 0, len(rows))
+	for _, row := range rows {
+		what := "A resale ticket is up"
+		if row.Fresh > 1 {
+			what = fmt.Sprintf("%d resale tickets are up", row.Fresh)
+		}
+		notifications = append(notifications, notify.Notification{
+			UserID: row.UserID, EventID: row.EventID, Kind: notify.KindSavedResale,
+			Title: row.EventName, Body: "It's sold out, but " + strings.ToLower(what[:1]) + what[1:] + " for " + localTime(row.StartsAt, row.Timezone) + ". The first to pay gets it.",
+			Data: map[string]string{"eventId": row.EventID, "dateId": row.DateID},
+		})
+	}
+	if err := s.notify(ctx, tx, notifications...); err != nil {
+		return 0, err
+	}
+	return len(rows), tx.Commit(ctx)
+}
+
 // ---- receipts ----
 
 // SendReceipts emails a receipt for every newly paid order. Checkout never

@@ -160,6 +160,15 @@ type MarketListing struct {
 	AllowsBids    bool      `json:"allowsBids"`
 	Mine          bool      `json:"mine"`
 	ListedAt      time.Time `json:"listedAt"`
+	// MyBid is the viewer's latest offer on it; when accepted, the listing is
+	// set aside for them until ReservedUntil.
+	MyBid         *MarketBid `json:"myBid"`
+	ReservedUntil *time.Time `json:"reservedUntil"`
+}
+
+type MarketBid struct {
+	AmountKobo int64  `json:"amountKobo"`
+	Status     string `json:"status"`
 }
 
 // Market lists an event's tickets for sale, cheapest first. One query.
@@ -178,11 +187,18 @@ func (s *Service) Market(ctx context.Context, viewer *auth.Principal, eventID, d
 	out := make([]MarketListing, 0, len(rows))
 	for _, row := range rows {
 		fee := resaleFee(row.PriceKobo, row.PlatformFeeBps, row.PlatformFeeFlatKobo)
-		out = append(out, MarketListing{
+		listing := MarketListing{
 			ID: row.ID, DateID: row.DateID, StartsAt: row.StartsAt, EndsAt: row.EndsAt, TierName: row.TierName,
 			PriceKobo: row.PriceKobo, FeeKobo: fee, BuyerPaysKobo: row.PriceKobo + fee, Currency: row.Currency,
 			AllowsBids: row.ResaleAllowBids, Mine: row.Mine, ListedAt: row.CreatedAt,
-		})
+		}
+		if row.MyBidStatus != "" {
+			listing.MyBid = &MarketBid{AmountKobo: row.MyBidKobo, Status: row.MyBidStatus}
+			if row.MyBidStatus == "accepted" {
+				listing.ReservedUntil = row.ReservedUntil
+			}
+		}
+		out = append(out, listing)
 	}
 	return out, nil
 }

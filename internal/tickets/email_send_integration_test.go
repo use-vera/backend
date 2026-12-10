@@ -93,6 +93,18 @@ func TestHandingOverExtras(t *testing.T) {
 	payFor(t, a, fan, o)
 
 	a.Call("POST", path, fan.Access, body(1)).Expect(t, 403, "FORBIDDEN")
+
+	// The desk looks the ticket up by its code without checking it in.
+	code := a.Call("GET", "/me/tickets", fan.Access, nil).Expect(t, 200, "").Data["dates"].([]any)[0].(map[string]any)["tickets"].([]any)[0].(map[string]any)["code"].(string)
+	lookup := "/events/" + e.id + "/tickets/lookup?code="
+	a.Call("GET", lookup+code, fan.Access, nil).Expect(t, 403, "FORBIDDEN")
+	a.Call("GET", lookup+"NOPE", door.Access, nil).Expect(t, 404, "TICKET_NOT_FOUND")
+	found := a.Call("GET", lookup+strings.ToLower(code), door.Access, nil).Expect(t, 200, "").Data["ticket"].(map[string]any)
+	extras := found["addOns"].([]any)
+	if found["status"] != "valid" || found["name"] != "Fan" || len(extras) != 1 || extras[0].(map[string]any)["variantId"] != drink {
+		t.Fatalf("the desk's lookup: %v", found)
+	}
+
 	if got := a.Call("POST", path, door.Access, body(2)).Expect(t, 200, "").Data["addOn"].(map[string]any); got["redeemed"] != float64(2) {
 		t.Fatalf("after two: %v", got)
 	}
@@ -101,6 +113,14 @@ func TestHandingOverExtras(t *testing.T) {
 		t.Fatalf("after the rest: %v", got)
 	}
 	a.Call("POST", path, door.Access, body(1)).Expect(t, 409, "ALREADY_COLLECTED")
+
+	// The desk's summary: three bought, three handed over.
+	fulfilment := "/events/" + e.id + "/add-ons/fulfilment"
+	a.Call("GET", fulfilment, fan.Access, nil).Expect(t, 403, "FORBIDDEN")
+	items := a.Call("GET", fulfilment, door.Access, nil).Expect(t, 200, "").Data["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["sold"] != float64(3) || items[0].(map[string]any)["collected"] != float64(3) || items[0].(map[string]any)["outstanding"] != float64(0) {
+		t.Fatalf("the desk's summary: %v", items)
+	}
 
 	wallet := a.Call("GET", "/me/tickets", fan.Access, nil).Expect(t, 200, "")
 	extra := wallet.Data["dates"].([]any)[0].(map[string]any)["tickets"].([]any)[0].(map[string]any)["addOns"].([]any)[0].(map[string]any)

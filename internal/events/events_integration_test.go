@@ -259,6 +259,18 @@ func TestEditingAnEvent(t *testing.T) {
 		"tiers": []map[string]any{{"id": vipID, "name": "Regular", "priceKobo": 0, "quantity": 50}},
 	}).Expect(t, 409, "TICKETS_SOLD")
 	a.Call("DELETE", "/events/"+id, host.Access, nil).Expect(t, 409, "TICKETS_SOLD")
+	// Nor, once live, can it go back to draft: people hold its tickets.
+	a.Call("POST", "/events/"+id+"/publish", host.Access, nil).Expect(t, 200, "")
+	a.Call("POST", "/events/"+id+"/unpublish", host.Access, nil).Expect(t, 409, "TICKETS_SOLD")
+
+	// One without sales can go back to draft, out of everyone else's sight, and live again.
+	a.Call("POST", "/events/"+other+"/publish", host.Access, nil).Expect(t, 200, "")
+	a.Call("POST", "/events/"+other+"/unpublish", a.SignUp("Stranger").Access, nil).Expect(t, 403, "FORBIDDEN")
+	if back := data(a.Call("POST", "/events/"+other+"/unpublish", host.Access, nil).Expect(t, 200, ""), "event"); back["status"] != "draft" {
+		t.Fatalf("unpublished: %v", back["status"])
+	}
+	a.Call("GET", "/events/"+other, "", nil).Expect(t, 404, "EVENT_NOT_FOUND")
+	a.Call("POST", "/events/"+other+"/publish", host.Access, nil).Expect(t, 200, "")
 
 	// An event without sales can be deleted.
 	a.Call("DELETE", "/events/"+other, host.Access, nil).Expect(t, 200, "")
@@ -300,8 +312,13 @@ func TestDoorStaff(t *testing.T) {
 	}
 	a.Call("PATCH", "/events/"+id, door.Access, map[string]any{"name": "x"}).Expect(t, 403, "FORBIDDEN")
 	hosting := a.Call("GET", "/me/hosting", door.Access, nil).Expect(t, 200, "")
-	if items := hosting.Data["items"].([]any); len(items) != 1 || items[0].(map[string]any)["role"] != "staff" {
-		t.Fatalf("staff's hosting list: %v", items)
+	if items := hosting.Data["items"].([]any); len(items) != 1 || items[0].(map[string]any)["role"] != "staff" || items[0].(map[string]any)["sold"] != nil {
+		t.Fatalf("staff's hosting list (no sales figures): %v", items)
+	}
+	// The organizer's list carries the shown date's sales and capacity.
+	if items := a.Call("GET", "/me/hosting", host.Access, nil).Expect(t, 200, "").Data["items"].([]any); len(items) != 1 ||
+		items[0].(map[string]any)["sold"] != float64(0) || items[0].(map[string]any)["capacity"].(float64) < 1 {
+		t.Fatalf("the organizer's hosting list: %v", items)
 	}
 
 	// Nobody who has blocked the organizer can be made to work their door.

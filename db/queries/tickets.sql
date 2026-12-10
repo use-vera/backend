@@ -913,17 +913,26 @@ SELECT count(*)::integer AS taken_down FROM down;
 
 -- name: ResaleMarket :many
 -- Tickets for sale for an event (or one date), cheapest first. Ones being
--- paid for, or set aside for an accepted bid, aren't shown.
+-- paid for, or set aside for an accepted bid, aren't shown, except to the
+-- bidder they're set aside for, who pays from here. The viewer's own live or
+-- latest offer on each listing comes with it.
 SELECT l.id, l.price_kobo, l.date_id, d.starts_at, d.ends_at, t.name AS tier_name, l.created_at,
     e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency, e.resale_allow_bids,
-    COALESCE(l.seller_id = sqlc.narg('viewer_id')::uuid, false)::boolean AS mine
+    COALESCE(l.seller_id = sqlc.narg('viewer_id')::uuid, false)::boolean AS mine,
+    l.reserved_until, COALESCE(mb.amount_kobo, 0)::bigint AS my_bid_kobo, COALESCE(mb.status, '')::text AS my_bid_status
 FROM resale_listings l
 JOIN events e ON e.id = l.event_id AND e.status = 'published' AND e.resale_enabled
 JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
 JOIN ticket_tiers t ON t.id = l.tier_id
+LEFT JOIN LATERAL (
+    SELECT b.amount_kobo, b.status FROM resale_bids b
+    WHERE b.listing_id = l.id AND b.bidder_id = sqlc.narg('viewer_id')::uuid
+    ORDER BY b.created_at DESC LIMIT 1
+) mb ON true
 WHERE l.event_id = sqlc.arg('event_id')::uuid AND l.status = 'listed'
   AND (sqlc.narg('date_id')::uuid IS NULL OR l.date_id = sqlc.narg('date_id')::uuid)
-  AND (l.held_until IS NULL OR l.held_until < now()) AND (l.reserved_until IS NULL OR l.reserved_until < now())
+  AND (l.held_until IS NULL OR l.held_until < now())
+  AND (l.reserved_until IS NULL OR l.reserved_until < now() OR mb.status = 'accepted')
 ORDER BY l.price_kobo, l.created_at
 LIMIT 100;
 
@@ -1227,3 +1236,118 @@ JOIN events e ON e.id = w.event_id AND e.status = 'published'
 WHERE w.user_id = $1
 ORDER BY d.starts_at, w.date_id
 LIMIT 100;
+
+-- name: DeskAccess :one
+-- Whether someone may work an event's door or desk: its organizer or staff.
+SELECT (e.organizer_id = sqlc.arg('user_id')::uuid
+        OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('user_id')::uuid))::boolean AS allowed
+FROM events e WHERE e.id = sqlc.arg('event_id')::uuid;
+
+-- name: AddOnFulfilment :many
+-- Each extra's standing for an event (or one date): how many were bought on
+-- paid orders and how many have been handed over.
+SELECT a.id AS add_on_id, v.id AS variant_id, a.name, v.name AS variant, a.redemption,
+    sum(oa.quantity)::integer AS sold, sum(oa.redeemed)::integer AS collected
+FROM order_add_ons oa
+JOIN orders o ON o.id = oa.order_id AND o.status = 'paid' AND o.event_id = sqlc.arg('event_id')::uuid
+JOIN add_ons a ON a.id = oa.add_on_id
+JOIN add_on_variants v ON v.id = oa.variant_id
+WHERE sqlc.narg('date_id')::uuid IS NULL OR o.date_id = sqlc.narg('date_id')::uuid
+GROUP BY a.id, v.id, a.name, v.name, a.redemption
+ORDER BY a.name, v.name;
+
+-- name: DeskLookup :one
+-- A ticket by its typed code, for the extras desk: who holds it and what its
+-- order bought, without checking it in.
+SELECT k.id, k.code, k.status, k.order_id, k.date_id, d.starts_at, d.status AS date_status, k.used_at, t.name AS tier_name,
+    COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, h.avatar_url,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('orderId', oa.order_id, 'variantId', oa.variant_id, 'addOnId', oa.add_on_id,
+        'name', a.name, 'variant', v.name, 'redemption', a.redemption, 'location', a.location,
+        'quantity', oa.quantity, 'redeemed', oa.redeemed) ORDER BY a.name, v.name)
+        FROM order_add_ons oa JOIN add_ons a ON a.id = oa.add_on_id JOIN add_on_variants v ON v.id = oa.variant_id
+        JOIN orders o ON o.id = oa.order_id AND o.status = 'paid'
+        WHERE oa.order_id = k.order_id AND a.redemption <> 'none'), '[]')::jsonb AS add_ons
+FROM tickets k
+JOIN event_occurrences d ON d.id = k.date_id
+JOIN ticket_tiers t ON t.id = k.tier_id
+JOIN users h ON h.id = k.holder_id
+WHERE k.event_id = sqlc.arg('event_id')::uuid AND k.code = sqlc.arg('code')::text;
+
+-- name: PurchaseRefundCheck :one
+-- What refunding the purchase a ticket came from would mean, and whether it
+-- can be done: the organizer's paid purchase, on a date still to come, that
+-- nobody has resold or listed, not refunded already.
+SELECT o.id AS order_id, o.status, o.kind, o.total_kobo, o.processor_fee_kobo, d.ends_at, d.status AS date_status,
+    e.organizer_id, e.status AS event_status, e.name AS event_name, e.timezone, d.starts_at,
+    (SELECT count(*) FROM tickets t WHERE t.order_id = o.id AND t.status = 'valid')::integer AS valid_tickets,
+    (SELECT count(*) FROM tickets t WHERE t.order_id = o.id)::integer AS all_tickets,
+    EXISTS (SELECT 1 FROM resale_listings rl JOIN tickets t ON t.id = rl.ticket_id
+            WHERE t.order_id = o.id AND rl.status IN ('listed', 'sold')) AS resale,
+    EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = o.id) AS refunded,
+    u.email AS buyer_email, COALESCE(NULLIF(o.attendee_name, ''), u.full_name)::text AS buyer_name
+FROM tickets k
+JOIN orders o ON o.id = k.order_id
+JOIN events e ON e.id = o.event_id
+JOIN event_occurrences d ON d.id = o.date_id
+JOIN users u ON u.id = o.buyer_id
+WHERE k.id = sqlc.arg('ticket_id')::uuid;
+
+-- name: RefundPurchase :one
+-- Refunds a whole purchase: its tickets stop working, their seats go back
+-- on sale, and the money is queued for Paystack like a cancellation's.
+-- The organizer bears what Paystack keeps (see RefundOrderMoney).
+WITH o AS (
+    SELECT id, total_kobo FROM orders
+    WHERE id = sqlc.arg('order_id')::uuid AND status = 'paid' AND kind = 'purchase'
+      AND NOT EXISTS (SELECT 1 FROM refunds r WHERE r.order_id = orders.id)
+    FOR UPDATE
+), off AS (
+    UPDATE tickets t SET status = 'refunded', updated_at = now() FROM o
+    WHERE t.order_id = o.id AND t.status = 'valid'
+    RETURNING t.date_id, t.tier_id
+), seats AS (
+    UPDATE tier_sales ts SET sold = GREATEST(ts.sold - c.n, 0)
+    FROM (SELECT date_id, tier_id, count(*)::integer AS n FROM off GROUP BY date_id, tier_id) c
+    WHERE ts.occurrence_id = c.date_id AND ts.tier_id = c.tier_id
+), owed AS (
+    INSERT INTO refunds (order_id, amount_kobo, reason)
+    SELECT o.id, o.total_kobo, 'organizer_refund' FROM o WHERE o.total_kobo > 0
+    RETURNING amount_kobo
+)
+SELECT (SELECT count(*) FROM o)::integer AS found, (SELECT count(*) FROM off)::integer AS tickets,
+    COALESCE((SELECT amount_kobo FROM owed), 0)::bigint AS refund_kobo;
+
+-- name: SavedResaleToNotify :many
+-- People who saved an event whose date is sold out, to tell that resale
+-- tickets for it went up since they last heard (or saved it), at most once
+-- an hour each and one date per event (the soonest). Not their own
+-- listings, nor across a block; not if they already hold a ticket for that
+-- date, nor if they're on its waitlist (which tells them already). Marked as
+-- told in the same statement.
+WITH fresh AS (
+    SELECT s.user_id, s.event_id, l.date_id, d.starts_at, count(*)::integer AS fresh
+    FROM saved_events s
+    JOIN events e ON e.id = s.event_id AND e.status = 'published' AND e.resale_enabled
+    JOIN resale_listings l ON l.event_id = s.event_id AND l.status = 'listed' AND l.seller_id <> s.user_id
+         AND l.created_at > COALESCE(s.resale_told_at, s.created_at)
+    JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+    WHERE (s.resale_told_at IS NULL OR s.resale_told_at < now() - interval '1 hour')
+      -- Sold out: no tier still to sell, or selling, has a seat left.
+      AND NOT EXISTS (
+          SELECT 1 FROM ticket_tiers t
+          LEFT JOIN tier_sales ts ON ts.tier_id = t.id AND ts.occurrence_id = d.id
+          WHERE t.event_id = e.id AND (t.available_until IS NULL OR t.available_until > now())
+            AND COALESCE(ts.sold, 0) + COALESCE(ts.held, 0) < t.quantity)
+      AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = l.seller_id AND b.blocked_id = s.user_id)
+                                              OR (b.blocker_id = s.user_id AND b.blocked_id = l.seller_id))
+      AND NOT EXISTS (SELECT 1 FROM tickets k WHERE k.date_id = d.id AND k.holder_id = s.user_id AND k.status = 'valid')
+      AND NOT EXISTS (SELECT 1 FROM waitlist_entries w WHERE w.date_id = d.id AND w.user_id = s.user_id)
+    GROUP BY s.user_id, s.event_id, l.date_id, d.starts_at
+), due AS (
+    SELECT DISTINCT ON (user_id, event_id) * FROM fresh ORDER BY user_id, event_id, starts_at
+)
+UPDATE saved_events s SET resale_told_at = now()
+FROM due, users u, events e
+WHERE s.user_id = due.user_id AND s.event_id = due.event_id
+  AND u.id = s.user_id AND u.deleted_at IS NULL AND e.id = s.event_id
+RETURNING u.id AS user_id, e.id AS event_id, e.name AS event_name, due.date_id, due.starts_at, e.timezone, due.fresh;

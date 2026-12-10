@@ -474,3 +474,23 @@ func (s *Service) Search(ctx context.Context, viewer auth.Principal, term string
 	}
 	return result, nil
 }
+
+// City is a place with events still to come, for the location filter.
+type City struct {
+	City   string `json:"city"`
+	Events int32  `json:"events"`
+}
+
+// Cities lists the cities with published events still to come, busiest
+// first. One query.
+func (s *Service) Cities(ctx context.Context) ([]City, error) {
+	rows, err := s.queries.DiscoverCities(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cities := make([]City, 0, len(rows))
+	for _, row := range rows {
+		cities = append(cities, City{City: row.City, Events: row.Events})
+	}
+	return cities, nil
+}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -194,13 +195,13 @@ func TestOfflineCheckIn(t *testing.T) {
 	fan := a.SignUp("Fan")
 	n := tonight(t, a, host, nil)
 	a.Call("POST", "/events/"+n.eventID+"/staff", host.Access, map[string]any{"userId": door.UserID}).Expect(t, 200, "")
-	tickets := buy(t, a, fan, n, 4)
+	tickets := buy(t, a, fan, n, 5)
 
 	// Two door phones register and download the list.
 	phoneA := a.Call("POST", "/events/"+n.eventID+"/check-in/devices", door.Access, map[string]any{"name": "Gate A"}).Expect(t, 201, "").Data["device"].(map[string]any)["id"].(string)
 	phoneB := a.Call("POST", "/events/"+n.eventID+"/check-in/devices", host.Access, map[string]any{"name": "Gate B"}).Expect(t, 201, "").Data["device"].(map[string]any)["id"].(string)
 	roster := a.Call("GET", "/events/"+n.eventID+"/dates/"+n.dateID+"/roster", door.Access, nil).Expect(t, 200, "")
-	if len(roster.Data["tickets"].([]any)) != 4 || roster.Data["verificationKey"] == "" || roster.Data["full"] != true {
+	if len(roster.Data["tickets"].([]any)) != 5 || roster.Data["verificationKey"] == "" || roster.Data["full"] != true {
 		t.Fatalf("roster: %v", roster.Data)
 	}
 	if roster.Queries > 3 {
@@ -254,14 +255,25 @@ func TestOfflineCheckIn(t *testing.T) {
 	if resultB["b-1"]["outcome"] != "duplicate" || resultB["b-2"]["outcome"] != "admitted" || resultB["b-3"]["outcome"] != "duplicate" {
 		t.Fatalf("phone B: %v", resultB)
 	}
+	// A code typed in at a door with no signal counts like a scan; a code
+	// that isn't this date's is rejected as unknown.
+	typed := upload(host.Access, phoneB, []map[string]any{
+		{"clientScanId": "b-4", "code": strings.ToLower(tickets[4].code), "scannedAt": iso(at.Add(3 * time.Minute))},
+		{"clientScanId": "b-5", "code": tickets[4].code, "scannedAt": iso(at.Add(4 * time.Minute))},
+		{"clientScanId": "b-6", "code": "NOPE1234", "scannedAt": iso(at.Add(4 * time.Minute))},
+	})
+	if typed["b-4"]["outcome"] != "admitted" || typed["b-5"]["outcome"] != "duplicate" || typed["b-6"]["reason"] != "unknown_ticket" {
+		t.Fatalf("typed codes: %v", typed)
+	}
+
 	conflicts := a.Call("GET", "/events/"+n.eventID+"/dates/"+n.dateID+"/check-in/conflicts", host.Access, nil).Expect(t, 200, "").Data["items"].([]any)
-	if len(conflicts) != 2 {
+	if len(conflicts) != 4 {
 		t.Fatalf("conflicts: %v", conflicts)
 	}
 
 	// The phones catch up on each other's scans with a small sync.
 	delta := a.Call("GET", "/events/"+n.eventID+"/dates/"+n.dateID+"/roster?since="+url.QueryEscape(since), door.Access, nil).Expect(t, 200, "")
-	if delta.Data["full"] != false || delta.Data["checkedIn"] != float64(4) || len(delta.Data["tickets"].([]any)) != 4 {
+	if delta.Data["full"] != false || delta.Data["checkedIn"] != float64(5) || len(delta.Data["tickets"].([]any)) != 5 {
 		t.Fatalf("delta: full=%v checkedIn=%v tickets=%d", delta.Data["full"], delta.Data["checkedIn"], len(delta.Data["tickets"].([]any)))
 	}
 

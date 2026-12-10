@@ -67,8 +67,8 @@ type WalletTicket struct {
 	PaidKobo     int64  `json:"paidKobo"`
 	OrderID      string `json:"orderId"`
 	// State is what the ticket is good for right now: "upcoming" (door not
-	// open yet), "open", "used", "expired" (its date is over) or
-	// "date_cancelled".
+	// open yet), "open", "used", "expired" (its date is over),
+	// "date_cancelled" or "refunded" (the organizer refunded its purchase).
 	State             string     `json:"state"`
 	UsedAt            *time.Time `json:"usedAt"`
 	TicketsValidFrom  time.Time  `json:"validFrom"`
@@ -145,6 +145,8 @@ func state(now time.Time, status, dateStatus string, validFrom, validUntil time.
 	switch {
 	case status == "used":
 		return "used"
+	case status == "refunded":
+		return "refunded"
 	case dateStatus != "scheduled":
 		return "date_cancelled"
 	case !now.Before(validUntil):

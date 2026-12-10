@@ -4,7 +4,11 @@ export
 
 MIGRATIONS := db/migrations
 
-.PHONY: up down keys migrate migrate-down migrate-status sqlc run worker test test-integration check
+# The integration tests' own database, so test runs never leave data in the
+# one the app uses.
+TEST_DATABASE_URL ?= postgres://vera:vera@localhost:5544/vera_test?sslmode=disable
+
+.PHONY: up down keys migrate migrate-test migrate-down migrate-status sqlc run worker test test-integration check
 
 up: ## Start local Postgres and Redis
 	docker compose up -d --wait
@@ -17,6 +21,11 @@ keys: ## Print a fresh set of secrets for one environment
 
 migrate: ## Apply database migrations (Vera's, then the job queue's)
 	go run ./cmd/migrate
+
+migrate-test: ## Apply migrations to the integration tests' own database (vera_test)
+	docker compose exec -T postgres psql -U vera -d vera -tc "SELECT 1 FROM pg_database WHERE datname = 'vera_test'" | grep -q 1 \
+		|| docker compose exec -T postgres psql -U vera -d vera -c "CREATE DATABASE vera_test OWNER vera"
+	DATABASE_URL="$(TEST_DATABASE_URL)" go run ./cmd/migrate
 
 migrate-down: ## Roll back the last migration
 	go tool goose -dir $(MIGRATIONS) postgres "$(DATABASE_URL)" down
@@ -36,7 +45,7 @@ worker: ## Run the background worker
 test: ## Unit tests
 	go test -race ./...
 
-test-integration: ## Tests that need the local Postgres (make up && make migrate first)
+test-integration: ## Tests that need the local Postgres, in vera_test (make up && make migrate-test first)
 	go test -race -tags=integration ./...
 
 check: ## What CI runs

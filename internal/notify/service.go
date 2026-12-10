@@ -46,6 +46,7 @@ const (
 	KindEventUpdate       Kind = "event_update"
 	KindWaitlistOpen      Kind = "waitlist_open"
 	KindWaitlistResale    Kind = "waitlist_resale"
+	KindSavedResale       Kind = "saved_resale"
 	KindResaleBidAccepted Kind = "resale_bid_accepted"
 	KindTicketReceived    Kind = "ticket_received"
 	KindDirectMessage     Kind = "direct_message"
@@ -66,6 +67,7 @@ var topics = map[Kind]Topic{
 	KindEventUpdate:       TopicNone,
 	KindWaitlistOpen:      TopicWatches,
 	KindWaitlistResale:    TopicWatches,
+	KindSavedResale:       TopicWatches,
 	KindResaleBidAccepted: TopicResale,
 	KindTicketReceived:    TopicNone,
 	KindDirectMessage:     TopicSocial,

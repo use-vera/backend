@@ -208,6 +208,42 @@ func (q *Queries) Discover(ctx context.Context, arg DiscoverParams) ([]DiscoverR
 	return items, nil
 }
 
+const discoverCities = `-- name: DiscoverCities :many
+SELECT (array_agg(e.city ORDER BY e.created_at))[1]::text AS city, count(*)::integer AS events
+FROM events e
+WHERE e.status = 'published' AND e.series_ends_at > now() AND btrim(e.city) <> ''
+GROUP BY lower(btrim(e.city))
+ORDER BY count(*) DESC, lower(btrim(e.city))
+LIMIT 50
+`
+
+type DiscoverCitiesRow struct {
+	City   string
+	Events int32
+}
+
+// Cities with published events still to come, busiest first, for the
+// location filter. Spelled as most of their events spell them.
+func (q *Queries) DiscoverCities(ctx context.Context) ([]DiscoverCitiesRow, error) {
+	rows, err := q.db.Query(ctx, discoverCities)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DiscoverCitiesRow
+	for rows.Next() {
+		var i DiscoverCitiesRow
+		if err := rows.Scan(&i.City, &i.Events); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const homeCandidates = `-- name: HomeCandidates :many
 SELECT o.id AS date_id, o.starts_at, o.ends_at,
     e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,

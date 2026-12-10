@@ -583,9 +583,10 @@ type ResaleListing struct {
 }
 
 type SavedEvent struct {
-	UserID    string
-	EventID   string
-	CreatedAt time.Time
+	UserID       string
+	EventID      string
+	CreatedAt    time.Time
+	ResaleToldAt *time.Time
 }
 
 type Session struct {

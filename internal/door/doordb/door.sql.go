@@ -12,16 +12,20 @@ import (
 
 const applyScans = `-- name: ApplyScans :many
 WITH input AS (
-    SELECT j->>'client_scan_id' AS client_scan_id, (j->>'ticket_id')::uuid AS ticket_id, (j->>'version')::integer AS version,
+    SELECT j->>'client_scan_id' AS client_scan_id,
+        COALESCE((j->>'ticket_id')::uuid,
+                 (SELECT t.id FROM tickets t WHERE t.date_id = $1::uuid AND t.code = j->>'code')) AS ticket_id,
+        COALESCE((j->>'version')::integer,
+                 (SELECT t.barcode_version FROM tickets t WHERE t.date_id = $1::uuid AND t.code = j->>'code')) AS version,
         (j->>'scanned_at')::timestamptz AS scanned_at
-    FROM jsonb_array_elements($1::jsonb) AS j
+    FROM jsonb_array_elements($2::jsonb) AS j
 ), fresh AS (
     SELECT i.client_scan_id, i.ticket_id, i.version, i.scanned_at FROM input i
-    WHERE NOT EXISTS (SELECT 1 FROM check_in_scans c WHERE c.device_id = $2::uuid AND c.client_scan_id = i.client_scan_id)
+    WHERE NOT EXISTS (SELECT 1 FROM check_in_scans c WHERE c.device_id = $3::uuid AND c.client_scan_id = i.client_scan_id)
 ), admitted AS (
-    UPDATE tickets k SET status = 'used', used_at = f.scanned_at, used_by = $3::uuid, used_device_id = $2::uuid
+    UPDATE tickets k SET status = 'used', used_at = f.scanned_at, used_by = $4::uuid, used_device_id = $3::uuid
     FROM fresh f, event_occurrences d, events e
-    WHERE k.id = f.ticket_id AND k.date_id = $4::uuid AND k.status = 'valid' AND k.barcode_version = f.version
+    WHERE k.id = f.ticket_id AND k.date_id = $1::uuid AND k.status = 'valid' AND k.barcode_version = f.version
       AND d.id = k.date_id AND d.status = 'scheduled' AND e.id = d.event_id
       -- The date must be the device's event's: a phone registered to one
       -- event can't spend another event's tickets.
@@ -38,7 +42,7 @@ WITH input AS (
              WHEN k.status = 'used' OR k.id IN (SELECT id FROM admitted) THEN 'duplicate'
              ELSE 'rejected' END AS outcome,
         CASE WHEN k.id IS NULL THEN 'unknown_ticket'
-             WHEN k.date_id <> $4::uuid THEN 'wrong_date'
+             WHEN k.date_id <> $1::uuid THEN 'wrong_date'
              WHEN f.client_scan_id IN (SELECT client_scan_id FROM first_scans) THEN ''
              WHEN k.status = 'used' OR k.id IN (SELECT id FROM admitted) THEN 'already_in'
              WHEN k.status IN ('refunded', 'cancelled') THEN 'not_valid'
@@ -47,22 +51,22 @@ WITH input AS (
     FROM fresh f LEFT JOIN tickets k ON k.id = f.ticket_id
 ), recorded AS (
     INSERT INTO check_in_scans (device_id, client_scan_id, ticket_id, date_id, scanned_at, outcome, reason)
-    SELECT $2::uuid, c.client_scan_id, c.ticket_id, $4::uuid, c.scanned_at, c.outcome, c.reason
+    SELECT $3::uuid, c.client_scan_id, c.ticket_id, $1::uuid, c.scanned_at, c.outcome, c.reason
     FROM classified c
     RETURNING client_scan_id, ticket_id, outcome, reason
 )
 SELECT r.client_scan_id, r.ticket_id, r.outcome, r.reason FROM recorded r
 UNION ALL
 SELECT c.client_scan_id, c.ticket_id, c.outcome, c.reason FROM check_in_scans c
-WHERE c.device_id = $2::uuid AND c.client_scan_id IN (SELECT i.client_scan_id FROM input i)
+WHERE c.device_id = $3::uuid AND c.client_scan_id IN (SELECT i.client_scan_id FROM input i)
   AND c.client_scan_id NOT IN (SELECT f.client_scan_id FROM fresh f)
 `
 
 type ApplyScansParams struct {
+	DateID   string
 	Scans    []byte
 	DeviceID string
 	UserID   string
-	DateID   string
 	EventID  string
 	Late     time.Duration
 }
@@ -79,13 +83,15 @@ type ApplyScansRow struct {
 // batch again changes nothing. Each new scan admits its ticket if the
 // ticket is still valid for this date, version and window (judged at the
 // time it was scanned); otherwise it is recorded as a duplicate (already
-// in) or rejected, with the reason.
+// in) or rejected, with the reason. A scan is a barcode (its ticket and
+// version) or a code typed in at the door (the ticket with that code on
+// this date, at its current version, as checking in by code online).
 func (q *Queries) ApplyScans(ctx context.Context, arg ApplyScansParams) ([]ApplyScansRow, error) {
 	rows, err := q.db.Query(ctx, applyScans,
+		arg.DateID,
 		arg.Scans,
 		arg.DeviceID,
 		arg.UserID,
-		arg.DateID,
 		arg.EventID,
 		arg.Late,
 	)
@@ -293,7 +299,7 @@ func (q *Queries) DoorAccess(ctx context.Context, arg DoorAccessParams) (DoorAcc
 
 const doorConflicts = `-- name: DoorConflicts :many
 SELECT c.client_scan_id, c.scanned_at, c.received_at, c.outcome, c.reason, dv.name AS device_name,
-    k.code, COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, k.used_at
+    k.code, COALESCE(NULLIF(k.attendee_name, ''), h.full_name, '')::text AS name, k.used_at
 FROM check_in_scans c
 JOIN check_in_devices dv ON dv.id = c.device_id
 LEFT JOIN tickets k ON k.id = c.ticket_id

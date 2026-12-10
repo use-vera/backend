@@ -156,6 +156,21 @@ func TestDiscoverListsEachEventOnceAtItsDate(t *testing.T) {
 		}
 	}
 
+	// The location filter's cities: this one, with its three live events (not the draft).
+	found := false
+	for _, item := range w.a.Call("GET", "/discover/cities", "", nil).Expect(t, 200, "").Data["items"].([]any) {
+		city := item.(map[string]any)
+		if strings.EqualFold(city["city"].(string), w.city) {
+			found = true
+			if city["events"] != float64(3) {
+				t.Fatalf("%s has %v events listed; want 3", w.city, city["events"])
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("%s isn't among the cities", w.city)
+	}
+
 	w.a.Call("GET", "/discover?when=someday", "", nil).Expect(t, 400, "VALIDATION_FAILED")
 	w.a.Call("GET", "/discover?lat=6.5", "", nil).Expect(t, 400, "VALIDATION_FAILED")
 	w.a.Call("GET", "/discover?category=Not%20A%20Slug", "", nil).Expect(t, 400, "VALIDATION_FAILED")

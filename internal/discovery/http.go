@@ -48,6 +48,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Get("/discover", h.discover)
 		r.Get("/discover/map", h.mapPins)
 		r.Get("/discover/calendar", h.calendar)
+		r.Get("/discover/cities", h.cities)
 		r.With(h.limiter.ByIP(limitSearch)).Get("/search", h.search)
 	})
 }
@@ -204,6 +205,15 @@ func (h *Handlers) mapPins(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"pins": pins})
+}
+
+func (h *Handlers) cities(w http.ResponseWriter, r *http.Request) {
+	cities, err := h.service.Cities(r.Context())
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": cities})
 }
 
 func (h *Handlers) calendar(w http.ResponseWriter, r *http.Request) {

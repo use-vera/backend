@@ -195,3 +195,13 @@ WHERE k.holder_id = $1 AND k.status = 'valid'
 GROUP BY d.id, e.id, v.name
 ORDER BY d.starts_at
 LIMIT 1;
+
+-- name: DiscoverCities :many
+-- Cities with published events still to come, busiest first, for the
+-- location filter. Spelled as most of their events spell them.
+SELECT (array_agg(e.city ORDER BY e.created_at))[1]::text AS city, count(*)::integer AS events
+FROM events e
+WHERE e.status = 'published' AND e.series_ends_at > now() AND btrim(e.city) <> ''
+GROUP BY lower(btrim(e.city))
+ORDER BY count(*) DESC, lower(btrim(e.city))
+LIMIT 50;

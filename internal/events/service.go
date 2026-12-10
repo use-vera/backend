@@ -542,6 +542,39 @@ func (s *Service) Publish(ctx context.Context, organizer auth.Principal, eventID
 	return tx.Commit(ctx)
 }
 
+// Unpublish takes a published event back to draft, off sale and out of
+// sight, while nobody has bought or started buying a ticket.
+func (s *Service) Unpublish(ctx context.Context, organizer auth.Principal, eventID string) error {
+	current, err := s.manage(ctx, s.queries, eventID, organizer.UserID)
+	if err != nil {
+		return err
+	}
+	switch current.Status {
+	case "draft":
+		return nil
+	case "cancelled":
+		return errCancelled
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	changed, err := s.queries.WithTx(tx).UnpublishEvent(ctx, eventID)
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		return apierr.Conflict("TICKETS_SOLD", "People have bought, or started buying, tickets for this event. Cancel it instead, so they're refunded.")
+	}
+	if err := audit.Record(ctx, tx, audit.Event{
+		ActorID: organizer.UserID, Action: "event.unpublished", SubjectType: "event", SubjectID: eventID,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 // Delete removes an event nobody holds a ticket for. Once tickets are sold
 // an event can only be cancelled, which refunds them (door milestone).
 func (s *Service) Delete(ctx context.Context, organizer auth.Principal, eventID string) error {
@@ -761,6 +794,10 @@ type HostingCard struct {
 	Card
 	// Role is "organizer" or "staff".
 	Role string `json:"role"`
+	// Sold and Capacity are for the date shown (every date once the series
+	// is over). The organizer's only.
+	Sold     *int32 `json:"sold,omitempty"`
+	Capacity *int32 `json:"capacity,omitempty"`
 }
 
 // Hosting lists the events the caller runs or works the door at.
@@ -785,11 +822,15 @@ func (s *Service) Hosting(ctx context.Context, viewer auth.Principal, upcoming b
 		if row.IsOrganizer {
 			role = "organizer"
 		}
-		page.Items = append(page.Items, HostingCard{Role: role, Card: Card{
+		card := HostingCard{Role: role, Card: Card{
 			ID: row.ID, Status: row.Status, Name: row.Name, ImageURL: row.ImageUrl, StartsAt: row.StartsAt, EndsAt: row.EndsAt,
 			DateID: nonEmpty(row.DateID), Repeats: row.Recurrence != "none", Timezone: row.Timezone, VenueName: row.VenueName, Address: row.Address, City: row.City,
 			IsPaid: row.IsPaid, PriceFromKobo: row.PriceFromKobo, Currency: row.Currency,
-		}})
+		}}
+		if row.IsOrganizer {
+			card.Sold, card.Capacity = &row.Sold, &row.Capacity
+		}
+		page.Items = append(page.Items, card)
 	}
 	return page, nil
 }

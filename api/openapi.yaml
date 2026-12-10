@@ -647,6 +647,18 @@ paths:
               schema: { $ref: "#/components/schemas/EventPage" }
         "400": { description: EVENT_IN_PAST or TIERS_REQUIRED }
 
+  /v2/events/{eventId}/unpublish:
+    post:
+      summary: Take a published event back to draft (organizer only)
+      description: >
+        Off sale and out of everyone else's sight, as a draft is. Only while
+        nobody has bought or started buying a ticket; after that, cancel it so
+        buyers are refunded. Returns the organizer's view of the event page.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: The event page }
+        "409": { description: "TICKETS_SOLD or EVENT_CANCELLED" }
   /v2/events/{eventId}/staff:
     parameters:
       - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -685,6 +697,11 @@ paths:
     parameters:
       - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
     post:
+      description: >
+        Saving an event also watches it for resale: once its date is sold out,
+        the person is told (inbox and push, the watches switch, at most hourly;
+        kind saved_resale) when resale tickets go up, unless they hold a
+        ticket for that date or are on its waitlist.
       summary: Save an event
       responses:
         "200": { description: "saved, savedCount" }
@@ -713,7 +730,7 @@ paths:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
       responses:
-        "200": { description: "items: EventCard plus role (organizer or staff), nextCursor" }
+        "200": { description: "items: EventCard plus role (organizer or staff) and, for the organizer, sold and capacity for the date shown (every date once the series is over), nextCursor" }
 
   /v2/home:
     get:
@@ -786,6 +803,14 @@ paths:
         - { name: free, in: query, schema: { type: boolean } }
       responses:
         "200": { description: "month, days[{date, events}]: how many events start each day" }
+
+  /v2/discover/cities:
+    get:
+      summary: Cities with published events still to come, busiest first (up to 50)
+      description: For the location filter; pass one to /discover as city.
+      security: [{}, { bearer: [] }]
+      responses:
+        "200": { description: "items[{city, events}]" }
 
   /v2/search:
     get:
@@ -1298,7 +1323,7 @@ paths:
               additionalProperties: false
               properties:
                 deviceId: { type: string, format: uuid }
-                scans: { type: array, maxItems: 500, items: { type: object, properties: { clientScanId: { type: string }, barcode: { type: string }, scannedAt: { type: string, format: date-time } } } }
+                scans: { type: array, maxItems: 500, items: { type: object, properties: { clientScanId: { type: string }, barcode: { type: string }, code: { type: string, description: "A ticket code typed in at the door, for a scan with no barcode. Checked like checking in by code online." }, scannedAt: { type: string, format: date-time } } } }
       responses:
         "200": { description: "results" }
 
@@ -1394,6 +1419,52 @@ paths:
         "403": { description: FORBIDDEN }
         "404": { description: NOT_FOUND }
         "409": { description: "ORDER_NOT_PAID, DATE_CANCELLED or ALREADY_COLLECTED" }
+
+  /v2/events/{eventId}/add-ons/fulfilment:
+    get:
+      summary: Each extra's sold, collected and still-to-collect counts (organizer, door staff)
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: date, in: query, schema: { type: string, format: uuid }, description: One date; every date if left out. }
+      responses:
+        "200": { description: "items[{addOnId, variantId, name, variant, redemption, sold, collected, outstanding}] (paid orders only)" }
+        "403": { description: FORBIDDEN }
+
+  /v2/events/{eventId}/tickets/lookup:
+    get:
+      summary: A ticket by its typed code, for the extras desk (organizer, door staff)
+      description: >
+        Who holds it and the extras its order bought (all but "none"), without
+        checking it in. Hand extras over with POST /events/{id}/add-ons/redeem.
+        120 a minute.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: code, in: query, required: true, schema: { type: string } }
+      responses:
+        "200": { description: "ticket: ticketId, code, status, orderId, dateId, startsAt, dateStatus, usedAt, tierName, name, avatarUrl, addOns[{orderId, variantId, addOnId, name, variant, redemption, location, quantity, redeemed}]" }
+        "403": { description: FORBIDDEN }
+        "404": { description: TICKET_NOT_FOUND }
+
+  /v2/tickets/{ticketId}/refund:
+    parameters:
+      - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: What refunding this ticket's purchase would mean (organizer)
+      responses:
+        "200": { description: "refund: orderId, buyerName, tickets (every ticket in the purchase), refundKobo, costKobo (what Paystack keeps, which the organizer bears)" }
+        "404": { description: TICKET_NOT_FOUND (not one of the organizer's events) }
+        "409": { description: "ALREADY_REFUNDED, NOT_REFUNDABLE, DATE_CANCELLED, DATE_OVER or RESALE_ACTIVE" }
+    post:
+      summary: Refund the whole purchase a ticket came from (organizer)
+      description: >
+        Every ticket bought with it stops working (state refunded), their seats
+        go back on sale, the payment is refunded through Paystack (queued, with
+        retries, like a cancellation's) and the buyer is emailed. Not for a date
+        that's over or called off, or a purchase with a ticket listed or resold.
+      responses:
+        "200": { description: "refund: orderId, buyerName, tickets, refundKobo, costKobo" }
+        "404": { description: TICKET_NOT_FOUND }
+        "409": { description: "ALREADY_REFUNDED, NOT_REFUNDABLE, DATE_CANCELLED, DATE_OVER or RESALE_ACTIVE" }
 
   /v2/transfers/{transferId}/accept:
     post:
@@ -1620,7 +1691,10 @@ paths:
     get:
       summary: Tickets for sale for an event, cheapest first
       description: >
-        Public. buyerPaysKobo is the price plus Vera's 5% + ₦100.
+        Public. buyerPaysKobo is the price plus Vera's 5% + ₦100. Signed in,
+        each listing carries myBid (your latest offer: amountKobo, status), and
+        a listing set aside for your accepted offer is shown to you alone, with
+        reservedUntil, so you can pay for it.
       parameters:
         - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: date, in: query, schema: { type: string } }
@@ -2991,7 +3065,7 @@ components:
             What the QR code holds: version byte, ticket id and date id, signed
             with Vera's ticket key (Ed25519), as "<payload>.<signature>" in
             base64url. Scanners verify it offline with the public key.
-        state: { type: string, enum: [upcoming, open, used, expired, date_cancelled] }
+        state: { type: string, enum: [upcoming, open, used, expired, date_cancelled, refunded] }
         validFrom: { type: string, format: date-time }
         validUntil: { type: string, format: date-time }
         attendeeName: { type: string }

@@ -616,6 +616,13 @@ SELECT e.id, e.status, e.name, e.image_url, COALESCE(nx.starts_at, e.starts_at):
     COALESCE(nx.ends_at, e.ends_at)::timestamptz AS ends_at, COALESCE(nx.id::text, '')::text AS date_id, e.recurrence, e.series_ends_at,
     e.timezone, e.address, e.city, e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
     (e.organizer_id = $1::uuid) AS is_organizer,
+    -- Tickets sold and on offer for the date shown, or across every date
+    -- once the series is over.
+    COALESCE((SELECT sum(ts.sold) FROM tier_sales ts JOIN event_occurrences o ON o.id = ts.occurrence_id
+              WHERE o.event_id = e.id AND (nx.id IS NULL OR o.id = nx.id)), 0)::integer AS sold,
+    (COALESCE((SELECT sum(t.quantity) FROM ticket_tiers t WHERE t.event_id = e.id), 0)
+     * CASE WHEN nx.id IS NULL THEN GREATEST((SELECT count(*) FROM event_occurrences o WHERE o.event_id = e.id AND o.status = 'scheduled'), 1)
+            ELSE 1 END)::integer AS capacity,
     (CASE WHEN $2::boolean THEN COALESCE(nx.starts_at, e.starts_at) ELSE e.series_ends_at END)::timestamptz AS sort_at
 FROM events e
 LEFT JOIN venues v ON v.id = e.venue_id
@@ -665,6 +672,8 @@ type ListHostingRow struct {
 	Currency      string
 	VenueName     *string
 	IsOrganizer   bool
+	Sold          int32
+	Capacity      int32
 	SortAt        time.Time
 }
 
@@ -703,6 +712,8 @@ func (q *Queries) ListHosting(ctx context.Context, arg ListHostingParams) ([]Lis
 			&i.Currency,
 			&i.VenueName,
 			&i.IsOrganizer,
+			&i.Sold,
+			&i.Capacity,
 			&i.SortAt,
 		); err != nil {
 			return nil, err
@@ -1279,6 +1290,24 @@ func (q *Queries) SyncParts(ctx context.Context, arg SyncPartsParams) error {
 		arg.DroppedDates,
 	)
 	return err
+}
+
+const unpublishEvent = `-- name: UnpublishEvent :execrows
+UPDATE events e SET status = 'draft', published_at = NULL, updated_at = now()
+WHERE e.id = $1 AND e.status = 'published'
+  AND NOT EXISTS (SELECT 1 FROM orders o WHERE o.event_id = e.id AND o.status IN ('pending', 'paid', 'refund_due', 'refunded'))
+  AND NOT EXISTS (SELECT 1 FROM tier_sales ts JOIN event_occurrences d ON d.id = ts.occurrence_id
+                  WHERE d.event_id = e.id AND (ts.sold > 0 OR ts.held > 0))
+`
+
+// Back to draft, only while nobody has bought or started buying a ticket:
+// after that it's cancelled, with refunds. A draft is its organizer's alone.
+func (q *Queries) UnpublishEvent(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, unpublishEvent, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const unsaveEvent = `-- name: UnsaveEvent :exec

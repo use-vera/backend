@@ -23,6 +23,8 @@ var (
 	limitWebhook  = ratelimit.Rule{Name: "paystack_webhook", Max: 3000, Per: time.Minute}
 	// Guessing codes one after another is what this stops.
 	limitPromoCheck = ratelimit.Rule{Name: "promo_check", Max: 20, Per: 10 * time.Minute}
+	// A desk looks up one code per person in front of it; far more is guessing.
+	limitDeskLookup = ratelimit.Rule{Name: "desk_lookup", Max: 120, Per: time.Minute}
 
 	uuidLike       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 	idempotencyKey = regexp.MustCompile(`^[A-Za-z0-9_-]{8,100}$`)
@@ -70,6 +72,10 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Post("/events/{eventID}/announcements", h.announce)
 		r.Put("/events/{eventID}/add-ons", h.setAddOns)
 		r.Post("/events/{eventID}/add-ons/redeem", h.redeemAddOn)
+		r.Get("/events/{eventID}/add-ons/fulfilment", h.fulfilment)
+		r.Get("/tickets/{ticketID}/refund", h.previewPurchaseRefund)
+		r.Post("/tickets/{ticketID}/refund", h.refundPurchase)
+		r.With(h.limiter.Middleware(limitDeskLookup, principalKey)).Get("/events/{eventID}/tickets/lookup", h.lookUp)
 		r.Get("/events/{eventID}/promo-codes", h.promoCodes)
 		r.Post("/events/{eventID}/promo-codes", h.createPromo)
 		r.Patch("/events/{eventID}/promo-codes/{promoID}", h.updatePromo)

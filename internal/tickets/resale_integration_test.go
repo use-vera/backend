@@ -159,6 +159,17 @@ func TestResaleOffers(t *testing.T) {
 	if market := a.Call("GET", "/events/"+e.id+"/resale", "", nil).Expect(t, 200, "").Data["items"].([]any); len(market) != 0 {
 		t.Fatalf("a reserved ticket is still shown: %v", market)
 	}
+	// Except to the bidder it's set aside for, who pays from the market.
+	mine := a.Call("GET", "/events/"+e.id+"/resale", bidder.Access, nil).Expect(t, 200, "").Data["items"].([]any)
+	if len(mine) != 1 {
+		t.Fatalf("the bidder can't see the ticket set aside for them: %v", mine)
+	}
+	if bid, _ := mine[0].(map[string]any)["myBid"].(map[string]any); bid["status"] != "accepted" || bid["amountKobo"] != float64(1100000) || mine[0].(map[string]any)["reservedUntil"] == nil {
+		t.Fatalf("the bidder's accepted offer: %v", mine[0])
+	}
+	if theirs := a.Call("GET", "/events/"+e.id+"/resale", other.Access, nil).Expect(t, 200, "").Data["items"].([]any); len(theirs) != 0 {
+		t.Fatalf("someone whose offer was rejected sees the reserved ticket: %v", theirs)
+	}
 
 	// The window runs out: the ticket is back on sale.
 	a.Pool.Exec(context.Background(), "UPDATE resale_listings SET reserved_until = now() - interval '1 minute' WHERE id = $1", listingID)

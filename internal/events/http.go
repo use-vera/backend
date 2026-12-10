@@ -48,6 +48,7 @@ func (h *Handlers) Routes(router chi.Router) {
 			r.Patch("/events/{eventID}", h.update)
 			r.Delete("/events/{eventID}", h.delete)
 			r.Post("/events/{eventID}/publish", h.publish)
+			r.Post("/events/{eventID}/unpublish", h.unpublish)
 			r.Post("/events/{eventID}/staff", h.addStaff)
 			r.Delete("/events/{eventID}/staff/{userID}", h.removeStaff)
 		})
@@ -213,6 +214,22 @@ func (h *Handlers) respondWithPage(w http.ResponseWriter, r *http.Request, p aut
 		return
 	}
 	httpx.JSON(w, http.StatusOK, page)
+}
+
+func (h *Handlers) unpublish(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	id, ok := eventID(w, r)
+	if !ok {
+		return
+	}
+	if err := h.service.Unpublish(r.Context(), p, id); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	h.respondWithPage(w, r, p, id)
 }
 
 func (h *Handlers) publish(w http.ResponseWriter, r *http.Request) {

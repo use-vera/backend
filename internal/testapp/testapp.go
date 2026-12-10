@@ -1,7 +1,7 @@
 //go:build integration
 
 // Package testapp runs the API against the local database for integration
-// tests (make up && make migrate first).
+// tests (make up && make migrate-test first).
 package testapp
 
 import (
@@ -124,13 +124,15 @@ type App struct {
 
 func New(t *testing.T) *App {
 	t.Helper()
+	// Tests have their own database (make migrate-test), so a run never
+	// leaves users and events in the one the app uses.
 	url := os.Getenv("TEST_DATABASE_URL")
 	if url == "" {
-		url = "postgres://vera:vera@localhost:5544/vera?sslmode=disable"
+		url = "postgres://vera:vera@localhost:5544/vera_test?sslmode=disable"
 	}
 	pool, err := db.Open(context.Background(), db.Options{URL: url, MaxConns: 8, StatementTimeout: 5 * time.Second})
 	if err != nil {
-		t.Fatalf("opening the test database (run `make up && make migrate`): %v", err)
+		t.Fatalf("opening the test database (run `make up && make migrate-test`): %v", err)
 	}
 	t.Cleanup(pool.Close)
 

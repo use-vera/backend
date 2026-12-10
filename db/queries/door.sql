@@ -127,9 +127,15 @@ RETURNING d.id;
 -- batch again changes nothing. Each new scan admits its ticket if the
 -- ticket is still valid for this date, version and window (judged at the
 -- time it was scanned); otherwise it is recorded as a duplicate (already
--- in) or rejected, with the reason.
+-- in) or rejected, with the reason. A scan is a barcode (its ticket and
+-- version) or a code typed in at the door (the ticket with that code on
+-- this date, at its current version, as checking in by code online).
 WITH input AS (
-    SELECT j->>'client_scan_id' AS client_scan_id, (j->>'ticket_id')::uuid AS ticket_id, (j->>'version')::integer AS version,
+    SELECT j->>'client_scan_id' AS client_scan_id,
+        COALESCE((j->>'ticket_id')::uuid,
+                 (SELECT t.id FROM tickets t WHERE t.date_id = sqlc.arg('date_id')::uuid AND t.code = j->>'code')) AS ticket_id,
+        COALESCE((j->>'version')::integer,
+                 (SELECT t.barcode_version FROM tickets t WHERE t.date_id = sqlc.arg('date_id')::uuid AND t.code = j->>'code')) AS version,
         (j->>'scanned_at')::timestamptz AS scanned_at
     FROM jsonb_array_elements(sqlc.arg('scans')::jsonb) AS j
 ), fresh AS (
@@ -177,7 +183,7 @@ WHERE c.device_id = sqlc.arg('device_id')::uuid AND c.client_scan_id IN (SELECT 
 -- name: DoorConflicts :many
 -- Scans that didn't let anyone in, newest first, for the organizer to look over.
 SELECT c.client_scan_id, c.scanned_at, c.received_at, c.outcome, c.reason, dv.name AS device_name,
-    k.code, COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, k.used_at
+    k.code, COALESCE(NULLIF(k.attendee_name, ''), h.full_name, '')::text AS name, k.used_at
 FROM check_in_scans c
 JOIN check_in_devices dv ON dv.id = c.device_id
 LEFT JOIN tickets k ON k.id = c.ticket_id

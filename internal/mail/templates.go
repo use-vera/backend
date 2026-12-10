@@ -186,3 +186,18 @@ func EventUpdate(to, eventName, heading, message string) Message {
 		layoutData{Heading: strings.ToLower(heading) + ".", Body: message, Footnote: "You're getting this because you have tickets for " + eventName + " on Vera."},
 		message)
 }
+
+// PurchaseRefunded tells a buyer the organizer refunded their purchase.
+func PurchaseRefunded(to, eventName, when, amount string, tickets int) Message {
+	seats := "Your ticket"
+	if tickets > 1 {
+		seats = fmt.Sprintf("Your %d tickets", tickets)
+	}
+	body := fmt.Sprintf("The organizer of %s (%s) refunded your purchase. %s no longer work.", eventName, when, seats)
+	if amount != "" {
+		body += " " + amount + " is on its way back to the card or account you paid with; banks usually take a few days."
+	}
+	return render(to, "Refunded: "+eventName,
+		layoutData{Heading: "you've been refunded.", Body: body, Footnote: "You're getting this because you bought tickets for " + eventName + " on Vera."},
+		body)
+}
