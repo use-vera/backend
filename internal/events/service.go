@@ -67,6 +67,35 @@ type Category struct {
 	Description string `json:"description,omitempty"`
 }
 
+// VenueSuggestion is a place hosts have used before.
+type VenueSuggestion struct {
+	ID         string  `json:"id"`
+	Name       string  `json:"name"`
+	Latitude   float64 `json:"latitude"`
+	Longitude  float64 `json:"longitude"`
+	Verified   bool    `json:"verified"`
+	EventsHeld int32   `json:"eventsHeld"`
+}
+
+// SuggestVenues finds known venues matching what a host is typing, verified
+// first, then nearest (lat and lng are optional). One query.
+func (s *Service) SuggestVenues(ctx context.Context, query string, lat, lng *float64) ([]VenueSuggestion, error) {
+	term := normalizeVenueName(query)
+	if len([]rune(term)) < 2 || len([]rune(term)) > 100 {
+		return []VenueSuggestion{}, nil
+	}
+	escaped := strings.NewReplacer(`\`, `\\`, "%", `\%`, "_", `\_`).Replace(term)
+	rows, err := s.queries.SuggestVenues(ctx, eventsdb.SuggestVenuesParams{Pattern: "%" + escaped + "%", Term: term, Lat: lat, Lng: lng})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]VenueSuggestion, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, VenueSuggestion{ID: row.ID, Name: row.Name, Latitude: row.Latitude, Longitude: row.Longitude, Verified: row.Verified, EventsHeld: row.EventsHeld})
+	}
+	return out, nil
+}
+
 func (s *Service) Categories(ctx context.Context) ([]Category, error) {
 	rows, err := s.queries.ListCategories(ctx)
 	if err != nil {
@@ -91,6 +120,7 @@ type tierRow struct {
 	AvailableFrom  *time.Time `json:"available_from"`
 	AvailableUntil *time.Time `json:"available_until"`
 	SortOrder      int        `json:"sort_order"`
+	Presale        bool       `json:"presale"`
 }
 
 func tierRows(tiers []TierInput) ([]byte, tierTotals) {
@@ -101,6 +131,7 @@ func tierRows(tiers []TierInput) ([]byte, tierTotals) {
 		rows[i] = tierRow{
 			ID: tier.ID, Name: tier.Name, Description: tier.Description, PriceKobo: tier.PriceKobo,
 			Quantity: tier.Quantity, AvailableFrom: tier.AvailableFrom, AvailableUntil: tier.AvailableUntil, SortOrder: i,
+			Presale: tier.Presale,
 		}
 		prices[i], quantities[i] = tier.PriceKobo, tier.Quantity
 	}

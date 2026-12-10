@@ -80,6 +80,10 @@ type Config struct {
 	SettleAfter time.Duration
 	// PayoutHold pauses withdrawals after a payout account changes.
 	PayoutHold time.Duration
+	// NominatimBaseURL and NominatimUserAgent are for address lookup
+	// (OpenStreetMap). OSM asks every caller to identify itself.
+	NominatimBaseURL   string
+	NominatimUserAgent string
 	// PaystackSecretKey turns paid checkout on. Locally it may be empty
 	// (free tickets still work); deployed it is required.
 	PaystackSecretKey string
@@ -138,6 +142,8 @@ func Load() (*Config, error) {
 		PayoutFeeMultiple:   intVar("PAYOUT_FEE_MULTIPLE", 3, fail),
 		SettleAfter:         durationVar("SETTLE_AFTER", 24*time.Hour, fail),
 		PayoutHold:          durationVar("PAYOUT_HOLD", 24*time.Hour, fail),
+		NominatimBaseURL:    getDefault("NOMINATIM_BASE_URL", "https://nominatim.openstreetmap.org"),
+		NominatimUserAgent:  getDefault("NOMINATIM_USER_AGENT", "VeraEvents/2.0 (event address lookup)"),
 		PaystackSecretKey:   os.Getenv("PAYSTACK_SECRET_KEY"),
 		PaystackBaseURL:     getDefault("PAYSTACK_BASE_URL", "https://api.paystack.co"),
 		CheckoutReturnURLs:  listVar("CHECKOUT_RETURN_URLS"),

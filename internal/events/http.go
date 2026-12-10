@@ -58,6 +58,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Post("/events/{eventID}/save", h.save)
 		r.Delete("/events/{eventID}/save", h.unsave)
 
+		r.With(h.limiter.Middleware(limitEdit, principalKey)).Get("/venues/search", h.suggestVenues)
 		r.Get("/me/saved-events", h.saved)
 		r.Get("/me/hosting", h.hosting)
 	})
@@ -100,6 +101,36 @@ func limitParam(r *http.Request, fallback, max int32) (int32, error) {
 		return 0, apierr.BadRequest("VALIDATION_FAILED", "limit must be between 1 and "+strconv.Itoa(int(max))+".")
 	}
 	return int32(value), nil
+}
+
+func (h *Handlers) suggestVenues(w http.ResponseWriter, r *http.Request) {
+	var lat, lng *float64
+	if raw := r.URL.Query().Get("lat"); raw != "" {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil || value < -90 || value > 90 {
+			httpx.Error(w, r, invalid("lat", "lat is between -90 and 90."))
+			return
+		}
+		lat = &value
+	}
+	if raw := r.URL.Query().Get("lng"); raw != "" {
+		value, err := strconv.ParseFloat(raw, 64)
+		if err != nil || value < -180 || value > 180 {
+			httpx.Error(w, r, invalid("lng", "lng is between -180 and 180."))
+			return
+		}
+		lng = &value
+	}
+	if (lat == nil) != (lng == nil) {
+		httpx.Error(w, r, invalid("lat", "Send lat and lng together."))
+		return
+	}
+	items, err := h.service.SuggestVenues(r.Context(), r.URL.Query().Get("q"), lat, lng)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (h *Handlers) categories(w http.ResponseWriter, r *http.Request) {

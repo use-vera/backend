@@ -73,6 +73,9 @@ type TierInput struct {
 	Quantity       int32      `json:"quantity"`
 	AvailableFrom  *time.Time `json:"availableFrom"`
 	AvailableUntil *time.Time `json:"availableUntil"`
+	// Presale tiers sell early, on their own window (availableFrom and
+	// availableUntil both required), which ends before main sales open.
+	Presale bool `json:"presale"`
 }
 
 func text(field string, raw *string, minLength, maxLength int) (*string, error) {
@@ -251,6 +254,14 @@ func (in EventInput) clean(create bool) (EventInput, error) {
 		if err != nil {
 			return out, err
 		}
+		// Presale is over before the event starts (when the start is known here).
+		if out.StartsAt != nil {
+			for _, tier := range tiers {
+				if tier.Presale && tier.AvailableUntil.After(*out.StartsAt) {
+					return out, invalid("tiers.availableUntil", "The presale has to end before the event starts.")
+				}
+			}
+		}
 		out.Tiers = &tiers
 	}
 	out.Recurrence = in.Recurrence
@@ -327,6 +338,33 @@ func cleanTiers(raw []TierInput) ([]TierInput, error) {
 	}
 	if total > maxCapacity {
 		return nil, invalid("tiers.quantity", "An event can have up to 200,000 tickets.")
+	}
+
+	// Presale comes first: its window is set, and every main tier that has an
+	// opening time opens after the last presale closes.
+	var presaleEnds *time.Time
+	mainTiers := 0
+	for _, tier := range tiers {
+		if !tier.Presale {
+			mainTiers++
+			continue
+		}
+		if tier.AvailableFrom == nil || tier.AvailableUntil == nil {
+			return nil, invalid("tiers.availableFrom", "A presale needs a start and an end.")
+		}
+		if presaleEnds == nil || tier.AvailableUntil.After(*presaleEnds) {
+			presaleEnds = tier.AvailableUntil
+		}
+	}
+	if presaleEnds != nil {
+		if mainTiers == 0 {
+			return nil, invalid("tiers", "Add a main ticket alongside the presale.")
+		}
+		for _, tier := range tiers {
+			if !tier.Presale && tier.AvailableFrom != nil && tier.AvailableFrom.Before(*presaleEnds) {
+				return nil, invalid("tiers.availableFrom", "Main sales have to open after the presale ends.")
+			}
+		}
 	}
 
 	// An event is free or paid, as in the first backend: a free tier on a paid

@@ -116,6 +116,7 @@ WITH tier_input AS (
     SELECT (j->>'id')::uuid AS id, j->>'name' AS name, j->>'description' AS description,
         (j->>'price_kobo')::bigint AS price_kobo, (j->>'quantity')::integer AS quantity,
         (j->>'available_from')::timestamptz AS available_from, (j->>'available_until')::timestamptz AS available_until,
+        COALESCE((j->>'presale')::boolean, false) AS presale,
         (j->>'sort_order')::integer AS sort_order
     FROM jsonb_array_elements(sqlc.arg('tiers')::jsonb) AS j
     WHERE sqlc.arg('set_tiers')::boolean
@@ -127,12 +128,12 @@ WITH tier_input AS (
 ), tiers_updated AS (
     UPDATE ticket_tiers tt SET
         name = i.name, description = i.description, price_kobo = i.price_kobo, quantity = i.quantity,
-        available_from = i.available_from, available_until = i.available_until, sort_order = i.sort_order
+        available_from = i.available_from, available_until = i.available_until, sort_order = i.sort_order, presale = i.presale
     FROM tier_input i
     WHERE tt.id = i.id AND tt.event_id = sqlc.arg('event_id')::uuid
 ), tiers_added AS (
-    INSERT INTO ticket_tiers (event_id, name, description, price_kobo, quantity, available_from, available_until, sort_order)
-    SELECT sqlc.arg('event_id')::uuid, i.name, i.description, i.price_kobo, i.quantity, i.available_from, i.available_until, i.sort_order
+    INSERT INTO ticket_tiers (event_id, name, description, price_kobo, quantity, available_from, available_until, sort_order, presale)
+    SELECT sqlc.arg('event_id')::uuid, i.name, i.description, i.price_kobo, i.quantity, i.available_from, i.available_until, i.sort_order, i.presale
     FROM tier_input i WHERE i.id IS NULL
 ), dates_moved AS (
     UPDATE event_occurrences o SET starts_at = (j->>'starts_at')::timestamptz, ends_at = (j->>'ends_at')::timestamptz
@@ -198,7 +199,7 @@ SELECT
         SELECT jsonb_agg(jsonb_build_object(
             'id', t.id, 'name', t.name, 'description', t.description, 'priceKobo', t.price_kobo,
             'quantity', t.quantity, 'sold', COALESCE(ts.sold, 0), 'held', COALESCE(ts.held, 0),
-            'availableFrom', t.available_from, 'availableUntil', t.available_until)
+            'availableFrom', t.available_from, 'availableUntil', t.available_until, 'presale', t.presale)
             ORDER BY t.sort_order, t.created_at)
         FROM ticket_tiers t
         LEFT JOIN tier_sales ts ON ts.tier_id = t.id AND ts.occurrence_id = (SELECT c.id FROM chosen c)
@@ -431,3 +432,17 @@ FROM events e WHERE e.id = sqlc.arg('event_id')::uuid AND e.status <> 'draft'
 ON CONFLICT (event_id, user_id) DO UPDATE SET
     enabled = EXCLUDED.enabled, offsets_minutes = EXCLUDED.offsets_minutes, updated_at = now()
 RETURNING enabled, offsets_minutes;
+
+-- name: SuggestVenues :many
+-- Places a host may mean while typing an address: name matches, verified
+-- first, then nearest the point they're looking at (when given), with how
+-- many events have used each.
+SELECT v.id, v.name, v.latitude, v.longitude, v.verified,
+    (SELECT count(*) FROM events e WHERE e.venue_id = v.id AND e.status <> 'draft')::integer AS events_held
+FROM venues v
+WHERE v.normalized_name ILIKE sqlc.arg('pattern')::text
+ORDER BY v.verified DESC,
+    CASE WHEN sqlc.narg('lat')::float8 IS NULL THEN 0
+         ELSE ST_Distance(v.location, ST_SetSRID(ST_MakePoint(sqlc.narg('lng')::float8, sqlc.narg('lat')::float8), 4326)::geography) END,
+    similarity(v.normalized_name, sqlc.arg('term')::text) DESC
+LIMIT 8;

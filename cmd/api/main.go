@@ -31,6 +31,7 @@ import (
 	"github.com/use-vera/backend/internal/pages"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/people"
+	"github.com/use-vera/backend/internal/places"
 	"github.com/use-vera/backend/internal/ratelimit"
 	"github.com/use-vera/backend/internal/realtime"
 	"github.com/use-vera/backend/internal/safety"
@@ -138,6 +139,7 @@ func run() error {
 	ticketsHandlers := tickets.NewHandlers(ticketsService, tokens, revocations, limiter)
 	walletHandlers := wallet.NewHandlers(walletService, tokens, revocations, limiter)
 	featuredHandlers := featured.NewHandlers(featuredService, tokens, revocations, limiter)
+	placesHandlers := places.NewHandlers(places.NewService(cfg.NominatimBaseURL, cfg.NominatimUserAgent), tokens, revocations, limiter)
 	doorHandlers := door.NewHandlers(door.NewService(pool, cfg.TicketKey), tokens, revocations, limiter)
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
@@ -168,7 +170,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, placesHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

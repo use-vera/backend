@@ -2497,6 +2497,37 @@ paths:
         "200": { description: "status" }
         "404": { description: "EMERGENCY_NOT_FOUND: not open, or you don't run the event" }
 
+  /v2/places/search:
+    get:
+      summary: Look up an address (hosts creating events)
+      description: Through OpenStreetMap, from Vera's server, at most one lookup a second overall, cached for an hour.
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 2, maxLength: 200 } }
+        - { name: country, in: query, schema: { type: string, example: ng } }
+      responses:
+        "200": { description: "items: label, name, latitude, longitude, city, state, country" }
+        "502": { description: ADDRESS_LOOKUP_UNAVAILABLE }
+
+  /v2/places/reverse:
+    get:
+      summary: Name the place at a point
+      parameters:
+        - { name: lat, in: query, required: true, schema: { type: number } }
+        - { name: lng, in: query, required: true, schema: { type: number } }
+      responses:
+        "200": { description: "place (or null)" }
+
+  /v2/venues/search:
+    get:
+      summary: Venues hosts have used, for suggestions while typing an address
+      description: Name matches, verified first, then nearest the point given.
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string } }
+        - { name: lat, in: query, schema: { type: number } }
+        - { name: lng, in: query, schema: { type: number } }
+      responses:
+        "200": { description: "items: id, name, latitude, longitude, verified, eventsHeld" }
+
 components:
   securitySchemes:
     bearer:
@@ -2735,6 +2766,7 @@ components:
               quantity: { type: integer, minimum: 1, maximum: 200000 }
               availableFrom: { type: string, format: date-time }
               availableUntil: { type: string, format: date-time }
+              presale: { type: boolean, description: "Early tickets on their own window (both times required), ending before main sales open and before the event starts. Needs at least one main tier." }
         publish: { type: boolean, description: Create only. Put the event live at once. }
 
     EventPage:
@@ -2775,6 +2807,7 @@ components:
                   remaining: { type: integer }
                   availableFrom: { type: [string, "null"], format: date-time }
                   availableUntil: { type: [string, "null"], format: date-time }
+                  presale: { type: boolean }
                   state: { type: string, enum: [on_sale, not_yet, sale_ended, sold_out, closed] }
                   quantity: { type: integer, description: Organizer only. }
                   sold: { type: integer, description: Organizer only. }

@@ -133,6 +133,8 @@ type Tier struct {
 	Remaining      int32      `json:"remaining"`
 	AvailableFrom  *time.Time `json:"availableFrom"`
 	AvailableUntil *time.Time `json:"availableUntil"`
+	// Presale is an early tier on its own window, before main sales open.
+	Presale bool `json:"presale"`
 	// State is "on_sale", "not_yet", "sale_ended", "sold_out" or "closed"
 	// (the event has ended or was cancelled).
 	State string `json:"state"`
@@ -206,6 +208,7 @@ type storedTier struct {
 	Held           int32      `json:"held"`
 	AvailableFrom  *time.Time `json:"availableFrom"`
 	AvailableUntil *time.Time `json:"availableUntil"`
+	Presale        bool       `json:"presale"`
 }
 
 func phaseOf(now, startsAt, endsAt time.Time) string {
@@ -364,7 +367,7 @@ func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (P
 	for _, tier := range stored {
 		presented := Tier{
 			ID: tier.ID, Name: tier.Name, Description: tier.Description, PriceKobo: tier.PriceKobo,
-			Remaining: max(tier.Quantity-tier.Sold-tier.Held, 0), AvailableFrom: tier.AvailableFrom, AvailableUntil: tier.AvailableUntil,
+			Remaining: max(tier.Quantity-tier.Sold-tier.Held, 0), AvailableFrom: tier.AvailableFrom, AvailableUntil: tier.AvailableUntil, Presale: tier.Presale,
 			State: tierState(now, row.Status, chosen, tier),
 		}
 		if role == "organizer" {

@@ -642,6 +642,7 @@ type TicketTier struct {
 	SortOrder      int32
 	NameKey        *string
 	CreatedAt      time.Time
+	Presale        bool
 }
 
 type TicketTransfer struct {
