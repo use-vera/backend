@@ -163,6 +163,15 @@ func BidAccepted(to, eventName, amount, until string) Message {
 		body)
 }
 
+// TicketOffered tells someone without a Vera account that a friend sent
+// them a ticket. Signing up with this address is how they take it.
+func TicketOffered(to, senderName, eventName, when string) Message {
+	body := fmt.Sprintf("%s sent you a ticket for %s on %s. Get Vera and sign in with this email address to accept it. The offer stays open for 3 days.", senderName, eventName, when)
+	return render(to, senderName+" sent you a ticket for "+eventName,
+		layoutData{Heading: "you've got a ticket.", Body: body, Footnote: "You're getting this because someone sent a ticket to this address on Vera. If you don't want it, ignore this email and it goes back to them."},
+		body)
+}
+
 // WaitlistOpen tells someone on a waitlist that seats came back.
 func WaitlistOpen(to, eventName, when string) Message {
 	body := fmt.Sprintf("Seats for %s on %s are available again. They go to whoever buys first.", eventName, when)

@@ -65,11 +65,43 @@ WHERE o.id = sqlc.arg('id') AND o.buyer_id = sqlc.arg('buyer_id');
 SELECT k.id, k.code, k.status, k.attendee_name, k.used_at, k.unit_total_kobo, k.order_id, k.barcode_version,
     k.date_id, d.starts_at, d.ends_at, d.status AS date_status,
     e.id AS event_id, e.name AS event_name, e.image_url, e.address, e.city, e.timezone, e.latitude, e.longitude, e.door_opens_minutes,
-    v.name AS venue_name, t.name AS tier_name
+    e.status AS event_status, e.cancellation_reason, e.geofence_radius_m, e.organizer_id, o.full_name AS organizer_name,
+    v.name AS venue_name, t.name AS tier_name,
+    -- What the ticket screens show beside the barcode, in the same read:
+    -- its resale listing, a send that hasn't been answered, the order's
+    -- extras (on the order's first ticket only, so they're counted once) and
+    -- whether a pricier tier is on sale for its date.
+    jsonb_build_object(
+        'resale', (SELECT jsonb_build_object('listingId', rl.id, 'priceKobo', rl.price_kobo, 'listedAt', rl.created_at,
+                       'reserved', rl.reserved_bid_id IS NOT NULL AND rl.reserved_until > now(), 'reservedUntil', rl.reserved_until,
+                       'openBids', (SELECT count(*) FROM resale_bids b WHERE b.listing_id = rl.id AND b.status = 'open'),
+                       'highestBidKobo', (SELECT max(b.amount_kobo) FROM resale_bids b WHERE b.listing_id = rl.id AND b.status = 'open'))
+                   FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed'),
+        'pendingTransfer', (SELECT jsonb_build_object('id', tt.id, 'toName', COALESCE(tu.full_name, tt.to_email::text), 'toHandle', tu.handle,
+                                'toEmail', COALESCE(tt.to_email::text, ''), 'createdAt', tt.created_at, 'expiresAt', tt.expires_at)
+                            FROM ticket_transfers tt LEFT JOIN users tu ON tu.id = tt.to_user_id
+                            WHERE tt.ticket_id = k.id AND tt.status = 'pending'),
+        'addOns', CASE WHEN k.id = (SELECT f.id FROM tickets f WHERE f.order_id = k.order_id ORDER BY f.created_at, f.code LIMIT 1)
+                  THEN COALESCE((SELECT jsonb_agg(jsonb_build_object('addOnId', a.add_on_id, 'variantId', a.variant_id, 'name', ad.name,
+                           'variant', v2.name, 'quantity', a.quantity, 'redeemed', a.redeemed, 'redemption', ad.redemption,
+                           'location', ad.location, 'unitTotalKobo', a.unit_total_kobo) ORDER BY ad.sort_order, v2.sort_order)
+                       FROM order_add_ons a JOIN add_ons ad ON ad.id = a.add_on_id JOIN add_on_variants v2 ON v2.id = a.variant_id
+                       WHERE a.order_id = k.order_id), '[]'::jsonb)
+                  ELSE '[]'::jsonb END,
+        'canUpgrade', k.status = 'valid' AND d.status = 'scheduled' AND EXISTS (
+            SELECT 1 FROM ticket_tiers up
+            LEFT JOIN tier_sales ts ON ts.tier_id = up.id AND ts.occurrence_id = k.date_id
+            WHERE up.event_id = k.event_id AND up.id <> k.tier_id AND NOT up.presale
+              AND up.price_kobo > (SELECT cur.price_kobo FROM ticket_tiers cur WHERE cur.id = k.tier_id)
+              AND (up.available_from IS NULL OR up.available_from <= now())
+              AND (up.available_until IS NULL OR up.available_until > now())
+              AND COALESCE(ts.sold, 0) + COALESCE(ts.held, 0) < up.quantity)
+    )::jsonb AS extras
 FROM tickets k
 JOIN event_occurrences d ON d.id = k.date_id
 JOIN events e ON e.id = k.event_id
 JOIN ticket_tiers t ON t.id = k.tier_id
+JOIN users o ON o.id = e.organizer_id
 LEFT JOIN venues v ON v.id = e.venue_id
 WHERE k.holder_id = sqlc.arg('holder_id') AND k.status IN ('valid', 'used')
   AND CASE WHEN sqlc.arg('upcoming')::boolean THEN d.ends_at > sqlc.arg('door_closes_after')::timestamptz
@@ -84,11 +116,43 @@ LIMIT 300;
 SELECT k.id, k.code, k.status, k.attendee_name, k.used_at, k.unit_total_kobo, k.order_id, k.holder_id, k.barcode_version,
     k.date_id, d.starts_at, d.ends_at, d.status AS date_status,
     e.id AS event_id, e.name AS event_name, e.image_url, e.address, e.city, e.timezone, e.latitude, e.longitude, e.door_opens_minutes,
-    v.name AS venue_name, t.name AS tier_name
+    e.status AS event_status, e.cancellation_reason, e.geofence_radius_m, e.organizer_id, o.full_name AS organizer_name,
+    v.name AS venue_name, t.name AS tier_name,
+    -- What the ticket screens show beside the barcode, in the same read:
+    -- its resale listing, a send that hasn't been answered, the order's
+    -- extras (on the order's first ticket only, so they're counted once) and
+    -- whether a pricier tier is on sale for its date.
+    jsonb_build_object(
+        'resale', (SELECT jsonb_build_object('listingId', rl.id, 'priceKobo', rl.price_kobo, 'listedAt', rl.created_at,
+                       'reserved', rl.reserved_bid_id IS NOT NULL AND rl.reserved_until > now(), 'reservedUntil', rl.reserved_until,
+                       'openBids', (SELECT count(*) FROM resale_bids b WHERE b.listing_id = rl.id AND b.status = 'open'),
+                       'highestBidKobo', (SELECT max(b.amount_kobo) FROM resale_bids b WHERE b.listing_id = rl.id AND b.status = 'open'))
+                   FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed'),
+        'pendingTransfer', (SELECT jsonb_build_object('id', tt.id, 'toName', COALESCE(tu.full_name, tt.to_email::text), 'toHandle', tu.handle,
+                                'toEmail', COALESCE(tt.to_email::text, ''), 'createdAt', tt.created_at, 'expiresAt', tt.expires_at)
+                            FROM ticket_transfers tt LEFT JOIN users tu ON tu.id = tt.to_user_id
+                            WHERE tt.ticket_id = k.id AND tt.status = 'pending'),
+        'addOns', CASE WHEN k.id = (SELECT f.id FROM tickets f WHERE f.order_id = k.order_id ORDER BY f.created_at, f.code LIMIT 1)
+                  THEN COALESCE((SELECT jsonb_agg(jsonb_build_object('addOnId', a.add_on_id, 'variantId', a.variant_id, 'name', ad.name,
+                           'variant', v2.name, 'quantity', a.quantity, 'redeemed', a.redeemed, 'redemption', ad.redemption,
+                           'location', ad.location, 'unitTotalKobo', a.unit_total_kobo) ORDER BY ad.sort_order, v2.sort_order)
+                       FROM order_add_ons a JOIN add_ons ad ON ad.id = a.add_on_id JOIN add_on_variants v2 ON v2.id = a.variant_id
+                       WHERE a.order_id = k.order_id), '[]'::jsonb)
+                  ELSE '[]'::jsonb END,
+        'canUpgrade', k.status = 'valid' AND d.status = 'scheduled' AND EXISTS (
+            SELECT 1 FROM ticket_tiers up
+            LEFT JOIN tier_sales ts ON ts.tier_id = up.id AND ts.occurrence_id = k.date_id
+            WHERE up.event_id = k.event_id AND up.id <> k.tier_id AND NOT up.presale
+              AND up.price_kobo > (SELECT cur.price_kobo FROM ticket_tiers cur WHERE cur.id = k.tier_id)
+              AND (up.available_from IS NULL OR up.available_from <= now())
+              AND (up.available_until IS NULL OR up.available_until > now())
+              AND COALESCE(ts.sold, 0) + COALESCE(ts.held, 0) < up.quantity)
+    )::jsonb AS extras
 FROM tickets k
 JOIN event_occurrences d ON d.id = k.date_id
 JOIN events e ON e.id = k.event_id
 JOIN ticket_tiers t ON t.id = k.tier_id
+JOIN users o ON o.id = e.organizer_id
 LEFT JOIN venues v ON v.id = e.venue_id
 WHERE k.id = sqlc.arg('id') AND k.holder_id = sqlc.arg('holder_id');
 
@@ -526,12 +590,21 @@ RETURNING o.id, o.kind, o.quantity, o.unit_total_kobo, o.add_ons_kobo, o.total_k
 -- Only a valid ticket for a date still to come, never to yourself, a
 -- deleted account, or across a block. An offer that ran out is cleared
 -- first, so the ticket can be offered again.
+-- By email: an address with an account is that account; one with none
+-- gets an offer waiting on the address (by_email). An address whose
+-- account can't be sent to (you, blocked, deleted) isn't found, so an email
+-- can't get round a block.
 WITH recipient AS (
     SELECT u.id FROM users u
-    WHERE u.deleted_at IS NULL AND (u.id = sqlc.narg('to_user_id')::uuid OR u.handle = sqlc.narg('to_handle')::citext)
+    WHERE u.deleted_at IS NULL
+      AND (u.id = sqlc.narg('to_user_id')::uuid OR u.handle = sqlc.narg('to_handle')::citext OR u.email = sqlc.narg('to_email')::citext)
       AND u.id <> sqlc.arg('from_user_id')::uuid
       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = u.id AND b.blocked_id = sqlc.arg('from_user_id')::uuid)
                                               OR (b.blocker_id = sqlc.arg('from_user_id')::uuid AND b.blocked_id = u.id))
+), by_email AS (
+    SELECT sqlc.narg('to_email')::citext AS email
+    WHERE sqlc.narg('to_email')::citext IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = sqlc.narg('to_email')::citext)
 ), ticket AS (
     SELECT k.id, d.ends_at, k.event_id, d.id AS date_id FROM tickets k JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
     WHERE k.id = sqlc.arg('ticket_id')::uuid AND k.holder_id = sqlc.arg('from_user_id')::uuid AND k.status = 'valid' AND d.ends_at > now()
@@ -541,12 +614,18 @@ WITH recipient AS (
     UPDATE ticket_transfers SET status = 'cancelled', responded_at = now()
     WHERE ticket_id = sqlc.arg('ticket_id')::uuid AND status = 'pending' AND expires_at <= now()
 ), offered AS (
-    INSERT INTO ticket_transfers (ticket_id, from_user_id, to_user_id, expires_at)
-    SELECT t.id, sqlc.arg('from_user_id')::uuid, r.id, least(now() + interval '72 hours', t.ends_at)
-    FROM ticket t, recipient r
+    INSERT INTO ticket_transfers (ticket_id, from_user_id, to_user_id, to_email, expires_at)
+    SELECT t.id, sqlc.arg('from_user_id')::uuid, (SELECT id FROM recipient), (SELECT email FROM by_email),
+        least(now() + interval '72 hours', t.ends_at)
+    FROM ticket t
+    WHERE EXISTS (SELECT 1 FROM recipient) OR EXISTS (SELECT 1 FROM by_email)
     RETURNING id
 )
-SELECT EXISTS (SELECT 1 FROM ticket) AS ticket_ok, EXISTS (SELECT 1 FROM recipient) AS recipient_ok,
+SELECT EXISTS (SELECT 1 FROM ticket) AS ticket_ok,
+    (EXISTS (SELECT 1 FROM recipient) OR EXISTS (SELECT 1 FROM by_email))::boolean AS recipient_ok,
+    COALESCE((SELECT email::text FROM by_email), '')::text AS invite_email,
+    COALESCE((SELECT d.starts_at FROM ticket t JOIN event_occurrences d ON d.id = t.date_id), now())::timestamptz AS starts_at,
+    COALESCE((SELECT e.timezone FROM ticket t JOIN events e ON e.id = t.event_id), 'Africa/Lagos')::text AS timezone,
     COALESCE((SELECT id::text FROM offered), '')::text AS transfer_id,
     -- For telling the recipient: who sent it, for what.
     COALESCE((SELECT id::text FROM recipient), '')::text AS recipient_id,
@@ -559,40 +638,47 @@ SELECT EXISTS (SELECT 1 FROM ticket) AS ticket_ok, EXISTS (SELECT 1 FROM recipie
 -- a new code and barcode version (so the sender's copy stops working at the
 -- door), and the offer is marked accepted.
 WITH moved AS (
-    UPDATE tickets k SET holder_id = tr.to_user_id, barcode_version = k.barcode_version + 1, code = sqlc.arg('new_code')::text,
+    UPDATE tickets k SET holder_id = sqlc.arg('user_id')::uuid, barcode_version = k.barcode_version + 1, code = sqlc.arg('new_code')::text,
         attendee_name = ''
     FROM ticket_transfers tr, event_occurrences d
-    WHERE tr.id = sqlc.arg('transfer_id')::uuid AND tr.to_user_id = sqlc.arg('user_id')::uuid AND tr.status = 'pending'
+    WHERE tr.id = sqlc.arg('transfer_id')::uuid AND tr.status = 'pending'
+      -- Sent to them, or to the email they signed in with.
+      AND (tr.to_user_id = sqlc.arg('user_id')::uuid
+           OR (tr.to_user_id IS NULL AND tr.to_email = (SELECT u.email FROM users u WHERE u.id = sqlc.arg('user_id')::uuid)))
+      AND k.holder_id <> sqlc.arg('user_id')::uuid
       AND tr.expires_at > now() AND k.id = tr.ticket_id AND k.holder_id = tr.from_user_id AND k.status = 'valid'
       AND d.id = k.date_id AND d.status = 'scheduled' AND d.ends_at > now()
     RETURNING k.id
 )
-UPDATE ticket_transfers SET status = 'accepted', responded_at = now()
+UPDATE ticket_transfers SET status = 'accepted', responded_at = now(), to_user_id = sqlc.arg('user_id')::uuid, to_email = NULL
 WHERE id = sqlc.arg('transfer_id')::uuid AND EXISTS (SELECT 1 FROM moved)
 RETURNING ticket_id;
 
 -- name: RespondToTransfer :execrows
 -- Declining (by the recipient) or cancelling (by the sender) an open offer.
-UPDATE ticket_transfers SET status = sqlc.arg('status')::text, responded_at = now()
-WHERE id = sqlc.arg('transfer_id') AND status = 'pending'
-  AND ((sqlc.arg('status')::text = 'declined' AND to_user_id = sqlc.arg('user_id')::uuid)
-    OR (sqlc.arg('status')::text = 'cancelled' AND from_user_id = sqlc.arg('user_id')::uuid));
+UPDATE ticket_transfers tr SET status = sqlc.arg('status')::text, responded_at = now()
+WHERE tr.id = sqlc.arg('transfer_id') AND tr.status = 'pending'
+  AND ((sqlc.arg('status')::text = 'declined'
+        AND (tr.to_user_id = sqlc.arg('user_id')::uuid
+             OR (tr.to_user_id IS NULL AND tr.to_email = (SELECT u.email FROM users u WHERE u.id = sqlc.arg('user_id')::uuid))))
+    OR (sqlc.arg('status')::text = 'cancelled' AND tr.from_user_id = sqlc.arg('user_id')::uuid));
 
 -- name: Transfers :many
 -- Open offers to and from someone.
-SELECT tr.id, tr.ticket_id, tr.created_at, tr.expires_at, (tr.to_user_id = sqlc.arg('user_id')::uuid) AS incoming,
+SELECT tr.id, tr.ticket_id, tr.created_at, tr.expires_at, (tr.from_user_id <> sqlc.arg('user_id')::uuid)::boolean AS incoming,
     f.full_name AS from_name, f.handle AS from_handle, f.avatar_url AS from_avatar,
-    r.full_name AS to_name, r.handle AS to_handle,
+    COALESCE(r.full_name, tr.to_email::text)::text AS to_name, r.handle AS to_handle, COALESCE(tr.to_email::text, '')::text AS to_email,
     e.id AS event_id, e.name AS event_name, e.image_url, d.id AS date_id, d.starts_at, d.ends_at, t.name AS tier_name
 FROM ticket_transfers tr
 JOIN users f ON f.id = tr.from_user_id
-JOIN users r ON r.id = tr.to_user_id
+LEFT JOIN users r ON r.id = tr.to_user_id
 JOIN tickets k ON k.id = tr.ticket_id
 JOIN events e ON e.id = k.event_id
 JOIN event_occurrences d ON d.id = k.date_id
 JOIN ticket_tiers t ON t.id = k.tier_id
 WHERE tr.status = 'pending' AND tr.expires_at > now()
-  AND (tr.to_user_id = sqlc.arg('user_id')::uuid OR tr.from_user_id = sqlc.arg('user_id')::uuid)
+  AND (tr.to_user_id = sqlc.arg('user_id')::uuid OR tr.from_user_id = sqlc.arg('user_id')::uuid
+       OR (tr.to_user_id IS NULL AND tr.to_email = (SELECT u.email FROM users u WHERE u.id = sqlc.arg('user_id')::uuid)))
 ORDER BY tr.created_at DESC
 LIMIT 100;
 
@@ -1067,3 +1153,61 @@ WHERE k.event_id = sqlc.arg('event_id')::uuid AND k.status IN ('valid', 'used')
   AND (sqlc.narg('date_id')::uuid IS NULL OR k.date_id = sqlc.narg('date_id')::uuid)
 ORDER BY d.starts_at, t.sort_order, u.full_name, k.code
 LIMIT 50000;
+
+-- name: MyOrders :many
+-- The buyer's payments, newest first, for their payment history. Pending
+-- ones that never went anywhere are left out once they expire.
+SELECT o.id, o.status, o.kind, o.quantity, o.total_kobo, o.currency, o.payment_reference, o.paid_at, o.created_at,
+    o.event_id, o.date_id, e.name AS event_name, e.image_url AS event_image_url, t.name AS tier_name, d.starts_at
+FROM orders o
+JOIN events e ON e.id = o.event_id
+JOIN ticket_tiers t ON t.id = o.tier_id
+JOIN event_occurrences d ON d.id = o.date_id
+WHERE o.buyer_id = sqlc.arg('buyer_id')
+  AND NOT (o.status = 'expired' AND o.payment_reference IS NULL)
+  AND (sqlc.narg('before_at')::timestamptz IS NULL
+       OR (o.created_at, o.id) < (sqlc.narg('before_at')::timestamptz, sqlc.narg('before_id')::uuid))
+ORDER BY o.created_at DESC, o.id DESC
+LIMIT sqlc.arg('row_limit');
+
+-- name: ResendReceipt :one
+-- Puts a paid order back in the receipt queue, at most once every few
+-- minutes. Returns when it was last sent, so a too-soon ask can say so.
+WITH target AS (
+    SELECT r.id, r.status, r.receipt_sent_at FROM orders r WHERE r.id = sqlc.arg('order_id')::uuid AND r.buyer_id = sqlc.arg('buyer_id')::uuid
+), queued AS (
+    UPDATE orders o SET receipt_sent_at = NULL
+    FROM target
+    WHERE o.id = target.id AND target.status = 'paid'
+      AND target.receipt_sent_at IS NOT NULL AND target.receipt_sent_at < now() - interval '5 minutes'
+    RETURNING o.id
+)
+SELECT target.status, target.receipt_sent_at, EXISTS (SELECT 1 FROM queued) AS queued FROM target;
+
+-- name: RedeemAddOn :one
+-- Hands over extras at a desk (or the door), by the organizer or door
+-- staff: one variant of one order, up to what's still to collect. Only for
+-- a paid order whose ticket isn't cancelled, on a date that's on.
+UPDATE order_add_ons oa SET redeemed = LEAST(oa.quantity, oa.redeemed + sqlc.arg('quantity')::smallint),
+    last_redeemed_at = now(), last_redeemed_by = sqlc.arg('staff_id')::uuid
+FROM orders o, events e, event_occurrences d, add_ons a, add_on_variants v
+WHERE oa.order_id = sqlc.arg('order_id')::uuid AND oa.variant_id = sqlc.arg('variant_id')::uuid
+  AND oa.redeemed < oa.quantity
+  AND o.id = oa.order_id AND o.status = 'paid' AND o.event_id = sqlc.arg('event_id')::uuid
+  AND d.id = o.date_id AND d.status = 'scheduled'
+  AND e.id = o.event_id
+  AND (e.organizer_id = sqlc.arg('staff_id')::uuid
+       OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('staff_id')::uuid))
+  AND a.id = oa.add_on_id AND v.id = oa.variant_id
+RETURNING oa.order_id, oa.variant_id, oa.add_on_id, a.name, v.name AS variant, a.redemption, a.location, oa.quantity, oa.redeemed;
+
+-- name: ExplainRedeem :one
+-- Why a hand-over didn't happen. Only run when it didn't.
+SELECT oa.quantity, oa.redeemed, o.status AS order_status, d.status AS date_status,
+    (e.organizer_id = sqlc.arg('staff_id')::uuid
+     OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('staff_id')::uuid)) AS allowed
+FROM order_add_ons oa
+JOIN orders o ON o.id = oa.order_id AND o.event_id = sqlc.arg('event_id')::uuid
+JOIN events e ON e.id = o.event_id
+JOIN event_occurrences d ON d.id = o.date_id
+WHERE oa.order_id = sqlc.arg('order_id')::uuid AND oa.variant_id = sqlc.arg('variant_id')::uuid;

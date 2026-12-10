@@ -123,9 +123,17 @@ WHERE k.id = $2::uuid AND k.date_id = $3::uuid
   AND (e.organizer_id = $1::uuid
        OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = $1::uuid))
   AND t.id = k.tier_id AND h.id = k.holder_id
+  -- At the venue: unless staff override, a recent location from the
+  -- holder's phone that's outside the event's radius (allowing for its
+  -- accuracy) keeps them out. No recent location: no check.
+  AND ($6::boolean OR NOT EXISTS (
+      SELECT 1 FROM ticket_locations tl
+      WHERE tl.ticket_id = k.id AND tl.reported_at > now() - interval '30 minutes'
+        AND ST_Distance(tl.location, e.location) > e.geofence_radius_m + LEAST(tl.accuracy_m, 200)))
 RETURNING k.id, k.code, k.order_id, t.name AS tier_name,
     COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, h.avatar_url,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('name', a.name, 'variant', v.name, 'quantity', oa.quantity, 'location', a.location))
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('orderId', oa.order_id, 'variantId', oa.variant_id, 'name', a.name, 'variant', v.name,
+        'quantity', oa.quantity, 'redeemed', oa.redeemed, 'location', a.location))
         FROM order_add_ons oa JOIN add_ons a ON a.id = oa.add_on_id JOIN add_on_variants v ON v.id = oa.variant_id
         WHERE oa.order_id = k.order_id AND a.redemption = 'door'), '[]')::jsonb AS door_add_ons
 `
@@ -136,6 +144,7 @@ type CheckInParams struct {
 	DateID   string
 	Version  int32
 	Late     time.Duration
+	Override bool
 }
 
 type CheckInRow struct {
@@ -158,6 +167,7 @@ func (q *Queries) CheckIn(ctx context.Context, arg CheckInParams) (CheckInRow, e
 		arg.DateID,
 		arg.Version,
 		arg.Late,
+		arg.Override,
 	)
 	var i CheckInRow
 	err := row.Scan(
@@ -182,18 +192,27 @@ WHERE k.code = $2::text AND k.date_id = $3::uuid AND k.status = 'valid'
   AND (e.organizer_id = $1::uuid
        OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = $1::uuid))
   AND t.id = k.tier_id AND h.id = k.holder_id
+  -- At the venue: unless staff override, a recent location from the
+  -- holder's phone that's outside the event's radius (allowing for its
+  -- accuracy) keeps them out. No recent location: no check.
+  AND ($5::boolean OR NOT EXISTS (
+      SELECT 1 FROM ticket_locations tl
+      WHERE tl.ticket_id = k.id AND tl.reported_at > now() - interval '30 minutes'
+        AND ST_Distance(tl.location, e.location) > e.geofence_radius_m + LEAST(tl.accuracy_m, 200)))
 RETURNING k.id, k.code, k.order_id, t.name AS tier_name,
     COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, h.avatar_url,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('name', a.name, 'variant', v.name, 'quantity', oa.quantity, 'location', a.location))
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('orderId', oa.order_id, 'variantId', oa.variant_id, 'name', a.name, 'variant', v.name,
+        'quantity', oa.quantity, 'redeemed', oa.redeemed, 'location', a.location))
         FROM order_add_ons oa JOIN add_ons a ON a.id = oa.add_on_id JOIN add_on_variants v ON v.id = oa.variant_id
         WHERE oa.order_id = k.order_id AND a.redemption = 'door'), '[]')::jsonb AS door_add_ons
 `
 
 type CheckInByCodeParams struct {
-	StaffID string
-	Code    string
-	DateID  string
-	Late    time.Duration
+	StaffID  string
+	Code     string
+	DateID   string
+	Late     time.Duration
+	Override bool
 }
 
 type CheckInByCodeRow struct {
@@ -213,6 +232,7 @@ func (q *Queries) CheckInByCode(ctx context.Context, arg CheckInByCodeParams) (C
 		arg.Code,
 		arg.DateID,
 		arg.Late,
+		arg.Override,
 	)
 	var i CheckInByCodeRow
 	err := row.Scan(
@@ -348,7 +368,11 @@ const explainScan = `-- name: ExplainScan :one
 SELECT k.id, k.status, k.date_id, k.barcode_version, k.used_at, d.status AS date_status, d.starts_at, d.ends_at, e.door_opens_minutes,
     COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, u.full_name AS used_by_name,
     (e.organizer_id = $1::uuid
-     OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = $1::uuid)) AS allowed
+     OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = $1::uuid)) AS allowed,
+    e.geofence_radius_m,
+    -- How far the holder's phone last was from the venue, if it said recently (-1: it didn't).
+    COALESCE((SELECT round(ST_Distance(tl.location, e.location))::integer - LEAST(tl.accuracy_m, 200) FROM ticket_locations tl
+              WHERE tl.ticket_id = k.id AND tl.reported_at > now() - interval '30 minutes'), -1)::integer AS distance_m
 FROM tickets k
 JOIN event_occurrences d ON d.id = k.date_id
 JOIN events e ON e.id = k.event_id
@@ -376,6 +400,8 @@ type ExplainScanRow struct {
 	Name             string
 	UsedByName       *string
 	Allowed          *bool
+	GeofenceRadiusM  int32
+	DistanceM        int32
 }
 
 // Why a scan didn't check a ticket in. Only run when it didn't.
@@ -395,6 +421,8 @@ func (q *Queries) ExplainScan(ctx context.Context, arg ExplainScanParams) (Expla
 		&i.Name,
 		&i.UsedByName,
 		&i.Allowed,
+		&i.GeofenceRadiusM,
+		&i.DistanceM,
 	)
 	return i, err
 }
@@ -469,6 +497,45 @@ func (q *Queries) RegisterDevice(ctx context.Context, arg RegisterDeviceParams) 
 	var i RegisterDeviceRow
 	err := row.Scan(&i.ID, &i.Name, &i.CreatedAt)
 	return i, err
+}
+
+const reportTicketLocation = `-- name: ReportTicketLocation :execrows
+INSERT INTO ticket_locations (ticket_id, latitude, longitude, accuracy_m)
+SELECT k.id, $1::float8, $2::float8, $3::integer
+FROM tickets k
+JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
+JOIN events e ON e.id = k.event_id
+WHERE k.id = $4::uuid AND k.holder_id = $5::uuid AND k.status = 'valid'
+  AND now() >= d.starts_at - make_interval(mins => e.door_opens_minutes) - interval '2 hours'
+  AND now() <= d.ends_at + $6::interval
+ON CONFLICT (ticket_id) DO UPDATE SET latitude = excluded.latitude, longitude = excluded.longitude,
+    accuracy_m = excluded.accuracy_m, reported_at = now()
+`
+
+type ReportTicketLocationParams struct {
+	Latitude  float64
+	Longitude float64
+	AccuracyM int32
+	TicketID  string
+	HolderID  string
+	Late      time.Duration
+}
+
+// The holder's phone says where it is. Only for the holder's own valid
+// ticket, from when its door opens until it closes.
+func (q *Queries) ReportTicketLocation(ctx context.Context, arg ReportTicketLocationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reportTicketLocation,
+		arg.Latitude,
+		arg.Longitude,
+		arg.AccuracyM,
+		arg.TicketID,
+		arg.HolderID,
+		arg.Late,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const revokeDevice = `-- name: RevokeDevice :execrows

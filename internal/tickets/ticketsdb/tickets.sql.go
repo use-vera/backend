@@ -70,30 +70,34 @@ func (q *Queries) AcceptBid(ctx context.Context, arg AcceptBidParams) (AcceptBid
 
 const acceptTransfer = `-- name: AcceptTransfer :one
 WITH moved AS (
-    UPDATE tickets k SET holder_id = tr.to_user_id, barcode_version = k.barcode_version + 1, code = $2::text,
+    UPDATE tickets k SET holder_id = $1::uuid, barcode_version = k.barcode_version + 1, code = $3::text,
         attendee_name = ''
     FROM ticket_transfers tr, event_occurrences d
-    WHERE tr.id = $1::uuid AND tr.to_user_id = $3::uuid AND tr.status = 'pending'
+    WHERE tr.id = $2::uuid AND tr.status = 'pending'
+      -- Sent to them, or to the email they signed in with.
+      AND (tr.to_user_id = $1::uuid
+           OR (tr.to_user_id IS NULL AND tr.to_email = (SELECT u.email FROM users u WHERE u.id = $1::uuid)))
+      AND k.holder_id <> $1::uuid
       AND tr.expires_at > now() AND k.id = tr.ticket_id AND k.holder_id = tr.from_user_id AND k.status = 'valid'
       AND d.id = k.date_id AND d.status = 'scheduled' AND d.ends_at > now()
     RETURNING k.id
 )
-UPDATE ticket_transfers SET status = 'accepted', responded_at = now()
-WHERE id = $1::uuid AND EXISTS (SELECT 1 FROM moved)
+UPDATE ticket_transfers SET status = 'accepted', responded_at = now(), to_user_id = $1::uuid, to_email = NULL
+WHERE id = $2::uuid AND EXISTS (SELECT 1 FROM moved)
 RETURNING ticket_id
 `
 
 type AcceptTransferParams struct {
+	UserID     string
 	TransferID string
 	NewCode    string
-	UserID     string
 }
 
 // Taking an offered ticket. In one statement the ticket changes hands, gets
 // a new code and barcode version (so the sender's copy stops working at the
 // door), and the offer is marked accepted.
 func (q *Queries) AcceptTransfer(ctx context.Context, arg AcceptTransferParams) (string, error) {
-	row := q.db.QueryRow(ctx, acceptTransfer, arg.TransferID, arg.NewCode, arg.UserID)
+	row := q.db.QueryRow(ctx, acceptTransfer, arg.UserID, arg.TransferID, arg.NewCode)
 	var ticket_id string
 	err := row.Scan(&ticket_id)
 	return ticket_id, err
@@ -1101,6 +1105,51 @@ func (q *Queries) ExpireOrders(ctx context.Context) (int32, error) {
 	return column_1, err
 }
 
+const explainRedeem = `-- name: ExplainRedeem :one
+SELECT oa.quantity, oa.redeemed, o.status AS order_status, d.status AS date_status,
+    (e.organizer_id = $1::uuid
+     OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = $1::uuid)) AS allowed
+FROM order_add_ons oa
+JOIN orders o ON o.id = oa.order_id AND o.event_id = $2::uuid
+JOIN events e ON e.id = o.event_id
+JOIN event_occurrences d ON d.id = o.date_id
+WHERE oa.order_id = $3::uuid AND oa.variant_id = $4::uuid
+`
+
+type ExplainRedeemParams struct {
+	StaffID   string
+	EventID   string
+	OrderID   string
+	VariantID string
+}
+
+type ExplainRedeemRow struct {
+	Quantity    int16
+	Redeemed    int16
+	OrderStatus string
+	DateStatus  string
+	Allowed     *bool
+}
+
+// Why a hand-over didn't happen. Only run when it didn't.
+func (q *Queries) ExplainRedeem(ctx context.Context, arg ExplainRedeemParams) (ExplainRedeemRow, error) {
+	row := q.db.QueryRow(ctx, explainRedeem,
+		arg.StaffID,
+		arg.EventID,
+		arg.OrderID,
+		arg.VariantID,
+	)
+	var i ExplainRedeemRow
+	err := row.Scan(
+		&i.Quantity,
+		&i.Redeemed,
+		&i.OrderStatus,
+		&i.DateStatus,
+		&i.Allowed,
+	)
+	return i, err
+}
+
 const getOrder = `-- name: GetOrder :one
 SELECT o.id, o.status, o.kind, o.upgrade_ticket_id, o.quantity, o.unit_base_kobo, o.unit_fee_kobo, o.unit_discount_kobo,
     o.unit_total_kobo, o.add_ons_kobo, o.total_kobo, o.currency,
@@ -1199,11 +1248,43 @@ const getTicket = `-- name: GetTicket :one
 SELECT k.id, k.code, k.status, k.attendee_name, k.used_at, k.unit_total_kobo, k.order_id, k.holder_id, k.barcode_version,
     k.date_id, d.starts_at, d.ends_at, d.status AS date_status,
     e.id AS event_id, e.name AS event_name, e.image_url, e.address, e.city, e.timezone, e.latitude, e.longitude, e.door_opens_minutes,
-    v.name AS venue_name, t.name AS tier_name
+    e.status AS event_status, e.cancellation_reason, e.geofence_radius_m, e.organizer_id, o.full_name AS organizer_name,
+    v.name AS venue_name, t.name AS tier_name,
+    -- What the ticket screens show beside the barcode, in the same read:
+    -- its resale listing, a send that hasn't been answered, the order's
+    -- extras (on the order's first ticket only, so they're counted once) and
+    -- whether a pricier tier is on sale for its date.
+    jsonb_build_object(
+        'resale', (SELECT jsonb_build_object('listingId', rl.id, 'priceKobo', rl.price_kobo, 'listedAt', rl.created_at,
+                       'reserved', rl.reserved_bid_id IS NOT NULL AND rl.reserved_until > now(), 'reservedUntil', rl.reserved_until,
+                       'openBids', (SELECT count(*) FROM resale_bids b WHERE b.listing_id = rl.id AND b.status = 'open'),
+                       'highestBidKobo', (SELECT max(b.amount_kobo) FROM resale_bids b WHERE b.listing_id = rl.id AND b.status = 'open'))
+                   FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed'),
+        'pendingTransfer', (SELECT jsonb_build_object('id', tt.id, 'toName', COALESCE(tu.full_name, tt.to_email::text), 'toHandle', tu.handle,
+                                'toEmail', COALESCE(tt.to_email::text, ''), 'createdAt', tt.created_at, 'expiresAt', tt.expires_at)
+                            FROM ticket_transfers tt LEFT JOIN users tu ON tu.id = tt.to_user_id
+                            WHERE tt.ticket_id = k.id AND tt.status = 'pending'),
+        'addOns', CASE WHEN k.id = (SELECT f.id FROM tickets f WHERE f.order_id = k.order_id ORDER BY f.created_at, f.code LIMIT 1)
+                  THEN COALESCE((SELECT jsonb_agg(jsonb_build_object('addOnId', a.add_on_id, 'variantId', a.variant_id, 'name', ad.name,
+                           'variant', v2.name, 'quantity', a.quantity, 'redeemed', a.redeemed, 'redemption', ad.redemption,
+                           'location', ad.location, 'unitTotalKobo', a.unit_total_kobo) ORDER BY ad.sort_order, v2.sort_order)
+                       FROM order_add_ons a JOIN add_ons ad ON ad.id = a.add_on_id JOIN add_on_variants v2 ON v2.id = a.variant_id
+                       WHERE a.order_id = k.order_id), '[]'::jsonb)
+                  ELSE '[]'::jsonb END,
+        'canUpgrade', k.status = 'valid' AND d.status = 'scheduled' AND EXISTS (
+            SELECT 1 FROM ticket_tiers up
+            LEFT JOIN tier_sales ts ON ts.tier_id = up.id AND ts.occurrence_id = k.date_id
+            WHERE up.event_id = k.event_id AND up.id <> k.tier_id AND NOT up.presale
+              AND up.price_kobo > (SELECT cur.price_kobo FROM ticket_tiers cur WHERE cur.id = k.tier_id)
+              AND (up.available_from IS NULL OR up.available_from <= now())
+              AND (up.available_until IS NULL OR up.available_until > now())
+              AND COALESCE(ts.sold, 0) + COALESCE(ts.held, 0) < up.quantity)
+    )::jsonb AS extras
 FROM tickets k
 JOIN event_occurrences d ON d.id = k.date_id
 JOIN events e ON e.id = k.event_id
 JOIN ticket_tiers t ON t.id = k.tier_id
+JOIN users o ON o.id = e.organizer_id
 LEFT JOIN venues v ON v.id = e.venue_id
 WHERE k.id = $1 AND k.holder_id = $2
 `
@@ -1214,30 +1295,36 @@ type GetTicketParams struct {
 }
 
 type GetTicketRow struct {
-	ID               string
-	Code             string
-	Status           string
-	AttendeeName     string
-	UsedAt           *time.Time
-	UnitTotalKobo    int64
-	OrderID          string
-	HolderID         string
-	BarcodeVersion   int32
-	DateID           string
-	StartsAt         time.Time
-	EndsAt           time.Time
-	DateStatus       string
-	EventID          string
-	EventName        string
-	ImageUrl         string
-	Address          string
-	City             string
-	Timezone         string
-	Latitude         float64
-	Longitude        float64
-	DoorOpensMinutes int32
-	VenueName        *string
-	TierName         string
+	ID                 string
+	Code               string
+	Status             string
+	AttendeeName       string
+	UsedAt             *time.Time
+	UnitTotalKobo      int64
+	OrderID            string
+	HolderID           string
+	BarcodeVersion     int32
+	DateID             string
+	StartsAt           time.Time
+	EndsAt             time.Time
+	DateStatus         string
+	EventID            string
+	EventName          string
+	ImageUrl           string
+	Address            string
+	City               string
+	Timezone           string
+	Latitude           float64
+	Longitude          float64
+	DoorOpensMinutes   int32
+	EventStatus        string
+	CancellationReason string
+	GeofenceRadiusM    int32
+	OrganizerID        string
+	OrganizerName      string
+	VenueName          *string
+	TierName           string
+	Extras             []byte
 }
 
 func (q *Queries) GetTicket(ctx context.Context, arg GetTicketParams) (GetTicketRow, error) {
@@ -1266,8 +1353,14 @@ func (q *Queries) GetTicket(ctx context.Context, arg GetTicketParams) (GetTicket
 		&i.Latitude,
 		&i.Longitude,
 		&i.DoorOpensMinutes,
+		&i.EventStatus,
+		&i.CancellationReason,
+		&i.GeofenceRadiusM,
+		&i.OrganizerID,
+		&i.OrganizerName,
 		&i.VenueName,
 		&i.TierName,
+		&i.Extras,
 	)
 	return i, err
 }
@@ -1508,15 +1601,130 @@ func (q *Queries) MarkRefundDue(ctx context.Context, arg MarkRefundDueParams) er
 	return err
 }
 
+const myOrders = `-- name: MyOrders :many
+SELECT o.id, o.status, o.kind, o.quantity, o.total_kobo, o.currency, o.payment_reference, o.paid_at, o.created_at,
+    o.event_id, o.date_id, e.name AS event_name, e.image_url AS event_image_url, t.name AS tier_name, d.starts_at
+FROM orders o
+JOIN events e ON e.id = o.event_id
+JOIN ticket_tiers t ON t.id = o.tier_id
+JOIN event_occurrences d ON d.id = o.date_id
+WHERE o.buyer_id = $1
+  AND NOT (o.status = 'expired' AND o.payment_reference IS NULL)
+  AND ($2::timestamptz IS NULL
+       OR (o.created_at, o.id) < ($2::timestamptz, $3::uuid))
+ORDER BY o.created_at DESC, o.id DESC
+LIMIT $4
+`
+
+type MyOrdersParams struct {
+	BuyerID  string
+	BeforeAt *time.Time
+	BeforeID *string
+	RowLimit int32
+}
+
+type MyOrdersRow struct {
+	ID               string
+	Status           string
+	Kind             string
+	Quantity         int16
+	TotalKobo        int64
+	Currency         string
+	PaymentReference *string
+	PaidAt           *time.Time
+	CreatedAt        time.Time
+	EventID          string
+	DateID           string
+	EventName        string
+	EventImageUrl    string
+	TierName         string
+	StartsAt         time.Time
+}
+
+// The buyer's payments, newest first, for their payment history. Pending
+// ones that never went anywhere are left out once they expire.
+func (q *Queries) MyOrders(ctx context.Context, arg MyOrdersParams) ([]MyOrdersRow, error) {
+	rows, err := q.db.Query(ctx, myOrders,
+		arg.BuyerID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MyOrdersRow
+	for rows.Next() {
+		var i MyOrdersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Status,
+			&i.Kind,
+			&i.Quantity,
+			&i.TotalKobo,
+			&i.Currency,
+			&i.PaymentReference,
+			&i.PaidAt,
+			&i.CreatedAt,
+			&i.EventID,
+			&i.DateID,
+			&i.EventName,
+			&i.EventImageUrl,
+			&i.TierName,
+			&i.StartsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const myTickets = `-- name: MyTickets :many
 SELECT k.id, k.code, k.status, k.attendee_name, k.used_at, k.unit_total_kobo, k.order_id, k.barcode_version,
     k.date_id, d.starts_at, d.ends_at, d.status AS date_status,
     e.id AS event_id, e.name AS event_name, e.image_url, e.address, e.city, e.timezone, e.latitude, e.longitude, e.door_opens_minutes,
-    v.name AS venue_name, t.name AS tier_name
+    e.status AS event_status, e.cancellation_reason, e.geofence_radius_m, e.organizer_id, o.full_name AS organizer_name,
+    v.name AS venue_name, t.name AS tier_name,
+    -- What the ticket screens show beside the barcode, in the same read:
+    -- its resale listing, a send that hasn't been answered, the order's
+    -- extras (on the order's first ticket only, so they're counted once) and
+    -- whether a pricier tier is on sale for its date.
+    jsonb_build_object(
+        'resale', (SELECT jsonb_build_object('listingId', rl.id, 'priceKobo', rl.price_kobo, 'listedAt', rl.created_at,
+                       'reserved', rl.reserved_bid_id IS NOT NULL AND rl.reserved_until > now(), 'reservedUntil', rl.reserved_until,
+                       'openBids', (SELECT count(*) FROM resale_bids b WHERE b.listing_id = rl.id AND b.status = 'open'),
+                       'highestBidKobo', (SELECT max(b.amount_kobo) FROM resale_bids b WHERE b.listing_id = rl.id AND b.status = 'open'))
+                   FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed'),
+        'pendingTransfer', (SELECT jsonb_build_object('id', tt.id, 'toName', COALESCE(tu.full_name, tt.to_email::text), 'toHandle', tu.handle,
+                                'toEmail', COALESCE(tt.to_email::text, ''), 'createdAt', tt.created_at, 'expiresAt', tt.expires_at)
+                            FROM ticket_transfers tt LEFT JOIN users tu ON tu.id = tt.to_user_id
+                            WHERE tt.ticket_id = k.id AND tt.status = 'pending'),
+        'addOns', CASE WHEN k.id = (SELECT f.id FROM tickets f WHERE f.order_id = k.order_id ORDER BY f.created_at, f.code LIMIT 1)
+                  THEN COALESCE((SELECT jsonb_agg(jsonb_build_object('addOnId', a.add_on_id, 'variantId', a.variant_id, 'name', ad.name,
+                           'variant', v2.name, 'quantity', a.quantity, 'redeemed', a.redeemed, 'redemption', ad.redemption,
+                           'location', ad.location, 'unitTotalKobo', a.unit_total_kobo) ORDER BY ad.sort_order, v2.sort_order)
+                       FROM order_add_ons a JOIN add_ons ad ON ad.id = a.add_on_id JOIN add_on_variants v2 ON v2.id = a.variant_id
+                       WHERE a.order_id = k.order_id), '[]'::jsonb)
+                  ELSE '[]'::jsonb END,
+        'canUpgrade', k.status = 'valid' AND d.status = 'scheduled' AND EXISTS (
+            SELECT 1 FROM ticket_tiers up
+            LEFT JOIN tier_sales ts ON ts.tier_id = up.id AND ts.occurrence_id = k.date_id
+            WHERE up.event_id = k.event_id AND up.id <> k.tier_id AND NOT up.presale
+              AND up.price_kobo > (SELECT cur.price_kobo FROM ticket_tiers cur WHERE cur.id = k.tier_id)
+              AND (up.available_from IS NULL OR up.available_from <= now())
+              AND (up.available_until IS NULL OR up.available_until > now())
+              AND COALESCE(ts.sold, 0) + COALESCE(ts.held, 0) < up.quantity)
+    )::jsonb AS extras
 FROM tickets k
 JOIN event_occurrences d ON d.id = k.date_id
 JOIN events e ON e.id = k.event_id
 JOIN ticket_tiers t ON t.id = k.tier_id
+JOIN users o ON o.id = e.organizer_id
 LEFT JOIN venues v ON v.id = e.venue_id
 WHERE k.holder_id = $1 AND k.status IN ('valid', 'used')
   AND CASE WHEN $2::boolean THEN d.ends_at > $3::timestamptz
@@ -1535,29 +1743,35 @@ type MyTicketsParams struct {
 }
 
 type MyTicketsRow struct {
-	ID               string
-	Code             string
-	Status           string
-	AttendeeName     string
-	UsedAt           *time.Time
-	UnitTotalKobo    int64
-	OrderID          string
-	BarcodeVersion   int32
-	DateID           string
-	StartsAt         time.Time
-	EndsAt           time.Time
-	DateStatus       string
-	EventID          string
-	EventName        string
-	ImageUrl         string
-	Address          string
-	City             string
-	Timezone         string
-	Latitude         float64
-	Longitude        float64
-	DoorOpensMinutes int32
-	VenueName        *string
-	TierName         string
+	ID                 string
+	Code               string
+	Status             string
+	AttendeeName       string
+	UsedAt             *time.Time
+	UnitTotalKobo      int64
+	OrderID            string
+	BarcodeVersion     int32
+	DateID             string
+	StartsAt           time.Time
+	EndsAt             time.Time
+	DateStatus         string
+	EventID            string
+	EventName          string
+	ImageUrl           string
+	Address            string
+	City               string
+	Timezone           string
+	Latitude           float64
+	Longitude          float64
+	DoorOpensMinutes   int32
+	EventStatus        string
+	CancellationReason string
+	GeofenceRadiusM    int32
+	OrganizerID        string
+	OrganizerName      string
+	VenueName          *string
+	TierName           string
+	Extras             []byte
 }
 
 // The wallet, in one read. Upcoming are tickets whose door is still open;
@@ -1593,8 +1807,14 @@ func (q *Queries) MyTickets(ctx context.Context, arg MyTicketsParams) ([]MyTicke
 			&i.Latitude,
 			&i.Longitude,
 			&i.DoorOpensMinutes,
+			&i.EventStatus,
+			&i.CancellationReason,
+			&i.GeofenceRadiusM,
+			&i.OrganizerID,
+			&i.OrganizerName,
 			&i.VenueName,
 			&i.TierName,
+			&i.Extras,
 		); err != nil {
 			return nil, err
 		}
@@ -2099,6 +2319,67 @@ func (q *Queries) RecordPaymentEvent(ctx context.Context, arg RecordPaymentEvent
 	return err
 }
 
+const redeemAddOn = `-- name: RedeemAddOn :one
+UPDATE order_add_ons oa SET redeemed = LEAST(oa.quantity, oa.redeemed + $1::smallint),
+    last_redeemed_at = now(), last_redeemed_by = $2::uuid
+FROM orders o, events e, event_occurrences d, add_ons a, add_on_variants v
+WHERE oa.order_id = $3::uuid AND oa.variant_id = $4::uuid
+  AND oa.redeemed < oa.quantity
+  AND o.id = oa.order_id AND o.status = 'paid' AND o.event_id = $5::uuid
+  AND d.id = o.date_id AND d.status = 'scheduled'
+  AND e.id = o.event_id
+  AND (e.organizer_id = $2::uuid
+       OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = $2::uuid))
+  AND a.id = oa.add_on_id AND v.id = oa.variant_id
+RETURNING oa.order_id, oa.variant_id, oa.add_on_id, a.name, v.name AS variant, a.redemption, a.location, oa.quantity, oa.redeemed
+`
+
+type RedeemAddOnParams struct {
+	Quantity  int16
+	StaffID   string
+	OrderID   string
+	VariantID string
+	EventID   string
+}
+
+type RedeemAddOnRow struct {
+	OrderID    string
+	VariantID  string
+	AddOnID    string
+	Name       string
+	Variant    string
+	Redemption string
+	Location   string
+	Quantity   int16
+	Redeemed   int16
+}
+
+// Hands over extras at a desk (or the door), by the organizer or door
+// staff: one variant of one order, up to what's still to collect. Only for
+// a paid order whose ticket isn't cancelled, on a date that's on.
+func (q *Queries) RedeemAddOn(ctx context.Context, arg RedeemAddOnParams) (RedeemAddOnRow, error) {
+	row := q.db.QueryRow(ctx, redeemAddOn,
+		arg.Quantity,
+		arg.StaffID,
+		arg.OrderID,
+		arg.VariantID,
+		arg.EventID,
+	)
+	var i RedeemAddOnRow
+	err := row.Scan(
+		&i.OrderID,
+		&i.VariantID,
+		&i.AddOnID,
+		&i.Name,
+		&i.Variant,
+		&i.Redemption,
+		&i.Location,
+		&i.Quantity,
+		&i.Redeemed,
+	)
+	return i, err
+}
+
 const refundFailed = `-- name: RefundFailed :exec
 UPDATE refunds SET last_error = $1::text,
     status = CASE WHEN attempts >= 8 THEN 'failed' ELSE 'queued' END,
@@ -2420,11 +2701,46 @@ func (q *Queries) ResaleOptions(ctx context.Context, arg ResaleOptionsParams) (R
 	return i, err
 }
 
+const resendReceipt = `-- name: ResendReceipt :one
+WITH target AS (
+    SELECT r.id, r.status, r.receipt_sent_at FROM orders r WHERE r.id = $1::uuid AND r.buyer_id = $2::uuid
+), queued AS (
+    UPDATE orders o SET receipt_sent_at = NULL
+    FROM target
+    WHERE o.id = target.id AND target.status = 'paid'
+      AND target.receipt_sent_at IS NOT NULL AND target.receipt_sent_at < now() - interval '5 minutes'
+    RETURNING o.id
+)
+SELECT target.status, target.receipt_sent_at, EXISTS (SELECT 1 FROM queued) AS queued FROM target
+`
+
+type ResendReceiptParams struct {
+	OrderID string
+	BuyerID string
+}
+
+type ResendReceiptRow struct {
+	Status        string
+	ReceiptSentAt *time.Time
+	Queued        bool
+}
+
+// Puts a paid order back in the receipt queue, at most once every few
+// minutes. Returns when it was last sent, so a too-soon ask can say so.
+func (q *Queries) ResendReceipt(ctx context.Context, arg ResendReceiptParams) (ResendReceiptRow, error) {
+	row := q.db.QueryRow(ctx, resendReceipt, arg.OrderID, arg.BuyerID)
+	var i ResendReceiptRow
+	err := row.Scan(&i.Status, &i.ReceiptSentAt, &i.Queued)
+	return i, err
+}
+
 const respondToTransfer = `-- name: RespondToTransfer :execrows
-UPDATE ticket_transfers SET status = $1::text, responded_at = now()
-WHERE id = $2 AND status = 'pending'
-  AND (($1::text = 'declined' AND to_user_id = $3::uuid)
-    OR ($1::text = 'cancelled' AND from_user_id = $3::uuid))
+UPDATE ticket_transfers tr SET status = $1::text, responded_at = now()
+WHERE tr.id = $2 AND tr.status = 'pending'
+  AND (($1::text = 'declined'
+        AND (tr.to_user_id = $3::uuid
+             OR (tr.to_user_id IS NULL AND tr.to_email = (SELECT u.email FROM users u WHERE u.id = $3::uuid))))
+    OR ($1::text = 'cancelled' AND tr.from_user_id = $3::uuid))
 `
 
 type RespondToTransferParams struct {
@@ -2445,25 +2761,36 @@ func (q *Queries) RespondToTransfer(ctx context.Context, arg RespondToTransferPa
 const sendTicket = `-- name: SendTicket :one
 WITH recipient AS (
     SELECT u.id FROM users u
-    WHERE u.deleted_at IS NULL AND (u.id = $2::uuid OR u.handle = $3::citext)
+    WHERE u.deleted_at IS NULL
+      AND (u.id = $2::uuid OR u.handle = $3::citext OR u.email = $4::citext)
       AND u.id <> $1::uuid
       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = u.id AND b.blocked_id = $1::uuid)
                                               OR (b.blocker_id = $1::uuid AND b.blocked_id = u.id))
+), by_email AS (
+    SELECT $4::citext AS email
+    WHERE $4::citext IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM users u WHERE u.email = $4::citext)
 ), ticket AS (
     SELECT k.id, d.ends_at, k.event_id, d.id AS date_id FROM tickets k JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
-    WHERE k.id = $4::uuid AND k.holder_id = $1::uuid AND k.status = 'valid' AND d.ends_at > now()
+    WHERE k.id = $5::uuid AND k.holder_id = $1::uuid AND k.status = 'valid' AND d.ends_at > now()
       -- A ticket up for resale has to come off sale before it can be sent.
       AND NOT EXISTS (SELECT 1 FROM resale_listings rl WHERE rl.ticket_id = k.id AND rl.status = 'listed')
 ), stale AS (
     UPDATE ticket_transfers SET status = 'cancelled', responded_at = now()
-    WHERE ticket_id = $4::uuid AND status = 'pending' AND expires_at <= now()
+    WHERE ticket_id = $5::uuid AND status = 'pending' AND expires_at <= now()
 ), offered AS (
-    INSERT INTO ticket_transfers (ticket_id, from_user_id, to_user_id, expires_at)
-    SELECT t.id, $1::uuid, r.id, least(now() + interval '72 hours', t.ends_at)
-    FROM ticket t, recipient r
+    INSERT INTO ticket_transfers (ticket_id, from_user_id, to_user_id, to_email, expires_at)
+    SELECT t.id, $1::uuid, (SELECT id FROM recipient), (SELECT email FROM by_email),
+        least(now() + interval '72 hours', t.ends_at)
+    FROM ticket t
+    WHERE EXISTS (SELECT 1 FROM recipient) OR EXISTS (SELECT 1 FROM by_email)
     RETURNING id
 )
-SELECT EXISTS (SELECT 1 FROM ticket) AS ticket_ok, EXISTS (SELECT 1 FROM recipient) AS recipient_ok,
+SELECT EXISTS (SELECT 1 FROM ticket) AS ticket_ok,
+    (EXISTS (SELECT 1 FROM recipient) OR EXISTS (SELECT 1 FROM by_email))::boolean AS recipient_ok,
+    COALESCE((SELECT email::text FROM by_email), '')::text AS invite_email,
+    COALESCE((SELECT d.starts_at FROM ticket t JOIN event_occurrences d ON d.id = t.date_id), now())::timestamptz AS starts_at,
+    COALESCE((SELECT e.timezone FROM ticket t JOIN events e ON e.id = t.event_id), 'Africa/Lagos')::text AS timezone,
     COALESCE((SELECT id::text FROM offered), '')::text AS transfer_id,
     -- For telling the recipient: who sent it, for what.
     COALESCE((SELECT id::text FROM recipient), '')::text AS recipient_id,
@@ -2476,12 +2803,16 @@ type SendTicketParams struct {
 	FromUserID string
 	ToUserID   *string
 	ToHandle   *string
+	ToEmail    *string
 	TicketID   string
 }
 
 type SendTicketRow struct {
 	TicketOk    bool
 	RecipientOk bool
+	InviteEmail string
+	StartsAt    time.Time
+	Timezone    string
 	TransferID  string
 	RecipientID string
 	EventID     string
@@ -2493,17 +2824,25 @@ type SendTicketRow struct {
 // Only a valid ticket for a date still to come, never to yourself, a
 // deleted account, or across a block. An offer that ran out is cleared
 // first, so the ticket can be offered again.
+// By email: an address with an account is that account; one with none
+// gets an offer waiting on the address (by_email). An address whose
+// account can't be sent to (you, blocked, deleted) isn't found, so an email
+// can't get round a block.
 func (q *Queries) SendTicket(ctx context.Context, arg SendTicketParams) (SendTicketRow, error) {
 	row := q.db.QueryRow(ctx, sendTicket,
 		arg.FromUserID,
 		arg.ToUserID,
 		arg.ToHandle,
+		arg.ToEmail,
 		arg.TicketID,
 	)
 	var i SendTicketRow
 	err := row.Scan(
 		&i.TicketOk,
 		&i.RecipientOk,
+		&i.InviteEmail,
+		&i.StartsAt,
+		&i.Timezone,
 		&i.TransferID,
 		&i.RecipientID,
 		&i.EventID,
@@ -2629,19 +2968,20 @@ func (q *Queries) TicketBlockers(ctx context.Context, holderID string) (TicketBl
 }
 
 const transfers = `-- name: Transfers :many
-SELECT tr.id, tr.ticket_id, tr.created_at, tr.expires_at, (tr.to_user_id = $1::uuid) AS incoming,
+SELECT tr.id, tr.ticket_id, tr.created_at, tr.expires_at, (tr.from_user_id <> $1::uuid)::boolean AS incoming,
     f.full_name AS from_name, f.handle AS from_handle, f.avatar_url AS from_avatar,
-    r.full_name AS to_name, r.handle AS to_handle,
+    COALESCE(r.full_name, tr.to_email::text)::text AS to_name, r.handle AS to_handle, COALESCE(tr.to_email::text, '')::text AS to_email,
     e.id AS event_id, e.name AS event_name, e.image_url, d.id AS date_id, d.starts_at, d.ends_at, t.name AS tier_name
 FROM ticket_transfers tr
 JOIN users f ON f.id = tr.from_user_id
-JOIN users r ON r.id = tr.to_user_id
+LEFT JOIN users r ON r.id = tr.to_user_id
 JOIN tickets k ON k.id = tr.ticket_id
 JOIN events e ON e.id = k.event_id
 JOIN event_occurrences d ON d.id = k.date_id
 JOIN ticket_tiers t ON t.id = k.tier_id
 WHERE tr.status = 'pending' AND tr.expires_at > now()
-  AND (tr.to_user_id = $1::uuid OR tr.from_user_id = $1::uuid)
+  AND (tr.to_user_id = $1::uuid OR tr.from_user_id = $1::uuid
+       OR (tr.to_user_id IS NULL AND tr.to_email = (SELECT u.email FROM users u WHERE u.id = $1::uuid)))
 ORDER BY tr.created_at DESC
 LIMIT 100
 `
@@ -2657,6 +2997,7 @@ type TransfersRow struct {
 	FromAvatar string
 	ToName     string
 	ToHandle   *string
+	ToEmail    string
 	EventID    string
 	EventName  string
 	ImageUrl   string
@@ -2687,6 +3028,7 @@ func (q *Queries) Transfers(ctx context.Context, userID string) ([]TransfersRow,
 			&i.FromAvatar,
 			&i.ToName,
 			&i.ToHandle,
+			&i.ToEmail,
 			&i.EventID,
 			&i.EventName,
 			&i.ImageUrl,

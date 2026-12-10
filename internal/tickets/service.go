@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -25,6 +26,7 @@ import (
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/audit"
 	"github.com/use-vera/backend/internal/auth"
+	"github.com/use-vera/backend/internal/cursor"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/identity"
 	"github.com/use-vera/backend/internal/paystack"
@@ -350,6 +352,153 @@ func (s *Service) Order(ctx context.Context, buyer auth.Principal, orderID strin
 		order.ExpiresAt = &row.ExpiresAt
 	}
 	return order, nil
+}
+
+// ---- payment history ----
+
+// OrderSummary is one payment in the buyer's history.
+type OrderSummary struct {
+	ID               string     `json:"id"`
+	Status           string     `json:"status"`
+	Kind             string     `json:"kind"`
+	EventID          string     `json:"eventId"`
+	EventName        string     `json:"eventName"`
+	EventImageURL    string     `json:"eventImageUrl"`
+	DateID           string     `json:"dateId"`
+	StartsAt         time.Time  `json:"startsAt"`
+	TierName         string     `json:"tierName"`
+	Quantity         int16      `json:"quantity"`
+	TotalKobo        int64      `json:"totalKobo"`
+	Currency         string     `json:"currency"`
+	PaymentReference *string    `json:"paymentReference"`
+	PaidAt           *time.Time `json:"paidAt"`
+	CreatedAt        time.Time  `json:"createdAt"`
+}
+
+type OrderPage struct {
+	Items      []OrderSummary `json:"items"`
+	NextCursor *string        `json:"nextCursor"`
+}
+
+var errBadCursor = apierr.BadRequest("VALIDATION_FAILED", "That page link isn't valid.")
+
+// MyOrders is one page of the buyer's payments, newest first.
+func (s *Service) MyOrders(ctx context.Context, buyer auth.Principal, rawCursor string, limit int32) (OrderPage, error) {
+	params := ticketsdb.MyOrdersParams{BuyerID: buyer.UserID, RowLimit: limit + 1}
+	if rawCursor != "" {
+		at, id, err := cursor.Decode(rawCursor)
+		if err != nil {
+			return OrderPage{}, errBadCursor
+		}
+		params.BeforeAt, params.BeforeID = at, id
+	}
+	rows, err := s.queries.MyOrders(ctx, params)
+	if err != nil {
+		return OrderPage{}, err
+	}
+	page := OrderPage{Items: make([]OrderSummary, 0, len(rows))}
+	if len(rows) > int(limit) {
+		rows = rows[:limit]
+		last := rows[len(rows)-1]
+		next := cursor.Encode(last.CreatedAt, last.ID)
+		page.NextCursor = &next
+	}
+	for _, row := range rows {
+		page.Items = append(page.Items, OrderSummary{
+			ID: row.ID, Status: row.Status, Kind: row.Kind, EventID: row.EventID, EventName: row.EventName,
+			EventImageURL: row.EventImageUrl, DateID: row.DateID, StartsAt: row.StartsAt, TierName: row.TierName,
+			Quantity: row.Quantity, TotalKobo: row.TotalKobo, Currency: row.Currency,
+			PaymentReference: row.PaymentReference, PaidAt: row.PaidAt, CreatedAt: row.CreatedAt,
+		})
+	}
+	return page, nil
+}
+
+var (
+	errReceiptUnpaid  = apierr.New(http.StatusConflict, "ORDER_NOT_PAID", "A receipt comes once the order is paid.")
+	errReceiptTooSoon = apierr.New(http.StatusTooManyRequests, "RECEIPT_RECENTLY_SENT", "We sent this receipt a moment ago. Check your inbox, or try again in a few minutes.")
+)
+
+// ResendReceipt emails the receipt for a paid order again. The worker sends
+// it within a minute, the same way as the first one.
+func (s *Service) ResendReceipt(ctx context.Context, buyer auth.Principal, orderID string) error {
+	row, err := s.queries.ResendReceipt(ctx, ticketsdb.ResendReceiptParams{OrderID: orderID, BuyerID: buyer.UserID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errOrderNotFound
+	}
+	if err != nil {
+		return err
+	}
+	switch {
+	case row.Queued:
+		return nil
+	case row.Status != "paid":
+		return errReceiptUnpaid
+	case row.ReceiptSentAt == nil:
+		// Still waiting for its first send: that one's on its way.
+		return nil
+	default:
+		return errReceiptTooSoon
+	}
+}
+
+// ---- handing over extras ----
+
+type RedeemInput struct {
+	OrderID   string `json:"orderId"`
+	VariantID string `json:"variantId"`
+	// How many to hand over now; 1 if not said.
+	Quantity int `json:"quantity"`
+}
+
+type RedeemedAddOn struct {
+	OrderID    string `json:"orderId"`
+	VariantID  string `json:"variantId"`
+	AddOnID    string `json:"addOnId"`
+	Name       string `json:"name"`
+	Variant    string `json:"variant"`
+	Redemption string `json:"redemption"`
+	Location   string `json:"location"`
+	Quantity   int16  `json:"quantity"`
+	Redeemed   int16  `json:"redeemed"`
+}
+
+var errAddOnNotFound = apierr.NotFound("We couldn't find that extra on this event.")
+
+// RedeemAddOn marks extras as handed over, by the organizer or door staff.
+// Never more than were bought.
+func (s *Service) RedeemAddOn(ctx context.Context, staff auth.Principal, eventID string, in RedeemInput) (RedeemedAddOn, error) {
+	quantity := in.Quantity
+	if quantity == 0 {
+		quantity = 1
+	}
+	if quantity < 1 || quantity > 200 {
+		return RedeemedAddOn{}, invalid("quantity", "Hand over between 1 and 200.")
+	}
+	params := ticketsdb.RedeemAddOnParams{OrderID: in.OrderID, VariantID: in.VariantID, EventID: eventID, StaffID: staff.UserID, Quantity: int16(quantity)} // #nosec G115 -- 1..200
+	row, err := s.queries.RedeemAddOn(ctx, params)
+	if err == nil {
+		return RedeemedAddOn{OrderID: row.OrderID, VariantID: row.VariantID, AddOnID: row.AddOnID, Name: row.Name, Variant: row.Variant,
+			Redemption: row.Redemption, Location: row.Location, Quantity: row.Quantity, Redeemed: row.Redeemed}, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return RedeemedAddOn{}, err
+	}
+	why, err := s.queries.ExplainRedeem(ctx, ticketsdb.ExplainRedeemParams{OrderID: in.OrderID, VariantID: in.VariantID, EventID: eventID, StaffID: staff.UserID})
+	switch {
+	case errors.Is(err, pgx.ErrNoRows):
+		return RedeemedAddOn{}, errAddOnNotFound
+	case err != nil:
+		return RedeemedAddOn{}, err
+	case why.Allowed == nil || !*why.Allowed:
+		return RedeemedAddOn{}, apierr.Forbidden("Only the organizer and door staff can hand over extras.")
+	case why.OrderStatus != "paid":
+		return RedeemedAddOn{}, apierr.Conflict("ORDER_NOT_PAID", "This order isn't paid.")
+	case why.DateStatus != "scheduled":
+		return RedeemedAddOn{}, apierr.Conflict("DATE_CANCELLED", "This date was called off.")
+	default:
+		return RedeemedAddOn{}, apierr.Conflict("ALREADY_COLLECTED", "These have all been handed over already.")
+	}
 }
 
 // Attendance tells ratings who went: someone who held a ticket for a date

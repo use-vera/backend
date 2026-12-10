@@ -17,6 +17,8 @@ var (
 	// A busy door scans a lot; this only stops a runaway client.
 	limitScan   = ratelimit.Rule{Name: "check_in", Max: 3000, Per: time.Minute}
 	limitRoster = ratelimit.Rule{Name: "roster", Max: 120, Per: time.Minute}
+	// The app reports at most once a minute per open ticket; this allows a few tickets.
+	limitLocation = ratelimit.Rule{Name: "ticket_location", Max: 30, Per: time.Minute}
 
 	uuidLike = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
@@ -39,6 +41,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.With(h.limiter.Middleware(limitRoster, principalKey)).Get("/events/{eventID}/dates/{dateID}/roster", h.roster)
 		r.With(h.limiter.Middleware(limitRoster, principalKey)).Post("/events/{eventID}/dates/{dateID}/check-ins", h.upload)
 		r.Get("/events/{eventID}/dates/{dateID}/check-in/conflicts", h.conflicts)
+		r.With(h.limiter.Middleware(limitLocation, principalKey)).Put("/tickets/{ticketID}/location", h.reportLocation)
 		r.Post("/events/{eventID}/check-in/devices", h.registerDevice)
 		r.Get("/events/{eventID}/check-in/devices", h.devices)
 		r.Delete("/events/{eventID}/check-in/devices/{deviceID}", h.revokeDevice)
@@ -84,6 +87,23 @@ func (h *Handlers) checkIn(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, result)
+}
+
+func (h *Handlers) reportLocation(w http.ResponseWriter, r *http.Request) {
+	p, path, ok := ids(w, r, "ticketID")
+	if !ok {
+		return
+	}
+	var body LocationInput
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	if err := h.service.ReportLocation(r.Context(), p, path[0], body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]bool{"saved": true})
 }
 
 func (h *Handlers) roster(w http.ResponseWriter, r *http.Request) {

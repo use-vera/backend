@@ -1001,6 +1001,28 @@ paths:
         "200": { content: { application/json: { schema: { $ref: "#/components/schemas/OrderEnvelope" } } }, description: The order }
         "404": { description: ORDER_NOT_FOUND }
 
+  /v2/me/orders:
+    get:
+      summary: Your payment history, newest first
+      description: Every order you've placed, paid or not; abandoned holds that never reached Paystack are left out.
+      parameters:
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        "200": { description: "items (id, status, kind, eventId, eventName, eventImageUrl, dateId, startsAt, tierName, quantity, totalKobo, currency, paymentReference, paidAt, createdAt), nextCursor" }
+
+  /v2/orders/{orderId}/receipt:
+    post:
+      summary: Email the receipt again
+      description: Queued for the worker, which sends within a minute. Not within 5 minutes of the last one.
+      parameters:
+        - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "queued: true" }
+        "404": { description: ORDER_NOT_FOUND }
+        "409": { description: ORDER_NOT_PAID }
+        "429": { description: RECEIPT_RECENTLY_SENT or RATE_LIMITED }
+
   /v2/orders/{orderId}/verify:
     post:
       summary: Check the payment and issue the tickets
@@ -1198,7 +1220,7 @@ paths:
     post:
       summary: Check a ticket in, online (organizer or door staff)
       description: >
-        One database statement; a forged code or another date's never reaches the database. Always 200 with admitted true or false and a reason: forged, wrong_date, already_in (usedAt, usedBy), old_barcode (sent on since), not_valid, too_early, too_late, date_cancelled, unknown_ticket.
+        One database statement; a forged code or another date's never reaches the database. Always 200 with admitted true or false and a reason: forged, wrong_date, already_in (usedAt, usedBy), old_barcode (sent on since), not_valid, too_early, too_late, date_cancelled, unknown_ticket, away (distanceM: the holder's phone said, in the last 30 minutes, it was outside the event's radius; send override true to admit anyway).
       parameters:
         - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: dateId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -1212,8 +1234,33 @@ paths:
               properties:
                 barcode: { type: string }
                 code: { type: string, description: the 8-character code, typed }
+                override: { type: boolean, description: "admit even if the holder's phone says they're away from the venue" }
       responses:
-        "200": { description: "admitted, reason, ticket (name, tier, door add-ons)" }
+        "200": { description: "admitted, reason, distanceM, ticket (name, tier, door add-ons with orderId, variantId, quantity, redeemed)" }
+
+  /v2/tickets/{ticketId}/location:
+    put:
+      summary: Where the holder is (their own valid ticket, near the event's time)
+      description: >
+        Sent by the holder's phone while the ticket is open, at most once a minute. Only the latest point is kept. The door uses a point from the last 30 minutes to check they're at the venue; with none, it doesn't check.
+      parameters:
+        - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [latitude, longitude]
+              properties:
+                latitude: { type: number, minimum: -90, maximum: 90 }
+                longitude: { type: number, minimum: -180, maximum: 180 }
+                accuracyM: { type: number, minimum: 0 }
+      responses:
+        "200": { description: "saved: true" }
+        "404": { description: "NOT_FOUND: not the holder's, not valid, or not near the event's time" }
+        "429": { description: RATE_LIMITED }
 
   /v2/events/{eventId}/dates/{dateId}/roster:
     get:
@@ -1292,7 +1339,7 @@ paths:
     post:
       summary: Offer a ticket to someone
       description: >
-        By userId or handle. It stays yours until they accept (72 hours, or until the date).
+        By userId, handle or email. It stays yours until they accept (72 hours, or until the date). An email with a Vera account is that account. One without gets an email, and the offer waits on the address: signing up with it is what lets them see and accept it. An address whose account can't be sent to (yours, blocked, deleted) is USER_NOT_FOUND.
       parameters:
         - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
       requestBody:
@@ -1305,14 +1352,40 @@ paths:
               properties:
                 userId: { type: string, format: uuid }
                 handle: { type: string }
+                email: { type: string, format: email }
       responses:
         "201": { description: "transferId" }
 
   /v2/me/transfers:
     get:
       summary: Open ticket offers to and from me
+      description: Includes offers sent to my sign-in email before I had an account.
       responses:
-        "200": { description: "items" }
+        "200": { description: "items (id, ticketId, incoming, from..., toName, toHandle, toEmail (set for an offer to an address with no account), event..., expiresAt)" }
+
+  /v2/events/{eventId}/add-ons/redeem:
+    post:
+      summary: Hand over extras (organizer or door staff)
+      description: One variant of one order, up to what's still to collect; asking for more hands over what's left.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [orderId, variantId]
+              properties:
+                orderId: { type: string, format: uuid }
+                variantId: { type: string, format: uuid }
+                quantity: { type: integer, minimum: 1, maximum: 200, default: 1 }
+      responses:
+        "200": { description: "addOn (orderId, variantId, addOnId, name, variant, redemption, location, quantity, redeemed)" }
+        "403": { description: FORBIDDEN }
+        "404": { description: NOT_FOUND }
+        "409": { description: "ORDER_NOT_PAID, DATE_CANCELLED or ALREADY_COLLECTED" }
 
   /v2/transfers/{transferId}/accept:
     post:
@@ -2889,6 +2962,48 @@ components:
         state: { type: string, enum: [upcoming, open, used, expired, date_cancelled] }
         validFrom: { type: string, format: date-time }
         validUntil: { type: string, format: date-time }
+        attendeeName: { type: string }
+        tierName: { type: string }
+        paidKobo: { type: integer }
+        orderId: { type: string, format: uuid }
+        usedAt: { type: [string, "null"], format: date-time }
+        resale:
+          type: [object, "null"]
+          description: Its live resale listing, if any.
+          properties:
+            listingId: { type: string, format: uuid }
+            priceKobo: { type: integer }
+            listedAt: { type: string, format: date-time }
+            reserved: { type: boolean, description: held for an accepted offer }
+            reservedUntil: { type: [string, "null"], format: date-time }
+            openBids: { type: integer }
+            highestBidKobo: { type: [integer, "null"] }
+        pendingTransfer:
+          type: [object, "null"]
+          description: A send to someone that hasn't been answered.
+          properties:
+            id: { type: string, format: uuid }
+            toName: { type: string }
+            toHandle: { type: [string, "null"] }
+            toEmail: { type: string, description: set when sent to an address with no account }
+            createdAt: { type: string, format: date-time }
+            expiresAt: { type: string, format: date-time }
+        addOns:
+          type: array
+          description: The order's extras, on the order's first ticket only (so they're counted once).
+          items:
+            type: object
+            properties:
+              addOnId: { type: string, format: uuid }
+              variantId: { type: string, format: uuid }
+              name: { type: string }
+              variant: { type: string }
+              quantity: { type: integer }
+              redeemed: { type: integer }
+              redemption: { type: string, enum: [door, desk, none] }
+              location: { type: string }
+              unitTotalKobo: { type: integer }
+        canUpgrade: { type: boolean, description: a pricier main tier is on sale for its date }
 
     DeletionCheck:
       type: object

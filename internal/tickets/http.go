@@ -3,7 +3,9 @@ package tickets
 import (
 	"io"
 	"net/http"
+	netmail "net/mail"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,6 +19,7 @@ import (
 var (
 	limitCheckout = ratelimit.Rule{Name: "checkout", Max: 30, Per: 10 * time.Minute}
 	limitVerify   = ratelimit.Rule{Name: "order_verify", Max: 60, Per: time.Minute}
+	limitReceipt  = ratelimit.Rule{Name: "receipt_resend", Max: 10, Per: time.Hour}
 	limitWebhook  = ratelimit.Rule{Name: "paystack_webhook", Max: 3000, Per: time.Minute}
 	// Guessing codes one after another is what this stops.
 	limitPromoCheck = ratelimit.Rule{Name: "promo_check", Max: 20, Per: 10 * time.Minute}
@@ -48,6 +51,8 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.With(h.limiter.Middleware(limitVerify, principalKey)).Post("/orders/{orderID}/verify", h.verify)
 		r.Post("/orders/{orderID}/cancel", h.cancel)
 		r.Get("/me/tickets", h.wallet)
+		r.Get("/me/orders", h.myOrders)
+		r.With(h.limiter.Middleware(limitReceipt, principalKey)).Post("/orders/{orderID}/receipt", h.resendReceipt)
 		r.Get("/tickets/{ticketID}", h.ticket)
 		r.Post("/events/{eventID}/dates/{dateID}/waitlist", h.joinWaitlist)
 		r.Delete("/events/{eventID}/dates/{dateID}/waitlist", h.leaveWaitlist)
@@ -63,6 +68,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Get("/events/{eventID}/dates/{dateID}/cancel/preview", h.previewCancelDate)
 		r.Post("/events/{eventID}/announcements", h.announce)
 		r.Put("/events/{eventID}/add-ons", h.setAddOns)
+		r.Post("/events/{eventID}/add-ons/redeem", h.redeemAddOn)
 		r.Get("/events/{eventID}/promo-codes", h.promoCodes)
 		r.Post("/events/{eventID}/promo-codes", h.createPromo)
 		r.Patch("/events/{eventID}/promo-codes/{promoID}", h.updatePromo)
@@ -128,6 +134,71 @@ func (h *Handlers) checkout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusCreated, map[string]any{"order": order})
+}
+
+func (h *Handlers) redeemAddOn(w http.ResponseWriter, r *http.Request) {
+	p, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	eventID, ok := pathID(w, r, "eventID", errAddOnNotFound)
+	if !ok {
+		return
+	}
+	var body RedeemInput
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	body.OrderID, body.VariantID = strings.ToLower(body.OrderID), strings.ToLower(body.VariantID)
+	if !uuidLike.MatchString(body.OrderID) || !uuidLike.MatchString(body.VariantID) {
+		httpx.Error(w, r, errAddOnNotFound)
+		return
+	}
+	redeemed, err := h.service.RedeemAddOn(r.Context(), p, eventID, body)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"addOn": redeemed})
+}
+
+func (h *Handlers) myOrders(w http.ResponseWriter, r *http.Request) {
+	p, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	limit := int32(20)
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		value, err := strconv.ParseInt(raw, 10, 32)
+		if err != nil || value < 1 || value > 50 {
+			httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "limit must be between 1 and 50."))
+			return
+		}
+		limit = int32(value)
+	}
+	page, err := h.service.MyOrders(r.Context(), p, r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, page)
+}
+
+func (h *Handlers) resendReceipt(w http.ResponseWriter, r *http.Request) {
+	p, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	id, ok := pathID(w, r, "orderID", errOrderNotFound)
+	if !ok {
+		return
+	}
+	if err := h.service.ResendReceipt(r.Context(), p, id); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]bool{"queued": true})
 }
 
 func (h *Handlers) order(w http.ResponseWriter, r *http.Request) {
@@ -457,10 +528,20 @@ func (h *Handlers) send(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		UserID string `json:"userId"`
 		Handle string `json:"handle"`
+		Email  string `json:"email"`
 	}
 	if err := httpx.DecodeJSON(r, &body); err != nil {
 		httpx.Error(w, r, err)
 		return
+	}
+	if body.Email != "" {
+		email := strings.ToLower(strings.TrimSpace(body.Email))
+		parsed, err := netmail.ParseAddress(email)
+		if err != nil || parsed.Address != email || len(email) > 254 || !strings.Contains(email[strings.LastIndex(email, "@")+1:], ".") {
+			httpx.Error(w, r, invalid("email", "Enter a valid email address."))
+			return
+		}
+		body.Email = email
 	}
 	if body.UserID != "" {
 		body.UserID = strings.ToLower(body.UserID)
@@ -473,7 +554,7 @@ func (h *Handlers) send(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, r, apierr.New(404, "USER_NOT_FOUND", "We couldn't find that person."))
 		return
 	}
-	transferID, err := h.service.Send(r.Context(), p, id, body.UserID, body.Handle)
+	transferID, err := h.service.Send(r.Context(), p, id, Recipient{UserID: body.UserID, Handle: body.Handle, Email: body.Email})
 	if err != nil {
 		httpx.Error(w, r, err)
 		return

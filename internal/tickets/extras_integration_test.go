@@ -223,4 +223,29 @@ func TestWaitlistAndReceipts(t *testing.T) {
 	if a.Outbox.Has(waiter.Email) {
 		t.Fatal("a receipt went twice")
 	}
+
+	// Asking again: not straight after it went, not for someone else's order,
+	// and after a few minutes it goes once more.
+	receiptPath := "/orders/" + o["id"].(string) + "/receipt"
+	a.Call("POST", receiptPath, waiter.Access, nil).Expect(t, 429, "RECEIPT_RECENTLY_SENT")
+	a.Call("POST", receiptPath, buyer.Access, nil).Expect(t, 404, "ORDER_NOT_FOUND")
+	a.Call("POST", "/orders/"+held["id"].(string)+"/receipt", buyer.Access, nil).Expect(t, 409, "ORDER_NOT_PAID")
+	a.Pool.Exec(context.Background(), "UPDATE orders SET receipt_sent_at = now() - interval '10 minutes' WHERE id = $1", o["id"])
+	a.Call("POST", receiptPath, waiter.Access, nil).Expect(t, 200, "")
+	a.Tickets.SendReceipts(context.Background())
+	if !strings.HasPrefix(a.Outbox.Last(t, waiter.Email).Subject, "Your tickets for") {
+		t.Fatal("the receipt wasn't sent again")
+	}
+
+	// Both show in their payment history, newest first, a page at a time.
+	history := a.Call("GET", "/me/orders?limit=1", buyer.Access, nil).Expect(t, 200, "")
+	items := history.Data["items"].([]any)
+	if len(items) != 1 || items[0].(map[string]any)["id"] != held["id"] || items[0].(map[string]any)["status"] != "cancelled" {
+		t.Fatalf("buyer history: %v", history.Data)
+	}
+	mine := a.Call("GET", "/me/orders", waiter.Access, nil).Expect(t, 200, "").Data["items"].([]any)
+	if len(mine) != 1 || mine[0].(map[string]any)["status"] != "paid" || mine[0].(map[string]any)["totalKobo"].(float64) < 500000 {
+		t.Fatalf("waiter history: %v", mine)
+	}
+	a.Call("GET", "/me/orders?cursor=nonsense", waiter.Access, nil).Expect(t, 400, "VALIDATION_FAILED")
 }

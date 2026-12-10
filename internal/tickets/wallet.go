@@ -73,23 +73,72 @@ type WalletTicket struct {
 	UsedAt            *time.Time `json:"usedAt"`
 	TicketsValidFrom  time.Time  `json:"validFrom"`
 	TicketsValidUntil time.Time  `json:"validUntil"`
+	TicketExtras
+}
+
+// TicketExtras is what the ticket screens show beside the barcode.
+type TicketExtras struct {
+	Resale          *WalletResale    `json:"resale"`
+	PendingTransfer *PendingTransfer `json:"pendingTransfer"`
+	AddOns          []WalletAddOn    `json:"addOns"`
+	CanUpgrade      bool             `json:"canUpgrade"`
+}
+
+type WalletResale struct {
+	ListingID      string     `json:"listingId"`
+	PriceKobo      int64      `json:"priceKobo"`
+	ListedAt       time.Time  `json:"listedAt"`
+	Reserved       bool       `json:"reserved"`
+	ReservedUntil  *time.Time `json:"reservedUntil"`
+	OpenBids       int        `json:"openBids"`
+	HighestBidKobo *int64     `json:"highestBidKobo"`
+}
+
+type PendingTransfer struct {
+	ID        string    `json:"id"`
+	ToName    string    `json:"toName"`
+	ToHandle  *string   `json:"toHandle"`
+	ToEmail   string    `json:"toEmail"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
+}
+
+// WalletAddOn is an extra bought with the ticket's order; they ride on the
+// order's first ticket.
+type WalletAddOn struct {
+	AddOnID       string `json:"addOnId"`
+	VariantID     string `json:"variantId"`
+	Name          string `json:"name"`
+	Variant       string `json:"variant"`
+	Quantity      int    `json:"quantity"`
+	Redeemed      int    `json:"redeemed"`
+	Redemption    string `json:"redemption"`
+	Location      string `json:"location"`
+	UnitTotalKobo int64  `json:"unitTotalKobo"`
 }
 
 // WalletDate is one date someone has tickets for, with all of them.
 type WalletDate struct {
-	EventID   string         `json:"eventId"`
-	EventName string         `json:"eventName"`
-	ImageURL  string         `json:"imageUrl"`
-	DateID    string         `json:"dateId"`
-	StartsAt  time.Time      `json:"startsAt"`
-	EndsAt    time.Time      `json:"endsAt"`
-	Timezone  string         `json:"timezone"`
-	VenueName *string        `json:"venueName"`
-	Address   string         `json:"address"`
-	City      string         `json:"city"`
-	Latitude  float64        `json:"latitude"`
-	Longitude float64        `json:"longitude"`
-	Tickets   []WalletTicket `json:"tickets"`
+	EventID   string    `json:"eventId"`
+	EventName string    `json:"eventName"`
+	ImageURL  string    `json:"imageUrl"`
+	DateID    string    `json:"dateId"`
+	StartsAt  time.Time `json:"startsAt"`
+	EndsAt    time.Time `json:"endsAt"`
+	Timezone  string    `json:"timezone"`
+	VenueName *string   `json:"venueName"`
+	Address   string    `json:"address"`
+	City      string    `json:"city"`
+	Latitude  float64   `json:"latitude"`
+	Longitude float64   `json:"longitude"`
+	// The event as a whole: published or cancelled (and why), its host, and
+	// the radius the door checks the holder is within.
+	EventStatus        string         `json:"eventStatus"`
+	CancellationReason string         `json:"cancellationReason"`
+	GeofenceRadiusM    int32          `json:"geofenceRadiusM"`
+	OrganizerID        string         `json:"organizerId"`
+	OrganizerName      string         `json:"organizerName"`
+	Tickets            []WalletTicket `json:"tickets"`
 }
 
 func state(now time.Time, status, dateStatus string, validFrom, validUntil time.Time) string {
@@ -115,6 +164,7 @@ type walletRow struct {
 	version                                                       int32
 	doorOpens                                                     int32
 	startsAt, endsAt                                              time.Time
+	extras                                                        []byte
 }
 
 func (s *Service) walletTicket(now time.Time, r walletRow) (WalletTicket, error) {
@@ -123,10 +173,17 @@ func (s *Service) walletTicket(now time.Time, r walletRow) (WalletTicket, error)
 		return WalletTicket{}, err
 	}
 	from, until := events.TicketValidity(events.Window{StartsAt: r.startsAt, EndsAt: r.endsAt}, events.Minutes(r.doorOpens))
-	return WalletTicket{
+	ticket := WalletTicket{
 		ID: r.id, Code: r.code, Barcode: barcode, AttendeeName: r.attendee, TierName: r.tier, PaidKobo: r.paid, OrderID: r.orderID,
 		State: state(now, r.status, r.dateStatus, from, until), UsedAt: r.usedAt, TicketsValidFrom: from, TicketsValidUntil: until,
-	}, nil
+	}
+	if err := json.Unmarshal(r.extras, &ticket.TicketExtras); err != nil {
+		return WalletTicket{}, fmt.Errorf("tickets: reading extras of %s: %w", r.id, err)
+	}
+	if ticket.AddOns == nil {
+		ticket.AddOns = []WalletAddOn{}
+	}
+	return ticket, nil
 }
 
 // Wallet lists someone's tickets grouped by date, in one read. Upcoming are
@@ -153,12 +210,14 @@ func (s *Service) Wallet(ctx context.Context, holder auth.Principal, upcoming bo
 				EventID: row.EventID, EventName: row.EventName, ImageURL: row.ImageUrl, DateID: row.DateID,
 				StartsAt: row.StartsAt, EndsAt: row.EndsAt, Timezone: row.Timezone, VenueName: row.VenueName,
 				Address: row.Address, City: row.City, Latitude: row.Latitude, Longitude: row.Longitude, Tickets: []WalletTicket{},
+				EventStatus: row.EventStatus, CancellationReason: row.CancellationReason, GeofenceRadiusM: row.GeofenceRadiusM,
+				OrganizerID: row.OrganizerID, OrganizerName: row.OrganizerName,
 			})
 		}
 		ticket, err := s.walletTicket(now, walletRow{
 			id: row.ID, code: row.Code, status: row.Status, attendee: row.AttendeeName, tier: row.TierName, orderID: row.OrderID,
 			dateID: row.DateID, dateStatus: row.DateStatus, startsAt: row.StartsAt, endsAt: row.EndsAt, usedAt: row.UsedAt, paid: row.UnitTotalKobo,
-			version: row.BarcodeVersion, doorOpens: row.DoorOpensMinutes,
+			version: row.BarcodeVersion, doorOpens: row.DoorOpensMinutes, extras: row.Extras,
 		})
 		if err != nil {
 			return nil, err
@@ -180,7 +239,7 @@ func (s *Service) Ticket(ctx context.Context, holder auth.Principal, ticketID st
 	ticket, err := s.walletTicket(s.now(), walletRow{
 		id: row.ID, code: row.Code, status: row.Status, attendee: row.AttendeeName, tier: row.TierName, orderID: row.OrderID,
 		dateID: row.DateID, dateStatus: row.DateStatus, startsAt: row.StartsAt, endsAt: row.EndsAt, usedAt: row.UsedAt, paid: row.UnitTotalKobo,
-		version: row.BarcodeVersion, doorOpens: row.DoorOpensMinutes,
+		version: row.BarcodeVersion, doorOpens: row.DoorOpensMinutes, extras: row.Extras,
 	})
 	if err != nil {
 		return WalletDate{}, err
@@ -188,6 +247,8 @@ func (s *Service) Ticket(ctx context.Context, holder auth.Principal, ticketID st
 	return WalletDate{
 		EventID: row.EventID, EventName: row.EventName, ImageURL: row.ImageUrl, DateID: row.DateID, StartsAt: row.StartsAt, EndsAt: row.EndsAt,
 		Timezone: row.Timezone, VenueName: row.VenueName, Address: row.Address, City: row.City, Latitude: row.Latitude, Longitude: row.Longitude,
+		EventStatus: row.EventStatus, CancellationReason: row.CancellationReason, GeofenceRadiusM: row.GeofenceRadiusM,
+		OrganizerID: row.OrganizerID, OrganizerName: row.OrganizerName,
 		Tickets: []WalletTicket{ticket},
 	}, nil
 }

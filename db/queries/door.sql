@@ -12,9 +12,17 @@ WHERE k.id = sqlc.arg('ticket_id')::uuid AND k.date_id = sqlc.arg('date_id')::uu
   AND (e.organizer_id = sqlc.arg('staff_id')::uuid
        OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('staff_id')::uuid))
   AND t.id = k.tier_id AND h.id = k.holder_id
+  -- At the venue: unless staff override, a recent location from the
+  -- holder's phone that's outside the event's radius (allowing for its
+  -- accuracy) keeps them out. No recent location: no check.
+  AND (sqlc.arg('override')::boolean OR NOT EXISTS (
+      SELECT 1 FROM ticket_locations tl
+      WHERE tl.ticket_id = k.id AND tl.reported_at > now() - interval '30 minutes'
+        AND ST_Distance(tl.location, e.location) > e.geofence_radius_m + LEAST(tl.accuracy_m, 200)))
 RETURNING k.id, k.code, k.order_id, t.name AS tier_name,
     COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, h.avatar_url,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('name', a.name, 'variant', v.name, 'quantity', oa.quantity, 'location', a.location))
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('orderId', oa.order_id, 'variantId', oa.variant_id, 'name', a.name, 'variant', v.name,
+        'quantity', oa.quantity, 'redeemed', oa.redeemed, 'location', a.location))
         FROM order_add_ons oa JOIN add_ons a ON a.id = oa.add_on_id JOIN add_on_variants v ON v.id = oa.variant_id
         WHERE oa.order_id = k.order_id AND a.redemption = 'door'), '[]')::jsonb AS door_add_ons;
 
@@ -29,9 +37,17 @@ WHERE k.code = sqlc.arg('code')::text AND k.date_id = sqlc.arg('date_id')::uuid 
   AND (e.organizer_id = sqlc.arg('staff_id')::uuid
        OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('staff_id')::uuid))
   AND t.id = k.tier_id AND h.id = k.holder_id
+  -- At the venue: unless staff override, a recent location from the
+  -- holder's phone that's outside the event's radius (allowing for its
+  -- accuracy) keeps them out. No recent location: no check.
+  AND (sqlc.arg('override')::boolean OR NOT EXISTS (
+      SELECT 1 FROM ticket_locations tl
+      WHERE tl.ticket_id = k.id AND tl.reported_at > now() - interval '30 minutes'
+        AND ST_Distance(tl.location, e.location) > e.geofence_radius_m + LEAST(tl.accuracy_m, 200)))
 RETURNING k.id, k.code, k.order_id, t.name AS tier_name,
     COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, h.avatar_url,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('name', a.name, 'variant', v.name, 'quantity', oa.quantity, 'location', a.location))
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('orderId', oa.order_id, 'variantId', oa.variant_id, 'name', a.name, 'variant', v.name,
+        'quantity', oa.quantity, 'redeemed', oa.redeemed, 'location', a.location))
         FROM order_add_ons oa JOIN add_ons a ON a.id = oa.add_on_id JOIN add_on_variants v ON v.id = oa.variant_id
         WHERE oa.order_id = k.order_id AND a.redemption = 'door'), '[]')::jsonb AS door_add_ons;
 
@@ -40,7 +56,11 @@ RETURNING k.id, k.code, k.order_id, t.name AS tier_name,
 SELECT k.id, k.status, k.date_id, k.barcode_version, k.used_at, d.status AS date_status, d.starts_at, d.ends_at, e.door_opens_minutes,
     COALESCE(NULLIF(k.attendee_name, ''), h.full_name)::text AS name, u.full_name AS used_by_name,
     (e.organizer_id = sqlc.arg('staff_id')::uuid
-     OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('staff_id')::uuid)) AS allowed
+     OR EXISTS (SELECT 1 FROM event_staff s WHERE s.event_id = e.id AND s.user_id = sqlc.arg('staff_id')::uuid)) AS allowed,
+    e.geofence_radius_m,
+    -- How far the holder's phone last was from the venue, if it said recently (-1: it didn't).
+    COALESCE((SELECT round(ST_Distance(tl.location, e.location))::integer - LEAST(tl.accuracy_m, 200) FROM ticket_locations tl
+              WHERE tl.ticket_id = k.id AND tl.reported_at > now() - interval '30 minutes'), -1)::integer AS distance_m
 FROM tickets k
 JOIN event_occurrences d ON d.id = k.date_id
 JOIN events e ON e.id = k.event_id
@@ -165,3 +185,17 @@ LEFT JOIN users h ON h.id = k.holder_id
 WHERE c.date_id = $1 AND c.outcome <> 'admitted'
 ORDER BY c.received_at DESC
 LIMIT 500;
+
+-- name: ReportTicketLocation :execrows
+-- The holder's phone says where it is. Only for the holder's own valid
+-- ticket, from when its door opens until it closes.
+INSERT INTO ticket_locations (ticket_id, latitude, longitude, accuracy_m)
+SELECT k.id, sqlc.arg('latitude')::float8, sqlc.arg('longitude')::float8, sqlc.arg('accuracy_m')::integer
+FROM tickets k
+JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
+JOIN events e ON e.id = k.event_id
+WHERE k.id = sqlc.arg('ticket_id')::uuid AND k.holder_id = sqlc.arg('holder_id')::uuid AND k.status = 'valid'
+  AND now() >= d.starts_at - make_interval(mins => e.door_opens_minutes) - interval '2 hours'
+  AND now() <= d.ends_at + sqlc.arg('late')::interval
+ON CONFLICT (ticket_id) DO UPDATE SET latitude = excluded.latitude, longitude = excluded.longitude,
+    accuracy_m = excluded.accuracy_m, reported_at = now();

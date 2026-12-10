@@ -312,7 +312,12 @@ func Session(data map[string]any) (access, refresh, id string) {
 // SignUp takes a brand-new email through the whole flow.
 func (a *App) SignUp(name string) SignedIn {
 	a.t.Helper()
-	email := NewEmail()
+	return a.SignUpAs(name, NewEmail())
+}
+
+// SignUpAs signs up with a given (new) email address.
+func (a *App) SignUpAs(name, email string) SignedIn {
+	a.t.Helper()
 	// Each person signs up from their own phone, so many sign-ups in one
 	// test don't trip the per-address limits.
 	signups := addressCounter.Add(1)

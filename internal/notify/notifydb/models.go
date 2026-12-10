@@ -496,6 +496,8 @@ type OrderAddOn struct {
 	UnitDiscountKobo int64
 	UnitTotalKobo    int64
 	Redeemed         int16
+	LastRedeemedAt   *time.Time
+	LastRedeemedBy   *string
 }
 
 type PaymentEvent struct {
@@ -630,6 +632,15 @@ type Ticket struct {
 	UsedDeviceID     *string
 }
 
+type TicketLocation struct {
+	TicketID   string
+	Latitude   float64
+	Longitude  float64
+	AccuracyM  int32
+	Location   interface{}
+	ReportedAt time.Time
+}
+
 type TicketTier struct {
 	ID             string
 	EventID        string
@@ -649,11 +660,12 @@ type TicketTransfer struct {
 	ID          string
 	TicketID    string
 	FromUserID  string
-	ToUserID    string
+	ToUserID    *string
 	Status      string
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	RespondedAt *time.Time
+	ToEmail     *string
 }
 
 type TierSale struct {

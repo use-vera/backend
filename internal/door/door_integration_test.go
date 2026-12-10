@@ -337,3 +337,41 @@ func TestADoorOnlyChecksInItsOwnEvent(t *testing.T) {
 		t.Fatalf("the real holder was turned away: %v", in.Data)
 	}
 }
+
+func TestTheDoorChecksTheHolderIsAtTheVenue(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	fan := a.SignUp("Ada Obi")
+	stranger := a.SignUp("Stranger")
+	n := tonight(t, a, host, map[string]any{"geofenceRadiusM": 150})
+	tickets := buy(t, a, fan, n, 3)
+	where := func(tk ticket, who testapp.SignedIn, lat, lng float64) testapp.Response {
+		return a.Call("PUT", "/tickets/"+tk.id+"/location", who.Access, map[string]any{"latitude": lat, "longitude": lng, "accuracyM": 20})
+	}
+
+	// Only the holder can say where their ticket is.
+	where(tickets[0], stranger, 6.45, 3.39).Expect(t, 404, "NOT_FOUND")
+	where(tickets[0], fan, 0, 0).Expect(t, 400, "VALIDATION_FAILED")
+
+	// At the venue: in.
+	where(tickets[0], fan, 6.4501, 3.3901).Expect(t, 200, "")
+	if in := scan(a, host, n, map[string]any{"barcode": tickets[0].barcode}).Expect(t, 200, ""); in.Data["admitted"] != true {
+		t.Fatalf("at the venue: %v", in.Data)
+	}
+
+	// Across town: kept out, and told how far.
+	where(tickets[1], fan, 6.60, 3.35).Expect(t, 200, "")
+	away := scan(a, host, n, map[string]any{"barcode": tickets[1].barcode}).Expect(t, 200, "")
+	if away.Data["admitted"] != false || away.Data["reason"] != "away" || away.Data["distanceM"].(float64) < 10000 {
+		t.Fatalf("away: %v", away.Data)
+	}
+	// Staff who can see them at the door can let them in anyway.
+	if in := scan(a, host, n, map[string]any{"barcode": tickets[1].barcode, "override": true}).Expect(t, 200, ""); in.Data["admitted"] != true {
+		t.Fatalf("override: %v", in.Data)
+	}
+
+	// No location from the phone: no venue check.
+	if in := scan(a, host, n, map[string]any{"code": tickets[2].code}).Expect(t, 200, ""); in.Data["admitted"] != true {
+		t.Fatalf("no location: %v", in.Data)
+	}
+}

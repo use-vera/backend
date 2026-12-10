@@ -24,13 +24,19 @@ var errTransferNotFound = apierr.New(404, "TRANSFER_NOT_FOUND", "That offer isn'
 
 // Send offers a ticket to someone by id or @handle. It stays the sender's
 // until they accept, and can be used at the door until then.
-func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID, toUserID, toHandle string) (string, error) {
+// Recipient is who a ticket goes to: one of an account id, a handle, or an
+// email address (which may not have an account yet).
+type Recipient struct {
+	UserID, Handle, Email string
+}
+
+func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID string, to Recipient) (string, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return "", err
 	}
 	defer tx.Rollback(ctx)
-	transferID, err := s.SendWithin(ctx, tx, sender, ticketID, toUserID, toHandle)
+	transferID, err := s.send(ctx, tx, sender, ticketID, to)
 	if err != nil {
 		return "", err
 	}
@@ -40,13 +46,20 @@ func (s *Service) Send(ctx context.Context, sender auth.Principal, ticketID, toU
 // SendWithin offers a ticket inside the caller's transaction, for a feature
 // that records something with the offer (a Together share).
 func (s *Service) SendWithin(ctx context.Context, tx pgx.Tx, sender auth.Principal, ticketID, toUserID, toHandle string) (string, error) {
+	return s.send(ctx, tx, sender, ticketID, Recipient{UserID: toUserID, Handle: toHandle})
+}
+
+func (s *Service) send(ctx context.Context, tx pgx.Tx, sender auth.Principal, ticketID string, to Recipient) (string, error) {
 	params := ticketsdb.SendTicketParams{TicketID: ticketID, FromUserID: sender.UserID}
 	switch {
-	case toUserID != "":
-		params.ToUserID = &toUserID
-	case toHandle != "":
-		handle := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(toHandle), "@"))
+	case to.UserID != "":
+		params.ToUserID = &to.UserID
+	case to.Handle != "":
+		handle := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(to.Handle), "@"))
 		params.ToHandle = &handle
+	case to.Email != "":
+		email := strings.ToLower(strings.TrimSpace(to.Email))
+		params.ToEmail = &email
 	default:
 		return "", invalid("to", "Say who to send it to.")
 	}
@@ -62,6 +75,18 @@ func (s *Service) SendWithin(ctx context.Context, tx pgx.Tx, sender auth.Princip
 		return "", apierr.Conflict("TICKET_NOT_SENDABLE", "Only an unused ticket for a date still to come, not up for resale, can be sent.")
 	case !row.RecipientOk:
 		return "", apierr.New(404, "USER_NOT_FOUND", "We couldn't find that person.")
+	}
+	if row.InviteEmail != "" {
+		// No account yet: tell them by email. Signing up with this address
+		// is what lets them accept, so the link only opens the app.
+		if s.emails == nil {
+			return row.TransferID, nil
+		}
+		message := mail.TicketOffered(row.InviteEmail, row.SenderName, row.EventName, localTime(row.StartsAt, row.Timezone))
+		if err := s.emails.EnqueueEmail(ctx, tx, message); err != nil {
+			return "", err
+		}
+		return row.TransferID, nil
 	}
 	if err := s.notify(ctx, tx, notify.Notification{
 		UserID: row.RecipientID, ActorID: sender.UserID, EventID: row.EventID, Kind: notify.KindTicketReceived,
@@ -112,22 +137,24 @@ func (s *Service) Respond(ctx context.Context, user auth.Principal, transferID, 
 }
 
 type Transfer struct {
-	ID         string    `json:"id"`
-	TicketID   string    `json:"ticketId"`
-	Incoming   bool      `json:"incoming"`
-	FromName   string    `json:"fromName"`
-	FromHandle *string   `json:"fromHandle"`
-	FromAvatar string    `json:"fromAvatarUrl"`
-	ToName     string    `json:"toName"`
-	ToHandle   *string   `json:"toHandle"`
-	EventID    string    `json:"eventId"`
-	EventName  string    `json:"eventName"`
-	ImageURL   string    `json:"imageUrl"`
-	DateID     string    `json:"dateId"`
-	StartsAt   time.Time `json:"startsAt"`
-	TierName   string    `json:"tierName"`
-	CreatedAt  time.Time `json:"createdAt"`
-	ExpiresAt  time.Time `json:"expiresAt"`
+	ID         string  `json:"id"`
+	TicketID   string  `json:"ticketId"`
+	Incoming   bool    `json:"incoming"`
+	FromName   string  `json:"fromName"`
+	FromHandle *string `json:"fromHandle"`
+	FromAvatar string  `json:"fromAvatarUrl"`
+	ToName     string  `json:"toName"`
+	ToHandle   *string `json:"toHandle"`
+	// Set when it was sent to an email address with no account yet.
+	ToEmail   string    `json:"toEmail"`
+	EventID   string    `json:"eventId"`
+	EventName string    `json:"eventName"`
+	ImageURL  string    `json:"imageUrl"`
+	DateID    string    `json:"dateId"`
+	StartsAt  time.Time `json:"startsAt"`
+	TierName  string    `json:"tierName"`
+	CreatedAt time.Time `json:"createdAt"`
+	ExpiresAt time.Time `json:"expiresAt"`
 }
 
 func (s *Service) Transfers(ctx context.Context, user auth.Principal) ([]Transfer, error) {
@@ -138,7 +165,7 @@ func (s *Service) Transfers(ctx context.Context, user auth.Principal) ([]Transfe
 	out := make([]Transfer, 0, len(rows))
 	for _, r := range rows {
 		out = append(out, Transfer{ID: r.ID, TicketID: r.TicketID, Incoming: r.Incoming, FromName: r.FromName, FromHandle: r.FromHandle,
-			FromAvatar: r.FromAvatar, ToName: r.ToName, ToHandle: r.ToHandle, EventID: r.EventID, EventName: r.EventName, ImageURL: r.ImageUrl,
+			FromAvatar: r.FromAvatar, ToName: r.ToName, ToHandle: r.ToHandle, ToEmail: r.ToEmail, EventID: r.EventID, EventName: r.EventName, ImageURL: r.ImageUrl,
 			DateID: r.DateID, StartsAt: r.StartsAt, TierName: r.TierName, CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt})
 	}
 	return out, nil

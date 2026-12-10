@@ -79,10 +79,14 @@ func (s *Service) readBarcode(barcode string) (scanned, bool) {
 // ---- online ----
 
 type DoorAddOn struct {
-	Name     string `json:"name"`
-	Variant  string `json:"variant"`
-	Quantity int    `json:"quantity"`
-	Location string `json:"location"`
+	// OrderID and VariantID are what POST /events/{id}/add-ons/redeem takes.
+	OrderID   string `json:"orderId"`
+	VariantID string `json:"variantId"`
+	Redeemed  int    `json:"redeemed"`
+	Name      string `json:"name"`
+	Variant   string `json:"variant"`
+	Quantity  int    `json:"quantity"`
+	Location  string `json:"location"`
 }
 
 type Admitted struct {
@@ -103,17 +107,22 @@ type Admitted struct {
 //	not_valid: refunded or cancelled. too_early / too_late: outside the
 //	door window. date_cancelled: this date was called off. unknown_ticket.
 type Scan struct {
-	Admitted bool       `json:"admitted"`
-	Reason   string     `json:"reason,omitempty"`
-	Ticket   *Admitted  `json:"ticket,omitempty"`
-	Name     string     `json:"name,omitempty"`
-	UsedAt   *time.Time `json:"usedAt,omitempty"`
-	UsedBy   *string    `json:"usedBy,omitempty"`
+	Admitted bool   `json:"admitted"`
+	Reason   string `json:"reason,omitempty"`
+	// Reason "away": how far the holder's phone last said it was from the venue.
+	DistanceM *int32     `json:"distanceM,omitempty"`
+	Ticket    *Admitted  `json:"ticket,omitempty"`
+	Name      string     `json:"name,omitempty"`
+	UsedAt    *time.Time `json:"usedAt,omitempty"`
+	UsedBy    *string    `json:"usedBy,omitempty"`
 }
 
 type ScanInput struct {
 	Barcode string `json:"barcode"`
 	Code    string `json:"code"`
+	// Admit even though the holder's phone says they're away from the venue
+	// (staff can see them standing there).
+	Override bool `json:"override"`
 }
 
 func admitted(id, code, name, avatar, tier string, rawAddOns []byte) (Scan, error) {
@@ -140,7 +149,7 @@ func (s *Service) CheckIn(ctx context.Context, staff auth.Principal, dateID stri
 			return Scan{Reason: "wrong_date"}, nil
 		}
 		row, err := s.queries.CheckIn(ctx, doordb.CheckInParams{
-			StaffID: staff.UserID, TicketID: read.ticketID, DateID: dateID, Version: read.version, Late: late,
+			StaffID: staff.UserID, TicketID: read.ticketID, DateID: dateID, Version: read.version, Late: late, Override: in.Override,
 		})
 		if err == nil {
 			return admitted(row.ID, row.Code, row.Name, row.AvatarUrl, row.TierName, row.DoorAddOns)
@@ -156,7 +165,7 @@ func (s *Service) CheckIn(ctx context.Context, staff auth.Principal, dateID stri
 			return Scan{Reason: "unknown_ticket"}, nil
 		}
 		row, err := s.queries.CheckInByCode(ctx, doordb.CheckInByCodeParams{
-			StaffID: staff.UserID, Code: typed, DateID: dateID, Late: late,
+			StaffID: staff.UserID, Code: typed, DateID: dateID, Late: late, Override: in.Override,
 		})
 		if err == nil {
 			return admitted(row.ID, row.Code, row.Name, row.AvatarUrl, row.TierName, row.DoorAddOns)
@@ -204,11 +213,44 @@ func (s *Service) explain(ctx context.Context, staff auth.Principal, dateID stri
 		result.Reason = "too_early"
 	case now.After(row.EndsAt.Add(late)):
 		result.Reason = "too_late"
+	case row.DistanceM > row.GeofenceRadiusM:
+		result.Reason, result.DistanceM = "away", &row.DistanceM
 	default:
 		// It became valid between the two reads; scanning again will work.
 		result.Reason = "try_again"
 	}
 	return result, nil
+}
+
+// ---- the holder's location ----
+
+type LocationInput struct {
+	Latitude  float64 `json:"latitude"`
+	Longitude float64 `json:"longitude"`
+	AccuracyM float64 `json:"accuracyM"`
+}
+
+var errNoLocation = apierr.NotFound("That ticket isn't yours, or its door isn't open soon.")
+
+// ReportLocation keeps where the holder's phone is while their ticket is
+// open, so the door can tell they're at the venue. Only the latest point is
+// kept, and only near the event's time.
+func (s *Service) ReportLocation(ctx context.Context, holder auth.Principal, ticketID string, in LocationInput) error {
+	if in.Latitude < -90 || in.Latitude > 90 || in.Longitude < -180 || in.Longitude > 180 || (in.Latitude == 0 && in.Longitude == 0) {
+		return apierr.BadRequest("VALIDATION_FAILED", "That location doesn't look right.")
+	}
+	accuracy := int32(min(max(in.AccuracyM, 0), 5000))
+	n, err := s.queries.ReportTicketLocation(ctx, doordb.ReportTicketLocationParams{
+		Latitude: in.Latitude, Longitude: in.Longitude, AccuracyM: accuracy,
+		TicketID: ticketID, HolderID: holder.UserID, Late: staysOpen(),
+	})
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return errNoLocation
+	}
+	return nil
 }
 
 // ---- offline ----
