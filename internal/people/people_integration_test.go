@@ -42,6 +42,10 @@ func TestFollowingAndProfiles(t *testing.T) {
 	// Chidi follows Bola, so Bola is a mutual when Chidi looks at Ada.
 	a.Call("POST", "/people/"+bola.UserID+"/follow", chidi.Access, nil).Expect(t, 200, "")
 	profile := a.Call("GET", "/people/@"+adaHandle, chidi.Access, nil).Expect(t, 200, "")
+	// Clients that encode the @ (encodeURIComponent) find the same person.
+	if encoded := a.Call("GET", "/people/%40"+adaHandle, chidi.Access, nil).Expect(t, 200, ""); encoded.Data["person"].(map[string]any)["handle"] != adaHandle {
+		t.Fatalf("by %%40handle: %v", encoded.Data)
+	}
 	person := profile.Data["person"].(map[string]any)
 	mutuals := profile.Data["mutuals"].(map[string]any)
 	if person["id"] != ada.UserID || mutuals["count"] != float64(1) || fmt.Sprint(mutuals["names"]) != "[Bola Ade]" {

@@ -2,6 +2,7 @@ package people
 
 import (
 	"net/http"
+	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
@@ -104,6 +105,10 @@ func (h *Handlers) profile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	raw := chi.URLParam(r, "ref")
+	// The router hands over the path as sent, so "@" may still be "%40".
+	if decoded, err := url.PathUnescape(raw); err == nil {
+		raw = decoded
+	}
 	var ref Ref
 	switch handle := strings.ToLower(strings.TrimPrefix(raw, "@")); {
 	case uuidLike.MatchString(raw):
