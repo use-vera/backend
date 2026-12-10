@@ -56,6 +56,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Get("/tickets/{ticketID}", h.ticket)
 		r.Post("/events/{eventID}/dates/{dateID}/waitlist", h.joinWaitlist)
 		r.Delete("/events/{eventID}/dates/{dateID}/waitlist", h.leaveWaitlist)
+		r.Get("/me/waitlists", h.myWaitlists)
 		r.Get("/events/{eventID}/add-ons", h.addOns)
 		r.Post("/tickets/{ticketID}/send", h.send)
 		r.Get("/me/transfers", h.transfers)
@@ -514,6 +515,19 @@ func (h *Handlers) leaveWaitlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, map[string]bool{"onWaitlist": false})
+}
+
+func (h *Handlers) myWaitlists(w http.ResponseWriter, r *http.Request) {
+	p, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	items, err := h.service.MyWaitlists(r.Context(), p)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (h *Handlers) send(w http.ResponseWriter, r *http.Request) {

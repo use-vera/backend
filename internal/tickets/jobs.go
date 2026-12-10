@@ -68,6 +68,41 @@ func (s *Service) LeaveWaitlist(ctx context.Context, viewer auth.Principal, date
 	return s.queries.LeaveWaitlist(ctx, ticketsdb.LeaveWaitlistParams{DateID: dateID, UserID: viewer.UserID})
 }
 
+// WaitlistEntry is one date someone is waiting on. Position is their place
+// in line, or null once they've been told seats came back.
+type WaitlistEntry struct {
+	EventID    string     `json:"eventId"`
+	DateID     string     `json:"dateId"`
+	EventName  string     `json:"eventName"`
+	StartsAt   time.Time  `json:"startsAt"`
+	Quantity   int16      `json:"quantity"`
+	Status     string     `json:"status"`
+	Position   *int32     `json:"position"`
+	JoinedAt   time.Time  `json:"joinedAt"`
+	NotifiedAt *time.Time `json:"notifiedAt"`
+}
+
+// MyWaitlists lists the coming dates someone is waiting on, soonest first.
+func (s *Service) MyWaitlists(ctx context.Context, viewer auth.Principal) ([]WaitlistEntry, error) {
+	rows, err := s.queries.MyWaitlists(ctx, viewer.UserID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]WaitlistEntry, 0, len(rows))
+	for _, row := range rows {
+		entry := WaitlistEntry{EventID: row.EventID, DateID: row.DateID, EventName: row.EventName, StartsAt: row.StartsAt,
+			Quantity: row.Quantity, Status: "waiting", JoinedAt: row.CreatedAt, NotifiedAt: row.NotifiedAt}
+		if row.NotifiedAt != nil {
+			entry.Status = "notified"
+		} else {
+			position := row.Position
+			entry.Position = &position
+		}
+		out = append(out, entry)
+	}
+	return out, nil
+}
+
 // NotifyWaitlists emails people whose sold-out date has seats again. The
 // worker runs it every minute; each person is told once.
 func (s *Service) NotifyWaitlists(ctx context.Context) (int, error) {

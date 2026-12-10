@@ -1211,3 +1211,19 @@ JOIN orders o ON o.id = oa.order_id AND o.event_id = sqlc.arg('event_id')::uuid
 JOIN events e ON e.id = o.event_id
 JOIN event_occurrences d ON d.id = o.date_id
 WHERE oa.order_id = sqlc.arg('order_id')::uuid AND oa.variant_id = sqlc.arg('variant_id')::uuid;
+
+-- name: MyWaitlists :many
+-- The dates someone is waiting on, soonest first, with their place in line
+-- (null once they've been told seats came back).
+SELECT w.date_id, w.event_id, e.name AS event_name, d.starts_at, w.quantity, w.created_at, w.notified_at,
+    -- 0 once told; the service shows that as no place in line.
+    CASE WHEN w.notified_at IS NULL THEN (
+        SELECT count(*) FROM waitlist_entries o
+        WHERE o.date_id = w.date_id AND o.notified_at IS NULL AND (o.created_at, o.user_id) <= (w.created_at, w.user_id))
+    ELSE 0 END::integer AS position
+FROM waitlist_entries w
+JOIN event_occurrences d ON d.id = w.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+JOIN events e ON e.id = w.event_id AND e.status = 'published'
+WHERE w.user_id = $1
+ORDER BY d.starts_at, w.date_id
+LIMIT 100;

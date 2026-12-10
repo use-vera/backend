@@ -1189,6 +1189,14 @@ paths:
       responses:
         "200": { description: "code, appliesTo, unitPrice (for tickets)" }
 
+  /v2/me/waitlists:
+    get:
+      summary: The dates you're waiting on
+      description: >
+        Coming dates of published events, soonest first (up to 100). status is waiting (position is your place in line, from 1) or notified (seats came back and you were told; position is null).
+      responses:
+        "200": { description: "items (eventId, dateId, eventName, startsAt, quantity, status, position, joinedAt, notifiedAt)" }
+
   /v2/events/{eventId}/dates/{dateId}/waitlist:
     post:
       summary: Wait for a sold-out date

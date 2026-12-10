@@ -189,6 +189,32 @@ func TestWaitlistAndReceipts(t *testing.T) {
 		t.Fatal("the page should show the waiter is waiting")
 	}
 
+	// Your waitlists, with your place in line.
+	second := a.SignUp("Second")
+	a.Call("POST", "/events/"+e.id+"/dates/"+e.dateID+"/waitlist", second.Access, nil).Expect(t, 200, "")
+	waitlists := func(who testapp.SignedIn) []any {
+		r := a.Call("GET", "/me/waitlists", who.Access, nil).Expect(t, 200, "")
+		if r.Queries > 3 {
+			t.Fatalf("listing waitlists took %d queries", r.Queries)
+		}
+		return r.Data["items"].([]any)
+	}
+	inLine := waitlists(second)
+	if len(inLine) != 1 || inLine[0].(map[string]any)["position"] != float64(2) || inLine[0].(map[string]any)["status"] != "waiting" ||
+		inLine[0].(map[string]any)["eventId"] != e.id || inLine[0].(map[string]any)["dateId"] != e.dateID || inLine[0].(map[string]any)["eventName"] == "" {
+		t.Fatalf("second in line: %v", inLine)
+	}
+	if first := waitlists(waiter); len(first) != 1 || first[0].(map[string]any)["position"] != float64(1) {
+		t.Fatalf("first in line: %v", first)
+	}
+	if len(waitlists(buyer)) != 0 {
+		t.Fatal("the buyer isn't waiting on anything")
+	}
+	a.Call("DELETE", "/events/"+e.id+"/dates/"+e.dateID+"/waitlist", second.Access, nil).Expect(t, 200, "")
+	if len(waitlists(second)) != 0 {
+		t.Fatal("leaving should take the date off the list")
+	}
+
 	// Nobody is told while the seat is taken.
 	if told, _ := a.Tickets.NotifyWaitlists(context.Background()); told != 0 {
 		t.Fatalf("told %d with no seats free", told)
@@ -200,6 +226,9 @@ func TestWaitlistAndReceipts(t *testing.T) {
 	}
 	if !strings.HasPrefix(a.Outbox.Last(t, waiter.Email).Subject, "Tickets are back") {
 		t.Fatal("the waiter wasn't emailed")
+	}
+	if told := waitlists(waiter); len(told) != 1 || told[0].(map[string]any)["status"] != "notified" || told[0].(map[string]any)["position"] != nil {
+		t.Fatalf("after being told: %v", told)
 	}
 	a.Outbox.Forget(waiter.Email)
 	a.Tickets.NotifyWaitlists(context.Background())

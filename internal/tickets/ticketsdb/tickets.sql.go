@@ -1826,6 +1826,63 @@ func (q *Queries) MyTickets(ctx context.Context, arg MyTicketsParams) ([]MyTicke
 	return items, nil
 }
 
+const myWaitlists = `-- name: MyWaitlists :many
+SELECT w.date_id, w.event_id, e.name AS event_name, d.starts_at, w.quantity, w.created_at, w.notified_at,
+    -- 0 once told; the service shows that as no place in line.
+    CASE WHEN w.notified_at IS NULL THEN (
+        SELECT count(*) FROM waitlist_entries o
+        WHERE o.date_id = w.date_id AND o.notified_at IS NULL AND (o.created_at, o.user_id) <= (w.created_at, w.user_id))
+    ELSE 0 END::integer AS position
+FROM waitlist_entries w
+JOIN event_occurrences d ON d.id = w.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+JOIN events e ON e.id = w.event_id AND e.status = 'published'
+WHERE w.user_id = $1
+ORDER BY d.starts_at, w.date_id
+LIMIT 100
+`
+
+type MyWaitlistsRow struct {
+	DateID     string
+	EventID    string
+	EventName  string
+	StartsAt   time.Time
+	Quantity   int16
+	CreatedAt  time.Time
+	NotifiedAt *time.Time
+	Position   int32
+}
+
+// The dates someone is waiting on, soonest first, with their place in line
+// (null once they've been told seats came back).
+func (q *Queries) MyWaitlists(ctx context.Context, userID string) ([]MyWaitlistsRow, error) {
+	rows, err := q.db.Query(ctx, myWaitlists, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MyWaitlistsRow
+	for rows.Next() {
+		var i MyWaitlistsRow
+		if err := rows.Scan(
+			&i.DateID,
+			&i.EventID,
+			&i.EventName,
+			&i.StartsAt,
+			&i.Quantity,
+			&i.CreatedAt,
+			&i.NotifiedAt,
+			&i.Position,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const placeBid = `-- name: PlaceBid :one
 WITH listing AS (
     SELECT l.id, l.price_kobo FROM resale_listings l
