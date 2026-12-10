@@ -17,7 +17,7 @@ FROM events e WHERE e.id = sqlc.arg('event_id')::uuid;
 -- A page of posts newest first, or just one (post_id), with the author,
 -- the media in order, counts, and whether the viewer liked each.
 SELECT
-    p.id, p.event_id, p.author_id, p.caption, p.like_count, p.comment_count, p.created_at, p.edited_at,
+    p.id, p.event_id, e.name AS event_name, p.author_id, p.caption, p.like_count, p.comment_count, p.created_at, p.edited_at,
     a.full_name AS author_full_name, a.handle AS author_handle, a.avatar_url AS author_avatar_url,
     EXISTS (SELECT 1 FROM event_post_likes l WHERE l.post_id = p.id AND l.user_id = sqlc.arg('viewer_id')::uuid) AS liked,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('kind', m.kind, 'url', m.url, 'width', m.width, 'height', m.height, 'durationMs', m.duration_ms) ORDER BY m.position)
@@ -28,6 +28,31 @@ LEFT JOIN users a ON a.id = p.author_id
 WHERE p.created_at > now() - interval '14 days'
   AND (sqlc.narg('post_id')::uuid IS NOT NULL OR p.event_id = sqlc.narg('event_id')::uuid)
   AND (sqlc.narg('post_id')::uuid IS NULL OR p.id = sqlc.narg('post_id')::uuid)
+  AND (p.author_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = p.author_id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)
+         OR (b.blocker_id = sqlc.arg('viewer_id')::uuid AND b.blocked_id = p.author_id)))
+  AND (sqlc.narg('before_at')::timestamptz IS NULL
+       OR (p.created_at, p.id) < (sqlc.narg('before_at')::timestamptz, sqlc.narg('before_id')::uuid))
+ORDER BY p.created_at DESC, p.id DESC
+LIMIT sqlc.arg('row_limit');
+
+-- name: PersonPosts :many
+-- A person's posts (authored), or the posts on events they host (hosted),
+-- newest first, across events the viewer can see. Same columns as
+-- FeedPosts, so both read the same way.
+SELECT
+    p.id, p.event_id, e.name AS event_name, p.author_id, p.caption, p.like_count, p.comment_count, p.created_at, p.edited_at,
+    a.full_name AS author_full_name, a.handle AS author_handle, a.avatar_url AS author_avatar_url,
+    EXISTS (SELECT 1 FROM event_post_likes l WHERE l.post_id = p.id AND l.user_id = sqlc.arg('viewer_id')::uuid) AS liked,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('kind', m.kind, 'url', m.url, 'width', m.width, 'height', m.height, 'durationMs', m.duration_ms) ORDER BY m.position)
+              FROM event_post_media m WHERE m.post_id = p.id), '[]')::jsonb AS media
+FROM event_posts p
+JOIN events e ON e.id = p.event_id AND (e.status <> 'draft' OR e.organizer_id = sqlc.arg('viewer_id')::uuid)
+LEFT JOIN users a ON a.id = p.author_id
+WHERE p.created_at > now() - interval '14 days'
+  AND CASE WHEN sqlc.arg('hosted')::boolean THEN e.organizer_id = sqlc.arg('person_id')::uuid
+           ELSE p.author_id = sqlc.arg('person_id')::uuid END
   AND (p.author_id IS NULL OR NOT EXISTS (
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = p.author_id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)

@@ -22,13 +22,15 @@ FROM jsonb_to_recordset(sqlc.arg('checked')::jsonb)
 WHERE u.id = c.id AND u.user_id = sqlc.arg('user_id')::uuid AND u.used_at IS NULL;
 
 -- name: DeleteStaleUploads :execrows
--- Permissions never used; any file that was sent goes in the trash.
+-- Permissions never used. A post file that was sent goes in the trash.
+-- Profile and event pictures are used by address, never claimed, so their
+-- files stay: only the permission goes.
 WITH stale AS (
     DELETE FROM uploads WHERE used_at IS NULL AND created_at < now() - interval '2 days'
-    RETURNING public_id, resource_type
+    RETURNING public_id, resource_type, purpose
 )
 INSERT INTO cloudinary_trash (public_id, resource_type)
-SELECT public_id, resource_type FROM stale
+SELECT public_id, resource_type FROM stale WHERE purpose = 'post_media'
 ON CONFLICT (public_id) DO NOTHING;
 
 -- name: TrashUpload :exec

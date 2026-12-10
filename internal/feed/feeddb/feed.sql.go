@@ -324,7 +324,7 @@ func (q *Queries) FeedAccess(ctx context.Context, arg FeedAccessParams) (FeedAcc
 
 const feedPosts = `-- name: FeedPosts :many
 SELECT
-    p.id, p.event_id, p.author_id, p.caption, p.like_count, p.comment_count, p.created_at, p.edited_at,
+    p.id, p.event_id, e.name AS event_name, p.author_id, p.caption, p.like_count, p.comment_count, p.created_at, p.edited_at,
     a.full_name AS author_full_name, a.handle AS author_handle, a.avatar_url AS author_avatar_url,
     EXISTS (SELECT 1 FROM event_post_likes l WHERE l.post_id = p.id AND l.user_id = $1::uuid) AS liked,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('kind', m.kind, 'url', m.url, 'width', m.width, 'height', m.height, 'durationMs', m.duration_ms) ORDER BY m.position)
@@ -357,6 +357,7 @@ type FeedPostsParams struct {
 type FeedPostsRow struct {
 	ID              string
 	EventID         string
+	EventName       string
 	AuthorID        *string
 	Caption         string
 	LikeCount       int32
@@ -391,6 +392,101 @@ func (q *Queries) FeedPosts(ctx context.Context, arg FeedPostsParams) ([]FeedPos
 		if err := rows.Scan(
 			&i.ID,
 			&i.EventID,
+			&i.EventName,
+			&i.AuthorID,
+			&i.Caption,
+			&i.LikeCount,
+			&i.CommentCount,
+			&i.CreatedAt,
+			&i.EditedAt,
+			&i.AuthorFullName,
+			&i.AuthorHandle,
+			&i.AuthorAvatarUrl,
+			&i.Liked,
+			&i.Media,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const personPosts = `-- name: PersonPosts :many
+SELECT
+    p.id, p.event_id, e.name AS event_name, p.author_id, p.caption, p.like_count, p.comment_count, p.created_at, p.edited_at,
+    a.full_name AS author_full_name, a.handle AS author_handle, a.avatar_url AS author_avatar_url,
+    EXISTS (SELECT 1 FROM event_post_likes l WHERE l.post_id = p.id AND l.user_id = $1::uuid) AS liked,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('kind', m.kind, 'url', m.url, 'width', m.width, 'height', m.height, 'durationMs', m.duration_ms) ORDER BY m.position)
+              FROM event_post_media m WHERE m.post_id = p.id), '[]')::jsonb AS media
+FROM event_posts p
+JOIN events e ON e.id = p.event_id AND (e.status <> 'draft' OR e.organizer_id = $1::uuid)
+LEFT JOIN users a ON a.id = p.author_id
+WHERE p.created_at > now() - interval '14 days'
+  AND CASE WHEN $2::boolean THEN e.organizer_id = $3::uuid
+           ELSE p.author_id = $3::uuid END
+  AND (p.author_id IS NULL OR NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = p.author_id AND b.blocked_id = $1::uuid)
+         OR (b.blocker_id = $1::uuid AND b.blocked_id = p.author_id)))
+  AND ($4::timestamptz IS NULL
+       OR (p.created_at, p.id) < ($4::timestamptz, $5::uuid))
+ORDER BY p.created_at DESC, p.id DESC
+LIMIT $6
+`
+
+type PersonPostsParams struct {
+	ViewerID string
+	Hosted   bool
+	PersonID string
+	BeforeAt *time.Time
+	BeforeID *string
+	RowLimit int32
+}
+
+type PersonPostsRow struct {
+	ID              string
+	EventID         string
+	EventName       string
+	AuthorID        *string
+	Caption         string
+	LikeCount       int32
+	CommentCount    int32
+	CreatedAt       time.Time
+	EditedAt        *time.Time
+	AuthorFullName  *string
+	AuthorHandle    *string
+	AuthorAvatarUrl *string
+	Liked           bool
+	Media           []byte
+}
+
+// A person's posts (authored), or the posts on events they host (hosted),
+// newest first, across events the viewer can see. Same columns as
+// FeedPosts, so both read the same way.
+func (q *Queries) PersonPosts(ctx context.Context, arg PersonPostsParams) ([]PersonPostsRow, error) {
+	rows, err := q.db.Query(ctx, personPosts,
+		arg.ViewerID,
+		arg.Hosted,
+		arg.PersonID,
+		arg.BeforeAt,
+		arg.BeforeID,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PersonPostsRow
+	for rows.Next() {
+		var i PersonPostsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.EventID,
+			&i.EventName,
 			&i.AuthorID,
 			&i.Caption,
 			&i.LikeCount,

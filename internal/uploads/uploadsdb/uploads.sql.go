@@ -64,14 +64,16 @@ func (q *Queries) CreateUpload(ctx context.Context, arg CreateUploadParams) (str
 const deleteStaleUploads = `-- name: DeleteStaleUploads :execrows
 WITH stale AS (
     DELETE FROM uploads WHERE used_at IS NULL AND created_at < now() - interval '2 days'
-    RETURNING public_id, resource_type
+    RETURNING public_id, resource_type, purpose
 )
 INSERT INTO cloudinary_trash (public_id, resource_type)
-SELECT public_id, resource_type FROM stale
+SELECT public_id, resource_type FROM stale WHERE purpose = 'post_media'
 ON CONFLICT (public_id) DO NOTHING
 `
 
-// Permissions never used; any file that was sent goes in the trash.
+// Permissions never used. A post file that was sent goes in the trash.
+// Profile and event pictures are used by address, never claimed, so their
+// files stay: only the permission goes.
 func (q *Queries) DeleteStaleUploads(ctx context.Context) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteStaleUploads)
 	if err != nil {

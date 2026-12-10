@@ -25,7 +25,15 @@ import (
 // Purpose says what a file is for. Each has its own folder and rules.
 type Purpose string
 
-const PurposePostMedia Purpose = "post_media"
+const (
+	PurposePostMedia Purpose = "post_media"
+	// Profile pictures and event pictures: the app uses the file's
+	// res.cloudinary.com address directly, as avatarUrl or imageUrl.
+	PurposeAvatar     Purpose = "avatar"
+	PurposeEventImage Purpose = "event_image"
+)
+
+var pictureFormats = map[string][]string{"image": {"jpg", "jpeg", "png", "webp", "heic"}}
 
 type rules struct {
 	folder  string
@@ -44,6 +52,8 @@ var purposes = map[Purpose]rules{
 		},
 		maxBytes: map[string]int64{"image": 15 << 20, "video": 100 << 20},
 	},
+	PurposeAvatar:     {folder: "vera/avatars", formats: pictureFormats, maxBytes: map[string]int64{"image": 10 << 20}},
+	PurposeEventImage: {folder: "vera/events", formats: pictureFormats, maxBytes: map[string]int64{"image": 15 << 20}},
 }
 
 // signatureLife is how long a permission can be used to send the file.

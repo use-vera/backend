@@ -66,7 +66,21 @@ func TestUploadPermissionsAreSignedForOneServerNamedFile(t *testing.T) {
 			}
 		}
 	}
+	// Pictures for a profile or an event: images only, in their own folders.
+	for purpose, folder := range map[string]string{"avatar": "vera/avatars/", "event_image": "vera/events/"} {
+		picture := a.Call("POST", "/uploads", ada.Access, map[string]any{"purpose": purpose, "kind": "image"}).Expect(t, 201, "").Data
+		pictureFields := picture["fields"].(map[string]any)
+		if !strings.HasPrefix(pictureFields["public_id"].(string), folder+ada.UserID+"/") || pictureFields["allowed_formats"] != "jpg,jpeg,png,webp,heic" {
+			t.Fatalf("%s fields: %v", purpose, pictureFields)
+		}
+		a.Call("POST", "/uploads", ada.Access, map[string]any{"purpose": purpose, "kind": "video"}).Expect(t, 400, "VALIDATION_FAILED")
+	}
 	a.Call("POST", "/uploads", ada.Access, map[string]any{"purpose": "avatar_maybe", "kind": "image"}).Expect(t, 400, "VALIDATION_FAILED")
+	// A profile picture can't be slipped into a post.
+	e := hostEvent(t, a, ada, true)
+	avatar := a.Call("POST", "/uploads", ada.Access, map[string]any{"purpose": "avatar", "kind": "image"}).Expect(t, 201, "").Data
+	a.Cloudinary.Upload(avatar, "image", "jpg", 1<<20)
+	post(t, a, ada, e, map[string]any{"caption": "hi", "uploadIds": []string{avatar["uploadId"].(string)}}).Expect(t, 400, "UPLOAD_NOT_FOUND")
 	a.Call("POST", "/uploads", ada.Access, map[string]any{"purpose": "post_media", "kind": "pdf"}).Expect(t, 400, "VALIDATION_FAILED")
 	a.Call("POST", "/uploads", "", map[string]any{"purpose": "post_media", "kind": "image"}).Expect(t, 401, "UNAUTHORIZED")
 }
@@ -286,4 +300,73 @@ func TestFilesLeaveCloudinaryWhenTheyreNotNeeded(t *testing.T) {
 			t.Fatalf("%s wasn't deleted from Cloudinary (deleted: %v)", want, deleted)
 		}
 	}
+}
+
+func TestAPersonsPostsAcrossEvents(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	otherHost := a.SignUp("Other Host")
+	fan := a.SignUp("Fan")
+	viewer := a.SignUp("Viewer")
+	first := hostEvent(t, a, host, true)
+	second := hostEvent(t, a, otherHost, true)
+	attend(t, a, first, fan)
+	attend(t, a, second, fan)
+	post(t, a, fan, first, map[string]any{"caption": "first night"}).Expect(t, 201, "")
+	post(t, a, fan, second, map[string]any{"caption": "second night"}).Expect(t, 201, "")
+	post(t, a, host, first, map[string]any{"caption": "doors at 8"}).Expect(t, 201, "")
+
+	captions := func(r testapp.Response) []string {
+		out := []string{}
+		for _, item := range r.Data["posts"].([]any) {
+			p := item.(map[string]any)
+			if p["eventName"] != "Feed Night" {
+				t.Fatalf("post without its event's name: %v", p)
+			}
+			out = append(out, p["caption"].(string))
+		}
+		return out
+	}
+
+	// What someone posted, on any event, newest first.
+	authored := a.Call("GET", "/people/"+fan.UserID+"/posts", viewer.Access, nil).Expect(t, 200, "")
+	if got := captions(authored); len(got) != 2 || got[0] != "second night" || got[1] != "first night" {
+		t.Fatalf("authored: %v", got)
+	}
+	if authored.Queries > 3 {
+		t.Fatalf("listing took %d queries", authored.Queries)
+	}
+	if got := captions(a.Call("GET", "/people/me/posts", fan.Access, nil).Expect(t, 200, "")); len(got) != 2 {
+		t.Fatalf("me: %v", got)
+	}
+
+	// What was posted on the events someone hosts, by anyone.
+	hosted := a.Call("GET", "/people/"+host.UserID+"/posts?scope=hosted", viewer.Access, nil).Expect(t, 200, "")
+	if got := captions(hosted); len(got) != 2 || got[0] != "doors at 8" || got[1] != "first night" {
+		t.Fatalf("hosted: %v", got)
+	}
+
+	// Paging follows the cursor.
+	firstPage := a.Call("GET", "/people/"+fan.UserID+"/posts?limit=1", viewer.Access, nil).Expect(t, 200, "")
+	next, _ := firstPage.Data["nextCursor"].(string)
+	if len(captions(firstPage)) != 1 || next == "" {
+		t.Fatalf("first page: %v", firstPage.Data)
+	}
+	rest := a.Call("GET", "/people/"+fan.UserID+"/posts?limit=1&cursor="+next, viewer.Access, nil).Expect(t, 200, "")
+	if got := captions(rest); len(got) != 1 || got[0] != "first night" {
+		t.Fatalf("second page: %v", got)
+	}
+
+	// Someone blocked either way drops out.
+	a.Call("POST", "/people/"+fan.UserID+"/block", viewer.Access, nil).Expect(t, 200, "")
+	if got := captions(a.Call("GET", "/people/"+host.UserID+"/posts?scope=hosted", viewer.Access, nil).Expect(t, 200, "")); len(got) != 1 || got[0] != "doors at 8" {
+		t.Fatalf("hosted after a block: %v", got)
+	}
+	if got := captions(a.Call("GET", "/people/"+fan.UserID+"/posts", viewer.Access, nil).Expect(t, 200, "")); len(got) != 0 {
+		t.Fatalf("a blocked person's posts: %v", got)
+	}
+
+	a.Call("GET", "/people/not-an-id/posts", viewer.Access, nil).Expect(t, 404, "PERSON_NOT_FOUND")
+	a.Call("GET", "/people/"+fan.UserID+"/posts?scope=liked", viewer.Access, nil).Expect(t, 400, "VALIDATION_FAILED")
+	a.Call("GET", "/people/"+fan.UserID+"/posts", "", nil).Expect(t, 401, "UNAUTHORIZED")
 }

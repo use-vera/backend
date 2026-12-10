@@ -2078,7 +2078,7 @@ paths:
               additionalProperties: false
               required: [purpose, kind]
               properties:
-                purpose: { type: string, enum: [post_media] }
+                purpose: { type: string, enum: [post_media, avatar, event_image], description: "avatar and event_image are images only; use the uploaded file's secure_url as avatarUrl or imageUrl." }
                 kind: { type: string, enum: [image, video] }
       responses:
         "201": { description: "uploadId, url, fields (api_key, timestamp, public_id, allowed_formats, overwrite, signature), expiresAt, maxBytes" }
@@ -2095,7 +2095,7 @@ paths:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 30, default: 10 } }
       responses:
-        "200": { description: "canPost, posts (id, eventId, author, caption, media, likeCount, commentCount, likedByMe, createdAt, editedAt, expiresAt), nextCursor" }
+        "200": { description: "canPost, posts (id, eventId, eventName, author, caption, media, likeCount, commentCount, likedByMe, createdAt, editedAt, expiresAt), nextCursor" }
         "404": { description: "EVENT_NOT_FOUND" }
     post:
       summary: Post to an event's feed
@@ -2118,6 +2118,22 @@ paths:
         "400": { description: "VALIDATION_FAILED, UPLOAD_NOT_FOUND, UPLOAD_NOT_FINISHED, UPLOAD_TOO_LARGE, UPLOAD_REJECTED" }
         "403": { description: "TICKET_REQUIRED" }
         "404": { description: "EVENT_NOT_FOUND" }
+
+  /v2/people/{userId}/posts:
+    parameters:
+      - { name: userId, in: path, required: true, description: 'A person''s id, or "me".', schema: { type: string } }
+    get:
+      summary: A person's posts across events
+      description: >
+        scope=authored (the default) is what this person posted; scope=hosted is what anyone posted on the events they host. Newest first, last 14 days, on events you can see; people you blocked or who blocked you are left out.
+      parameters:
+        - { name: scope, in: query, schema: { type: string, enum: [authored, hosted], default: authored } }
+        - { name: cursor, in: query, schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 12 } }
+      responses:
+        "200": { description: "posts (as in an event's feed, with eventName), nextCursor" }
+        "400": { description: "VALIDATION_FAILED" }
+        "404": { description: "PERSON_NOT_FOUND" }
 
   /v2/posts/{postId}:
     parameters:

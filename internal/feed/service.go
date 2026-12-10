@@ -87,6 +87,7 @@ type Media struct {
 type Post struct {
 	ID           string     `json:"id"`
 	EventID      string     `json:"eventId"`
+	EventName    string     `json:"eventName"`
 	Author       *Person    `json:"author"`
 	Caption      string     `json:"caption"`
 	Media        []Media    `json:"media"`
@@ -114,7 +115,7 @@ func person(id, fullName, handle, avatarURL *string) *Person {
 
 func postFrom(row feeddb.FeedPostsRow) (Post, error) {
 	post := Post{
-		ID: row.ID, EventID: row.EventID, Caption: row.Caption, LikeCount: row.LikeCount, CommentCount: row.CommentCount,
+		ID: row.ID, EventID: row.EventID, EventName: row.EventName, Caption: row.Caption, LikeCount: row.LikeCount, CommentCount: row.CommentCount,
 		LikedByMe: row.Liked, CreatedAt: row.CreatedAt, EditedAt: row.EditedAt, ExpiresAt: row.CreatedAt.Add(keepFor),
 		Author: person(row.AuthorID, row.AuthorFullName, row.AuthorHandle, row.AuthorAvatarUrl),
 	}
@@ -175,6 +176,45 @@ func (s *Service) Feed(ctx context.Context, viewer auth.Principal, eventID, rawC
 		post, err := postFrom(row)
 		if err != nil {
 			return Page{}, err
+		}
+		page.Posts = append(page.Posts, post)
+	}
+	return page, nil
+}
+
+// PeoplePosts is a page of posts across events: someone's own, or the
+// ones on the events they host.
+type PeoplePosts struct {
+	Posts      []Post  `json:"posts"`
+	NextCursor *string `json:"nextCursor"`
+}
+
+// PersonPosts lists what a person posted (hosted false) or what was posted
+// on the events they host (hosted true), on events the viewer can see.
+func (s *Service) PersonPosts(ctx context.Context, viewer auth.Principal, personID string, hosted bool, rawCursor string, limit int32) (PeoplePosts, error) {
+	params := feeddb.PersonPostsParams{ViewerID: viewer.UserID, PersonID: personID, Hosted: hosted, RowLimit: limit + 1}
+	if rawCursor != "" {
+		at, id, err := cursor.Decode(rawCursor)
+		if err != nil {
+			return PeoplePosts{}, errBadCursor
+		}
+		params.BeforeAt, params.BeforeID = at, id
+	}
+	rows, err := s.queries.PersonPosts(ctx, params)
+	if err != nil {
+		return PeoplePosts{}, err
+	}
+	page := PeoplePosts{Posts: make([]Post, 0, len(rows))}
+	if len(rows) > int(limit) {
+		rows = rows[:limit]
+		last := rows[len(rows)-1]
+		next := cursor.Encode(last.CreatedAt, last.ID)
+		page.NextCursor = &next
+	}
+	for _, row := range rows {
+		post, err := postFrom(feeddb.FeedPostsRow(row))
+		if err != nil {
+			return PeoplePosts{}, err
 		}
 		page.Posts = append(page.Posts, post)
 	}

@@ -39,6 +39,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Use(auth.Require(h.tokens, h.sessions))
 		r.Get("/events/{eventID}/feed", h.feed)
 		r.With(h.limiter.Middleware(limitPost, principalKey)).Post("/events/{eventID}/feed", h.create)
+		r.Get("/people/{userID}/posts", h.personPosts)
 		r.Get("/posts/{postID}", h.post)
 		r.Patch("/posts/{postID}", h.edit)
 		r.Delete("/posts/{postID}", h.delete)
@@ -99,6 +100,43 @@ func (h *Handlers) feed(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page, err := h.service.Feed(r.Context(), p, eventID, r.URL.Query().Get("cursor"), limit)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, page)
+}
+
+var errPersonNotFound = apierr.New(404, "PERSON_NOT_FOUND", "That person doesn't exist.")
+
+// personPosts: ?scope=authored (default) for what someone posted, or
+// hosted for what was posted on the events they host. "me" is the viewer.
+func (h *Handlers) personPosts(w http.ResponseWriter, r *http.Request) {
+	p, ok := principal(w, r)
+	if !ok {
+		return
+	}
+	personID := p.UserID
+	if chi.URLParam(r, "userID") != "me" {
+		if personID, ok = pathID(w, r, "userID", errPersonNotFound); !ok {
+			return
+		}
+	}
+	var hosted bool
+	switch r.URL.Query().Get("scope") {
+	case "", "authored":
+	case "hosted":
+		hosted = true
+	default:
+		httpx.Error(w, r, apierr.BadRequest("VALIDATION_FAILED", "scope is authored or hosted.").WithDetails(map[string]string{"field": "scope"}))
+		return
+	}
+	limit, err := limitParam(r, 12, 50)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	page, err := h.service.PersonPosts(r.Context(), p, personID, hosted, r.URL.Query().Get("cursor"), limit)
 	if err != nil {
 		httpx.Error(w, r, err)
 		return
