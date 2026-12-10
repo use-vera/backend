@@ -45,6 +45,7 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.With(h.limiter.Middleware(limitResolve, principalKey)).Post("/me/payout-account/resolve", h.resolve)
 		r.With(h.limiter.Middleware(limitAccount, principalKey)).Post("/me/payout-account/code", h.requestCode)
 		r.With(h.limiter.Middleware(limitAccount, principalKey)).Put("/me/payout-account", h.setAccount)
+		r.Delete("/me/payout-account", h.removeAccount)
 		r.Get("/me/withdrawals/quote", h.quote)
 		r.With(h.limiter.Middleware(limitWithdraw, principalKey)).Post("/me/withdrawals", h.withdraw)
 		r.Get("/me/withdrawals", h.withdrawals)
@@ -219,4 +220,16 @@ func (h *Handlers) withdrawal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"withdrawal": withdrawal})
+}
+
+func (h *Handlers) removeAccount(w http.ResponseWriter, r *http.Request) {
+	p, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	if err := h.service.RemovePayoutAccount(r.Context(), p); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]bool{"removed": true})
 }

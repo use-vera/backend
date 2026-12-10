@@ -1542,6 +1542,14 @@ paths:
       responses:
         "200": { description: "payoutAccount" }
 
+    delete:
+      summary: Remove the payout account
+      description: >
+        Money stays in the wallet until a new account is added. Refused while a withdrawal to the account is on its way (WITHDRAWAL_IN_PROGRESS).
+      responses:
+        "200": { description: "removed" }
+        "404": { description: NO_PAYOUT_ACCOUNT }
+        "409": { description: WITHDRAWAL_IN_PROGRESS }
   /v2/me/withdrawals/quote:
     get:
       summary: What a withdrawal costs

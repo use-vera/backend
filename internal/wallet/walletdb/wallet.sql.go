@@ -385,6 +385,21 @@ func (q *Queries) PendingByDate(ctx context.Context, userID string) ([]PendingBy
 	return items, nil
 }
 
+const removePayoutAccount = `-- name: RemovePayoutAccount :execrows
+DELETE FROM payout_accounts a WHERE a.user_id = $1
+  AND NOT EXISTS (SELECT 1 FROM withdrawals w WHERE w.user_id = a.user_id AND w.status IN ('queued', 'sending'))
+`
+
+// Removes someone's payout account, unless a withdrawal to it is still on
+// its way.
+func (q *Queries) RemovePayoutAccount(ctx context.Context, userID string) (int64, error) {
+	result, err := q.db.Exec(ctx, removePayoutAccount, userID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const savePayoutAccount = `-- name: SavePayoutAccount :one
 INSERT INTO payout_accounts (user_id, bank_code, bank_name, account_name, account_last4, recipient_code)
 VALUES ($1, $2, $3, $4, $5, $6)

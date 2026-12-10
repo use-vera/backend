@@ -467,3 +467,23 @@ func TestTransferCost(t *testing.T) {
 		}
 	}
 }
+
+func TestRemovingAPayoutAccount(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	a.Call("DELETE", "/me/payout-account", host.Access, nil).Expect(t, 404, "NO_PAYOUT_ACCOUNT")
+	setPayoutAccount(t, a, host)
+
+	// Not while a withdrawal to it is on its way.
+	if _, err := a.Pool.Exec(context.Background(), `INSERT INTO withdrawals (user_id, amount_kobo, fee_kobo, cost_kobo, sent_kobo, currency, bank_name, account_name, account_last4, recipient_code, reference, status)
+		SELECT user_id, 100000, 0, 0, 100000, 'NGN', bank_name, account_name, account_last4, recipient_code, 'test-'||gen_random_uuid(), 'sending' FROM payout_accounts WHERE user_id = $1`, host.UserID); err != nil {
+		t.Fatalf("staging a withdrawal in flight: %v", err)
+	}
+	a.Call("DELETE", "/me/payout-account", host.Access, nil).Expect(t, 409, "WITHDRAWAL_IN_PROGRESS")
+	a.Pool.Exec(context.Background(), "UPDATE withdrawals SET status = 'paid' WHERE user_id = $1", host.UserID)
+
+	a.Call("DELETE", "/me/payout-account", host.Access, nil).Expect(t, 200, "")
+	if account := a.Call("GET", "/me/wallet", host.Access, nil).Expect(t, 200, "").Data["payoutAccount"]; account != nil {
+		t.Fatalf("still has an account: %v", account)
+	}
+}

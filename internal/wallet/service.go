@@ -333,6 +333,31 @@ func (s *Service) RequestCode(ctx context.Context, principal auth.Principal) (id
 // account's email, tells that inbox it happened, and holds withdrawals for
 // a while, so someone who gets into an account can't quietly redirect and
 // empty it.
+// RemovePayoutAccount takes the payout account away. Money stays in the
+// wallet until a new account is added. Not while a withdrawal is on its way.
+func (s *Service) RemovePayoutAccount(ctx context.Context, principal auth.Principal) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	removed, err := s.queries.WithTx(tx).RemovePayoutAccount(ctx, principal.UserID)
+	if err != nil {
+		return err
+	}
+	if removed == 0 {
+		if _, err := s.queries.GetPayoutAccount(ctx, principal.UserID); errors.Is(err, pgx.ErrNoRows) {
+			return apierr.New(404, "NO_PAYOUT_ACCOUNT", "There's no payout account to remove.")
+		}
+		return apierr.Conflict("WITHDRAWAL_IN_PROGRESS", "A withdrawal to this account is on its way. Remove it once that's done.")
+	}
+	if err := audit.Record(ctx, tx, audit.Event{ActorID: principal.UserID, Action: "wallet.payout_account.removed",
+		SubjectType: "user", SubjectID: principal.UserID}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
 func (s *Service) SetPayoutAccount(ctx context.Context, principal auth.Principal, in AccountInput) (PayoutAccount, error) {
 	if !accountNumberPattern.MatchString(in.AccountNumber) {
 		return PayoutAccount{}, errAccountNumber

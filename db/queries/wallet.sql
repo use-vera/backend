@@ -74,6 +74,12 @@ SELECT (SELECT count(*) FROM marked)::integer AS orders, COALESCE((SELECT sum(am
 -- name: GetPayoutAccount :one
 SELECT * FROM payout_accounts WHERE user_id = $1;
 
+-- name: RemovePayoutAccount :execrows
+-- Removes someone's payout account, unless a withdrawal to it is still on
+-- its way.
+DELETE FROM payout_accounts a WHERE a.user_id = $1
+  AND NOT EXISTS (SELECT 1 FROM withdrawals w WHERE w.user_id = a.user_id AND w.status IN ('queued', 'sending'));
+
 -- name: SavePayoutAccount :one
 INSERT INTO payout_accounts (user_id, bank_code, bank_name, account_name, account_last4, recipient_code)
 VALUES (sqlc.arg('user_id'), sqlc.arg('bank_code'), sqlc.arg('bank_name'), sqlc.arg('account_name'), sqlc.arg('account_last4'), sqlc.arg('recipient_code'))
