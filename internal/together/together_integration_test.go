@@ -4,6 +4,7 @@ package together_test
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -396,5 +397,35 @@ func TestTogetherStaysWithinTheQueryBudget(t *testing.T) {
 	}
 	if g.Queries > 3 {
 		t.Errorf("viewing a group took %d queries", g.Queries)
+	}
+}
+
+func TestPayingBackWithASavedCard(t *testing.T) {
+	a := testapp.New(t)
+	owner, friend, _, id, tickets := setUp(t, a, price)
+	sent := group(a.Call("POST", "/together/"+id+"/tickets", owner.Access, map[string]any{"ticketId": tickets[0], "userId": friend.UserID}).Expect(t, 201, ""))
+	path := "/together/shares/" + shares(sent)[0]["id"].(string)
+	acceptOffer(t, a, friend)
+	card := a.SaveCard(friend)
+	pay := func() testapp.Response {
+		return a.Call("POST", path+"/pay", friend.Access, map[string]any{"payWith": map[string]any{"cardId": card, "amountKobo": price + together.PaybackFee(price)}})
+	}
+	// Declined: they can try again.
+	a.Paystack.ChargeAnswer = "failed"
+	pay().Expect(t, 402, "CARD_DECLINED")
+	a.Paystack.ChargeAnswer = ""
+
+	// Four taps at once: one charge.
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() { defer wg.Done(); pay() }()
+	}
+	wg.Wait()
+	if a.Paystack.Charges != 1 {
+		t.Fatalf("charged %d times", a.Paystack.Charges)
+	}
+	if paid := shares(group(a.Call("POST", path+"/verify", friend.Access, nil).Expect(t, 200, "")))[0]; paid["status"] != "paid" {
+		t.Fatalf("share: %v", paid)
 	}
 }

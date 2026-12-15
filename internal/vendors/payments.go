@@ -14,6 +14,7 @@ import (
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/vendors/vendorsdb"
 )
@@ -27,7 +28,8 @@ const (
 )
 
 type PayInput struct {
-	ReturnURL string `json:"returnUrl"`
+	ReturnURL string          `json:"returnUrl"`
+	PayWith   payments.Choice `json:"payWith"`
 }
 
 // Pay starts paying a stall fee: a stall of the type is held for the
@@ -48,7 +50,21 @@ func (s *Service) Pay(ctx context.Context, owner auth.Principal, stallID string,
 		return Stall{}, errWrongStage
 	}
 	if latest, err := s.queries.LatestStallPayment(ctx, stallID); err == nil && latest.Status == "pending" && latest.ExpiresAt.After(s.now()) {
-		return s.present(ctx, row, role)
+		// Carrying on with the one in progress, unless they picked another way
+		// to pay. One without a page is a charge Paystack hasn't answered for.
+		if !in.PayWith.Given() || latest.AuthorizationUrl == nil {
+			return s.present(ctx, row, role)
+		}
+		if err := s.paystack.Check(ctx, owner.UserID, in.PayWith); err != nil {
+			return Stall{}, err
+		}
+		checked, err := s.Verify(ctx, owner, stallID)
+		if err != nil || checked.Status != "awaiting_payment" {
+			return checked, err // it had gone through after all
+		}
+		if err := s.dropPayment(ctx, stallID); err != nil {
+			return Stall{}, err
+		}
 	} else if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		return Stall{}, err
 	}
@@ -57,6 +73,9 @@ func (s *Service) Pay(ctx context.Context, owner auth.Principal, stallID string,
 	}
 	callback, err := s.returnURL(in.ReturnURL)
 	if err != nil {
+		return Stall{}, err
+	}
+	if err := s.paystack.Check(ctx, owner.UserID, in.PayWith); err != nil {
 		return Stall{}, err
 	}
 	email, err := s.ownerEmail(ctx, owner.UserID)
@@ -95,19 +114,43 @@ func (s *Service) Pay(ctx context.Context, owner auth.Principal, stallID string,
 		return Stall{}, err
 	}
 
-	started, err := s.paystack.Initialize(ctx, paystack.InitializeRequest{
+	started, err := s.paystack.Start(ctx, payments.Request{UserID: owner.UserID, Choice: in.PayWith, InitializeRequest: paystack.InitializeRequest{
 		Email: email, AmountKobo: payment.AmountKobo, Currency: payment.Currency, Reference: reference, CallbackURL: callback,
 		Metadata: map[string]any{"stallPaymentId": payment.ID, "stallId": stallID, "eventId": row.EventID},
-	})
+	}})
 	if err != nil {
-		slog.ErrorContext(ctx, "starting a stall payment failed", "payment", payment.ID, "error", err)
 		s.releaseUnpaid(ctx, payment.ID, locked.StallTypeID)
-		return Stall{}, apierr.New(502, "PAYMENT_START_FAILED", "We couldn't start the payment. Nothing was charged; try again.")
+		return Stall{}, err
 	}
-	if err := s.queries.SetStallPaymentURL(ctx, vendorsdb.SetStallPaymentURLParams{ID: payment.ID, AuthorizationUrl: &started.AuthorizationURL}); err != nil {
+	if started.Settled != nil {
+		if err := s.Confirm(ctx, *started.Settled); err != nil {
+			// The money has moved; the webhook or a check finishes it.
+			slog.ErrorContext(ctx, "confirming a stall payment by saved card", "payment", payment.ID, "error", err)
+		}
+		return s.Get(ctx, owner, stallID)
+	}
+	if err := s.queries.SetStallPaymentURL(ctx, vendorsdb.SetStallPaymentURLParams{ID: payment.ID, AuthorizationUrl: started.AuthorizationURL}); err != nil {
 		return Stall{}, err
 	}
 	return s.Get(ctx, owner, stallID)
+}
+
+// dropPayment gives up a stall payment in progress, to pay another way. If
+// it's paid after all, it's treated like any late payment.
+func (s *Service) dropPayment(ctx context.Context, stallID string) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	queries := s.queries.WithTx(tx)
+	if _, err := queries.LockStall(ctx, stallID); err != nil {
+		return err
+	}
+	if err := s.dropHold(ctx, queries, stallID); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 func (s *Service) ownerEmail(ctx context.Context, userID string) (string, error) {
@@ -154,13 +197,18 @@ func (s *Service) returnURL(requested string) (string, error) {
 }
 
 func newReference() (string, error) {
+	random, err := randomCode(16)
+	return ReferencePrefix + random, err
+}
+
+// randomCode is n Crockford characters, easy to read out.
+func randomCode(n int) (string, error) {
 	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	raw := make([]byte, 16)
+	raw := make([]byte, n)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
 	}
 	var b strings.Builder
-	b.WriteString(ReferencePrefix)
 	for _, c := range raw {
 		b.WriteByte(alphabet[int(c)%len(alphabet)])
 	}

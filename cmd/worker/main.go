@@ -20,6 +20,7 @@ import (
 	"github.com/use-vera/backend/internal/jobs"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/realtime"
 	"github.com/use-vera/backend/internal/safety"
@@ -74,15 +75,16 @@ func run() error {
 	eventsService := events.NewService(pool, events.Fees{Bps: cfg.PlatformFeeBps, FlatKobo: cfg.PlatformFeeFlatKobo})
 	eventsService.SetNotifier(notifyService)
 	paystackClient := paystack.New(cfg.PaystackSecretKey, cfg.PaystackBaseURL)
+	gateway := payments.NewGateway(paystackClient, pool, cipher, cfg.SavedCards)
 	ticketsService, err := tickets.NewService(tickets.Options{
-		Pool: pool, Paystack: paystackClient,
+		Pool: pool, Paystack: gateway,
 		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Emails: queue, Notifier: notifyService,
 	})
 	if err != nil {
 		return err
 	}
-	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
-	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, Emails: queue, ReturnURLs: cfg.CheckoutReturnURLs})
+	featuredService := featured.NewService(pool, gateway, cfg.CheckoutReturnURLs)
+	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: gateway, Notifier: notifyService, Emails: queue, ReturnURLs: cfg.CheckoutReturnURLs})
 	walletService, err := wallet.NewService(wallet.Options{
 		Pool: pool, Paystack: paystackClient, Emails: queue,
 		PayoutFeeMultiple: int64(cfg.PayoutFeeMultiple), SettleAfter: cfg.SettleAfter, PayoutHold: cfg.PayoutHold,
@@ -91,7 +93,7 @@ func run() error {
 		return err
 	}
 	togetherService := together.NewService(together.Options{
-		Pool: pool, Paystack: paystackClient, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs, SettleAfter: cfg.SettleAfter,
+		Pool: pool, Paystack: gateway, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs, SettleAfter: cfg.SettleAfter,
 	})
 	uploadsService := uploads.NewService(pool, uploads.NewCloudinary(cfg.CloudinaryCloudName, cfg.CloudinaryAPIKey, cfg.CloudinaryAPISecret, cfg.CloudinaryBaseURL))
 	feedService := feed.NewService(pool, uploadsService, notifyService, realtime.NewPublisher())
@@ -130,6 +132,11 @@ func run() error {
 		every("stall_reminders", 5*time.Minute, vendorsService.SendPayByReminders, "reminded vendors to accept or pay"),
 		every("close_called_off_stalls", 5*time.Minute, vendorsService.CloseCalledOffEvents, "closed stalls at called-off events"),
 		every("stall_refunds", 5*time.Minute, vendorsService.SendRefunds, "refunded stall fees"),
+		every("forget_card_requests", time.Hour, gateway.ForgetOldRequests, "dropped old requests to save a card"),
+		every("expire_stall_orders", time.Minute, vendorsService.ExpireOrders, "released unpaid stall orders"),
+		every("close_unserved_orders", 5*time.Minute, vendorsService.CloseUnserved, "refunded stall orders that weren't served"),
+		every("stall_order_refunds", time.Minute, vendorsService.SendOrderRefunds, "refunded stall orders"),
+		every("settle_stall_orders", 5*time.Minute, vendorsService.SettleOrders(cfg.SettleAfter), "made stall sales available"),
 		every("settle_stall_fees", 5*time.Minute, vendorsService.SettleFees(cfg.SettleAfter), "made stall fees available"),
 		jobs.Periodic{
 			// Seats held by checkouts that ran out of time go back on sale.

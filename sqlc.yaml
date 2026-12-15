@@ -193,3 +193,12 @@ sql:
         out: internal/safety/safetydb
         sql_package: pgx/v5
         emit_pointers_for_null_types: true
+  - engine: postgresql
+    schema: db/migrations
+    queries: db/queries/payments.sql
+    gen:
+      go:
+        package: paymentsdb
+        out: internal/payments/paymentsdb
+        sql_package: pgx/v5
+        emit_pointers_for_null_types: true

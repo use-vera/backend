@@ -13,6 +13,7 @@ import (
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/httpx"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/ratelimit"
 )
 
@@ -321,8 +322,9 @@ func (h *Handlers) upgrade(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		TierID    string `json:"tierId"`
-		ReturnURL string `json:"returnUrl"`
+		TierID    string          `json:"tierId"`
+		ReturnURL string          `json:"returnUrl"`
+		PayWith   payments.Choice `json:"payWith"`
 	}
 	if err := httpx.DecodeJSON(r, &body); err != nil {
 		httpx.Error(w, r, err)
@@ -333,7 +335,7 @@ func (h *Handlers) upgrade(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, r, errTicketNotFound)
 		return
 	}
-	order, err := h.service.Upgrade(r.Context(), p, id, tierID, body.ReturnURL)
+	order, err := h.service.Upgrade(r.Context(), p, id, tierID, body.ReturnURL, body.PayWith)
 	if err != nil {
 		httpx.Error(w, r, err)
 		return

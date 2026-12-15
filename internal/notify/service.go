@@ -63,6 +63,10 @@ const (
 	KindStallInvite  Kind = "stall_invite"
 	KindStallRequest Kind = "stall_request"
 	KindStallUpdate  Kind = "stall_update"
+	// Ordering from a stall: a new order for the vendor, and what happens to
+	// it for the buyer.
+	KindStallOrder       Kind = "stall_order"
+	KindStallOrderUpdate Kind = "stall_order_update"
 )
 
 var topics = map[Kind]Topic{
@@ -91,11 +95,15 @@ var topics = map[Kind]Topic{
 	KindStallInvite:  TopicNone,
 	KindStallRequest: TopicNone,
 	KindStallUpdate:  TopicNone,
+	// Someone is waiting on both: always tell them.
+	KindStallOrder:       TopicNone,
+	KindStallOrderUpdate: TopicNone,
 }
 
 // pushOnly kinds light up the phone but stay out of the inbox: messages are
-// read in the conversation list, which keeps its own unread counts.
-var pushOnly = map[Kind]bool{KindDirectMessage: true}
+// read in the conversation list, which keeps its own unread counts, and a
+// stall's new orders are in its queue.
+var pushOnly = map[Kind]bool{KindDirectMessage: true, KindStallOrder: true}
 
 const (
 	maxTitle = 120

@@ -77,6 +77,9 @@ type Config struct {
 	// PayoutFeeMultiple is Vera's withdrawal fee as a multiple of
 	// Paystack's transfer charge (3: a ₦100 charge means a ₦300 fee).
 	PayoutFeeMultiple int
+	// SavedCards lets people keep a card and pay with it in one tap. Turn it
+	// off while the Paystack account can't charge a card again.
+	SavedCards bool
 	// SettleAfter is how long after a date ends its money can be withdrawn.
 	SettleAfter time.Duration
 	// PayoutHold pauses withdrawals after a payout account changes.
@@ -141,6 +144,7 @@ func Load() (*Config, error) {
 		PlatformFeeBps:      intVar("PLATFORM_FEE_BPS", 500, fail),
 		PlatformFeeFlatKobo: int64(intVar("PLATFORM_FEE_FLAT_KOBO", 10000, fail)),
 		PayoutFeeMultiple:   intVar("PAYOUT_FEE_MULTIPLE", 3, fail),
+		SavedCards:          getDefault("SAVED_CARDS", "on") != "off",
 		SettleAfter:         durationVar("SETTLE_AFTER", 24*time.Hour, fail),
 		PayoutHold:          durationVar("PAYOUT_HOLD", 24*time.Hour, fail),
 		NominatimBaseURL:    getDefault("NOMINATIM_BASE_URL", "https://nominatim.openstreetmap.org"),

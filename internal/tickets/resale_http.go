@@ -9,6 +9,7 @@ import (
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/httpx"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/ratelimit"
 
 	"github.com/go-chi/chi/v5"
@@ -188,7 +189,8 @@ func (h *Handlers) buyResale(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ReturnURL string `json:"returnUrl"`
+		ReturnURL string          `json:"returnUrl"`
+		PayWith   payments.Choice `json:"payWith"`
 	}
 	if r.ContentLength > 0 {
 		if err := httpx.DecodeJSON(r, &body); err != nil {
@@ -201,7 +203,7 @@ func (h *Handlers) buyResale(w http.ResponseWriter, r *http.Request) {
 		httpx.Error(w, r, invalid("Idempotency-Key", "Use 8 to 100 letters, numbers, dashes or underscores."))
 		return
 	}
-	order, err := h.service.BuyResale(r.Context(), p, id, body.ReturnURL, key)
+	order, err := h.service.BuyResale(r.Context(), p, id, body.ReturnURL, key, body.PayWith)
 	if err != nil {
 		httpx.Error(w, r, err)
 		return

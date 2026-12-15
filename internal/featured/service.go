@@ -19,6 +19,7 @@ import (
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/featured/featureddb"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 )
 
@@ -52,12 +53,12 @@ var (
 type Service struct {
 	pool       *pgxpool.Pool
 	queries    *featureddb.Queries
-	paystack   *paystack.Client
+	paystack   *payments.Gateway
 	returnURLs []string
 	now        func() time.Time
 }
 
-func NewService(pool *pgxpool.Pool, client *paystack.Client, returnURLs []string) *Service {
+func NewService(pool *pgxpool.Pool, client *payments.Gateway, returnURLs []string) *Service {
 	return &Service{pool: pool, queries: featureddb.New(pool), paystack: client, returnURLs: returnURLs, now: time.Now}
 }
 
@@ -126,9 +127,10 @@ func present(b featureddb.FeaturedBooking) Booking {
 }
 
 type BookInput struct {
-	FirstDay  string `json:"firstDay"`
-	Days      int    `json:"days"`
-	ReturnURL string `json:"returnUrl"`
+	FirstDay  string          `json:"firstDay"`
+	Days      int             `json:"days"`
+	ReturnURL string          `json:"returnUrl"`
+	PayWith   payments.Choice `json:"payWith"`
 }
 
 func (s *Service) event(ctx context.Context, organizer auth.Principal, eventID string) (featureddb.FeaturedEventRow, error) {
@@ -180,6 +182,9 @@ func (s *Service) Book(ctx context.Context, organizer auth.Principal, eventID st
 	if err != nil {
 		return Booking{}, err
 	}
+	if err := s.paystack.Check(ctx, organizer.UserID, in.PayWith); err != nil {
+		return Booking{}, err
+	}
 	reference, err := newReference()
 	if err != nil {
 		return Booking{}, err
@@ -205,19 +210,27 @@ func (s *Service) Book(ctx context.Context, organizer auth.Principal, eventID st
 		return Booking{}, err
 	}
 
-	started, err := s.paystack.Initialize(ctx, paystack.InitializeRequest{
+	started, err := s.paystack.Start(ctx, payments.Request{UserID: organizer.UserID, Choice: in.PayWith, InitializeRequest: paystack.InitializeRequest{
 		Email: event.OrganizerEmail, AmountKobo: booking.AmountKobo, Currency: booking.Currency, Reference: reference,
 		CallbackURL: callback, Metadata: map[string]any{"featuredBookingId": booking.ID, "eventId": eventID},
-	})
+	}})
 	if err != nil {
-		slog.ErrorContext(ctx, "starting a featured payment failed", "booking", booking.ID, "error", err)
 		s.cancel(ctx, booking.ID)
-		return Booking{}, apierr.New(502, "PAYMENT_START_FAILED", "We couldn't start the payment. Nothing was charged; try again.")
-	}
-	if err := s.queries.SetBookingPayment(ctx, featureddb.SetBookingPaymentParams{ID: booking.ID, AuthorizationUrl: &started.AuthorizationURL}); err != nil {
 		return Booking{}, err
 	}
-	booking.AuthorizationUrl = &started.AuthorizationURL
+	if started.Settled != nil {
+		if status, err := s.confirm(ctx, *started.Settled); err != nil {
+			// The money has moved; the webhook or a check finishes it.
+			slog.ErrorContext(ctx, "confirming a featured payment by saved card", "booking", booking.ID, "error", err)
+		} else if status != "" {
+			booking.Status = status
+		}
+		return present(booking), nil
+	}
+	if err := s.queries.SetBookingPayment(ctx, featureddb.SetBookingPaymentParams{ID: booking.ID, AuthorizationUrl: started.AuthorizationURL}); err != nil {
+		return Booking{}, err
+	}
+	booking.AuthorizationUrl = started.AuthorizationURL
 	return present(booking), nil
 }
 

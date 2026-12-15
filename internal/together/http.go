@@ -10,6 +10,7 @@ import (
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/httpx"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/ratelimit"
 )
 
@@ -330,13 +331,14 @@ func (h *Handlers) pay(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ReturnURL string `json:"returnUrl"`
+		ReturnURL string          `json:"returnUrl"`
+		PayWith   payments.Choice `json:"payWith"`
 	}
 	if err := httpx.DecodeJSON(r, &body); err != nil {
 		httpx.Error(w, r, err)
 		return
 	}
-	payment, err := h.service.Pay(r.Context(), p, shareID, body.ReturnURL)
+	payment, err := h.service.Pay(r.Context(), p, shareID, body.ReturnURL, body.PayWith)
 	if err != nil {
 		httpx.Error(w, r, err)
 		return

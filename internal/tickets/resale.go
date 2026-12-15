@@ -14,6 +14,7 @@ import (
 	"github.com/use-vera/backend/internal/audit"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/mail"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets/ticketsdb"
@@ -282,7 +283,7 @@ func (s *Service) RejectBid(ctx context.Context, seller auth.Principal, listingI
 // BuyResale starts paying for a listed ticket. The listing is held for
 // this checkout while the buyer pays; the ticket moves to them when the
 // payment is confirmed (verify or webhook, as for any order).
-func (s *Service) BuyResale(ctx context.Context, buyer auth.Principal, listingID, requestedReturn, idempotencyKey string) (Order, error) {
+func (s *Service) BuyResale(ctx context.Context, buyer auth.Principal, listingID, requestedReturn, idempotencyKey string, payWith payments.Choice) (Order, error) {
 	var key *string
 	if idempotencyKey != "" {
 		key = &idempotencyKey
@@ -322,6 +323,9 @@ func (s *Service) BuyResale(ctx context.Context, buyer auth.Principal, listingID
 		price = *c.ReservedAmountKobo
 	}
 	fee := resaleFee(price, c.PlatformFeeBps, c.PlatformFeeFlatKobo)
+	if err := s.paystack.Check(ctx, buyer.UserID, payWith); err != nil {
+		return Order{}, err
+	}
 	reference, err := newReference()
 	if err != nil {
 		return Order{}, err
@@ -347,30 +351,32 @@ func (s *Service) BuyResale(ctx context.Context, buyer auth.Principal, listingID
 		return Order{}, err
 	}
 
-	started, err := s.paystack.Initialize(ctx, paystack.InitializeRequest{
+	started, err := s.paystack.Start(ctx, payments.Request{UserID: buyer.UserID, Choice: payWith, InitializeRequest: paystack.InitializeRequest{
 		Email: c.BuyerEmail, AmountKobo: price + fee, Currency: c.Currency, Reference: reference,
 		CallbackURL: callback, Metadata: map[string]any{"orderId": placed.ID, "eventId": c.EventID, "listingId": listingID},
-	})
+	}})
 	if err != nil {
-		slog.ErrorContext(ctx, "starting a Paystack payment failed", "order", placed.ID, "error", err)
 		if _, cancelErr := s.queries.CancelOrder(ctx, ticketsdb.CancelOrderParams{ID: placed.ID, BuyerID: buyer.UserID}); cancelErr != nil {
 			slog.ErrorContext(ctx, "releasing a resale checkout after a failed payment start", "order", placed.ID, "error", cancelErr)
 		}
-		return Order{}, apierr.New(502, "PAYMENT_START_FAILED", "We couldn't start the payment. Nothing was charged; try again.")
+		return Order{}, err
 	}
-	if err := s.queries.SetPayment(ctx, ticketsdb.SetPaymentParams{ID: placed.ID, AuthorizationUrl: &started.AuthorizationURL, AccessCode: &started.AccessCode}); err != nil {
+	if err := s.queries.SetPayment(ctx, ticketsdb.SetPaymentParams{ID: placed.ID, AuthorizationUrl: started.AuthorizationURL, AccessCode: started.AccessCode}); err != nil {
 		return Order{}, err
 	}
 	if err := audit.Record(ctx, s.pool, audit.Event{ActorID: buyer.UserID, Action: "resale.checkout", SubjectType: "listing", SubjectID: listingID,
 		Metadata: map[string]any{"orderId": placed.ID, "priceKobo": price}}); err != nil {
 		return Order{}, err
 	}
+	if started.Settled != nil {
+		return s.settled(ctx, buyer, placed.ID, *started.Settled)
+	}
 	return Order{
 		ID: placed.ID, Status: "pending", Kind: "resale", EventID: c.EventID, EventName: c.EventName, DateID: c.DateID,
 		StartsAt: c.StartsAt, EndsAt: c.EndsAt, TierID: c.TierID, TierName: c.TierName, Quantity: 1,
 		UnitPrice: Price{BaseKobo: price, FeeKobo: fee, TotalKobo: price + fee}, AddOns: []OrderAddOn{}, TotalKobo: price + fee,
 		Currency: c.Currency, ExpiresAt: &expires, TicketIDs: []string{}, CreatedAt: placed.CreatedAt,
-		Payment: &Payment{Reference: reference, AuthorizationURL: &started.AuthorizationURL, AccessCode: &started.AccessCode},
+		Payment: &Payment{Reference: reference, AuthorizationURL: started.AuthorizationURL, AccessCode: started.AccessCode},
 	}, nil
 }
 

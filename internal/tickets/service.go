@@ -29,6 +29,7 @@ import (
 	"github.com/use-vera/backend/internal/cursor"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/identity"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets/ticketsdb"
@@ -52,7 +53,7 @@ var (
 type Service struct {
 	pool       *pgxpool.Pool
 	queries    *ticketsdb.Queries
-	paystack   *paystack.Client
+	paystack   *payments.Gateway
 	signer     *secure.Signer
 	returnURLs []string
 	emails     EmailQueue
@@ -64,12 +65,14 @@ type Service struct {
 	togetherAt string
 	stalls     func(ctx context.Context, txn paystack.Transaction) error
 	stallsAt   string
+	orders     func(ctx context.Context, txn paystack.Transaction) error
+	ordersAt   string
 	now        func() time.Time
 }
 
 type Options struct {
 	Pool       *pgxpool.Pool
-	Paystack   *paystack.Client
+	Paystack   *payments.Gateway
 	TicketKey  ed25519.PrivateKey
 	ReturnURLs []string
 	// Emails sends receipts and waitlist news; the worker supplies it.
@@ -91,6 +94,10 @@ type Options struct {
 	// StallsPrefix).
 	Stalls       func(ctx context.Context, txn paystack.Transaction) error
 	StallsPrefix string
+	// StallOrders handles people paying for orders at stalls (references
+	// starting with StallOrdersPrefix).
+	StallOrders       func(ctx context.Context, txn paystack.Transaction) error
+	StallOrdersPrefix string
 }
 
 func NewService(options Options) (*Service, error) {
@@ -103,7 +110,8 @@ func NewService(options Options) (*Service, error) {
 		signer: signer, returnURLs: options.ReturnURLs, emails: options.Emails, notifier: options.Notifier, transfers: options.Transfers,
 		featured: options.Featured, featuredAt: options.FeaturedPrefix,
 		together: options.Together, togetherAt: options.TogetherPrefix,
-		stalls: options.Stalls, stallsAt: options.StallsPrefix, now: time.Now,
+		stalls: options.Stalls, stallsAt: options.StallsPrefix,
+		orders: options.StallOrders, ordersAt: options.StallOrdersPrefix, now: time.Now,
 	}, nil
 }
 
@@ -148,6 +156,7 @@ func (s *Service) Webhook(ctx context.Context, rawBody []byte, signature string)
 	if hook.Event != "charge.success" || hook.Data.Reference == "" {
 		return nil
 	}
+	s.paystack.Paid(ctx, hook.Data)
 	if s.featured != nil && s.featuredAt != "" && strings.HasPrefix(hook.Data.Reference, s.featuredAt) {
 		return s.featured(ctx, hook.Data)
 	}
@@ -156,6 +165,9 @@ func (s *Service) Webhook(ctx context.Context, rawBody []byte, signature string)
 	}
 	if s.stalls != nil && s.stallsAt != "" && strings.HasPrefix(hook.Data.Reference, s.stallsAt) {
 		return s.stalls(ctx, hook.Data)
+	}
+	if s.orders != nil && s.ordersAt != "" && strings.HasPrefix(hook.Data.Reference, s.ordersAt) {
+		return s.orders(ctx, hook.Data)
 	}
 	return s.confirm(ctx, "webhook", hook.Event, hook.Data.Reference, hook.Data)
 }

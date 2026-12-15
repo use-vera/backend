@@ -223,7 +223,8 @@ SELECT EXISTS (SELECT 1 FROM target) AS owes,
 SELECT s.id, s.amount_kobo, s.fee_kobo, s.currency, s.payment_reference, s.authorization_url, s.status,
     (tt.status = 'accepted')::boolean AS ticket_accepted,
     (d.status = 'scheduled')::boolean AS date_on,
-    u.email AS member_email, g.event_id, s.group_id
+    u.email AS member_email, g.event_id, s.group_id,
+    (s.updated_at < now() - interval '10 minutes')::boolean AS payment_stale
 FROM together_shares s
 JOIN ticket_transfers tt ON tt.id = s.transfer_id
 JOIN together_groups g ON g.id = s.group_id
@@ -235,6 +236,15 @@ WHERE s.id = sqlc.arg('share_id')::uuid AND s.member_id = sqlc.arg('member_id'):
 -- Keeps the first payment started; a second, racing one is dropped.
 UPDATE together_shares SET payment_reference = sqlc.arg('reference')::text, authorization_url = sqlc.arg('authorization_url')::text, updated_at = now()
 WHERE id = sqlc.arg('share_id')::uuid AND payment_reference IS NULL;
+
+-- name: SetSharePaymentURL :exec
+UPDATE together_shares SET authorization_url = sqlc.arg('authorization_url')::text, updated_at = now()
+WHERE id = sqlc.arg('share_id')::uuid AND payment_reference = sqlc.arg('reference')::text;
+
+-- name: ReleaseSharePayment :exec
+-- A payment that came to nothing: the friend can start another.
+UPDATE together_shares SET payment_reference = NULL, authorization_url = NULL, updated_at = now()
+WHERE id = sqlc.arg('share_id')::uuid AND payment_reference = sqlc.arg('reference')::text AND status = 'open';
 
 -- name: LockShareByReference :one
 SELECT s.id, s.status, s.amount_kobo, s.fee_kobo, s.currency, s.owner_id, s.member_id, g.event_id, mu.full_name AS member_name

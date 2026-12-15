@@ -21,7 +21,7 @@ import (
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
-	"github.com/use-vera/backend/internal/paystack"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/vendors/vendorsdb"
 )
 
@@ -76,7 +76,7 @@ type EmailQueue interface {
 type Service struct {
 	pool       *pgxpool.Pool
 	queries    *vendorsdb.Queries
-	paystack   *paystack.Client
+	paystack   *payments.Gateway
 	notifier   Notifier
 	emails     EmailQueue
 	returnURLs []string
@@ -85,7 +85,7 @@ type Service struct {
 
 type Options struct {
 	Pool       *pgxpool.Pool
-	Paystack   *paystack.Client
+	Paystack   *payments.Gateway
 	Notifier   Notifier
 	Emails     EmailQueue
 	ReturnURLs []string
@@ -278,6 +278,9 @@ type Variant struct {
 	ID    string `json:"id,omitempty"`
 	Name  string `json:"name"`
 	Stock *int32 `json:"stock"`
+	// StockWas, when saving, is the count the vendor was looking at, so a
+	// sale made while they were editing isn't undone.
+	StockWas *int32 `json:"stockWas,omitempty"`
 }
 
 type Item struct {
@@ -324,6 +327,7 @@ type cleanItem struct {
 	params vendorsdb.CreateItemParams
 	names  []string
 	stocks []int32
+	were   []int32
 }
 
 func (in ItemInput) clean() (cleanItem, error) {
@@ -373,8 +377,13 @@ func (in ItemInput) clean() (cleanItem, error) {
 		if in.Kind != "ready_stock" {
 			stock = -1
 		}
+		was := int32(-1)
+		if v.StockWas != nil && *v.StockWas >= 0 && *v.StockWas <= 100_000 {
+			was = *v.StockWas
+		}
 		out.names = append(out.names, name)
 		out.stocks = append(out.stocks, stock)
+		out.were = append(out.were, was)
 	}
 	out.params = p
 	return out, nil
@@ -408,7 +417,7 @@ func (s *Service) AddItem(ctx context.Context, owner auth.Principal, in ItemInpu
 	if err != nil {
 		return Item{}, err
 	}
-	if err := queries.ReplaceVariants(ctx, vendorsdb.ReplaceVariantsParams{ItemID: id, Names: item.names, Stocks: item.stocks}); err != nil {
+	if err := queries.ReplaceVariants(ctx, vendorsdb.ReplaceVariantsParams{ItemID: id, Names: item.names, Stocks: item.stocks, StockWas: item.were}); err != nil {
 		return Item{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -442,7 +451,7 @@ func (s *Service) UpdateItem(ctx context.Context, owner auth.Principal, itemID s
 	if n == 0 {
 		return Item{}, errItemNotFound
 	}
-	if err := queries.ReplaceVariants(ctx, vendorsdb.ReplaceVariantsParams{ItemID: itemID, Names: item.names, Stocks: item.stocks}); err != nil {
+	if err := queries.ReplaceVariants(ctx, vendorsdb.ReplaceVariantsParams{ItemID: itemID, Names: item.names, Stocks: item.stocks, StockWas: item.were}); err != nil {
 		return Item{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

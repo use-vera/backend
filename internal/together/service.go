@@ -22,6 +22,7 @@ import (
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/together/togetherdb"
 )
@@ -55,7 +56,7 @@ type Tickets interface {
 
 type Options struct {
 	Pool       *pgxpool.Pool
-	Paystack   *paystack.Client
+	Paystack   *payments.Gateway
 	Tickets    Tickets
 	Notifier   Notifier
 	ReturnURLs []string
@@ -67,7 +68,7 @@ type Options struct {
 type Service struct {
 	pool       *pgxpool.Pool
 	queries    *togetherdb.Queries
-	paystack   *paystack.Client
+	paystack   *payments.Gateway
 	tickets    Tickets
 	notifier   Notifier
 	returnURLs []string
@@ -454,7 +455,7 @@ func newReference() (string, error) {
 // Pay starts (or returns) the friend's payment for their share, once
 // they've accepted the ticket. The amount is the server's: the price the
 // owner paid plus Paystack's fee.
-func (s *Service) Pay(ctx context.Context, member auth.Principal, shareID, requestedReturn string) (Payment, error) {
+func (s *Service) Pay(ctx context.Context, member auth.Principal, shareID, requestedReturn string, payWith payments.Choice) (Payment, error) {
 	share, err := s.queries.ShareToPay(ctx, togetherdb.ShareToPayParams{ShareID: shareID, MemberID: member.UserID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Payment{}, errShareNotFound
@@ -488,23 +489,45 @@ func (s *Service) Pay(ctx context.Context, member auth.Principal, shareID, reque
 	if err != nil {
 		return Payment{}, err
 	}
-	started, err := s.paystack.Initialize(ctx, paystack.InitializeRequest{
-		Email: share.MemberEmail, AmountKobo: payment.TotalKobo, Currency: share.Currency, Reference: reference,
-		CallbackURL: callback, Metadata: map[string]any{"togetherShareId": share.ID, "eventId": share.EventID},
-	})
-	if err != nil {
-		slog.ErrorContext(ctx, "starting a payback failed", "share", share.ID, "error", err)
-		return Payment{}, apierr.New(502, "PAYMENT_START_FAILED", "We couldn't start the payment. Nothing was charged; try again.")
+	if err := s.paystack.Check(ctx, member.UserID, payWith); err != nil {
+		return Payment{}, err
 	}
-	set, err := s.queries.SetSharePayment(ctx, togetherdb.SetSharePaymentParams{ShareID: share.ID, Reference: reference, AuthorizationUrl: started.AuthorizationURL})
+	// The share is claimed for this payment first: a saved card is charged
+	// on the spot, and two taps mustn't both charge it.
+	claimed, err := s.queries.SetSharePayment(ctx, togetherdb.SetSharePaymentParams{ShareID: share.ID, Reference: reference, AuthorizationUrl: ""})
 	if err != nil {
 		return Payment{}, err
 	}
-	if set == 0 {
+	if claimed == 0 {
 		// Another request started one first; use that one.
-		return s.Pay(ctx, member, shareID, requestedReturn)
+		return s.Pay(ctx, member, shareID, requestedReturn, payments.Choice{})
 	}
-	payment.Reference, payment.AuthorizationURL = reference, started.AuthorizationURL
+	started, err := s.paystack.Start(ctx, payments.Request{UserID: member.UserID, Choice: payWith, InitializeRequest: paystack.InitializeRequest{
+		Email: share.MemberEmail, AmountKobo: payment.TotalKobo, Currency: share.Currency, Reference: reference,
+		CallbackURL: callback, Metadata: map[string]any{"togetherShareId": share.ID, "eventId": share.EventID},
+	}})
+	if err != nil {
+		if releaseErr := s.queries.ReleaseSharePayment(ctx, togetherdb.ReleaseSharePaymentParams{ShareID: share.ID, Reference: reference}); releaseErr != nil {
+			slog.ErrorContext(ctx, "releasing a payback that didn't start", "share", share.ID, "error", releaseErr)
+		}
+		return Payment{}, err
+	}
+	payment.Reference = reference
+	if started.Settled != nil {
+		if err := s.Confirm(ctx, *started.Settled); err != nil {
+			// The money has moved; the webhook or a check finishes it.
+			slog.ErrorContext(ctx, "confirming a payback by saved card", "share", share.ID, "error", err)
+			return payment, nil
+		}
+		payment.Status = "paid"
+		return payment, nil
+	}
+	if started.AuthorizationURL != nil {
+		payment.AuthorizationURL = *started.AuthorizationURL
+		if err := s.queries.SetSharePaymentURL(ctx, togetherdb.SetSharePaymentURLParams{ShareID: share.ID, Reference: reference, AuthorizationUrl: payment.AuthorizationURL}); err != nil {
+			return Payment{}, err
+		}
+	}
 	return payment, nil
 }
 
@@ -520,8 +543,21 @@ func (s *Service) Verify(ctx context.Context, member auth.Principal, shareID str
 	if share.Status == "open" && share.PaymentReference != nil {
 		txn, err := s.paystack.Verify(ctx, *share.PaymentReference)
 		if err != nil {
+			if paystack.NotFound(err) && share.PaymentStale {
+				// A payment that never reached Paystack: let them start again.
+				if err := s.queries.ReleaseSharePayment(ctx, togetherdb.ReleaseSharePaymentParams{ShareID: share.ID, Reference: *share.PaymentReference}); err != nil {
+					return Group{}, err
+				}
+				return s.Group(ctx, member, share.GroupID)
+			}
 			slog.ErrorContext(ctx, "verifying a payback", "share", share.ID, "error", err)
 			return Group{}, apierr.New(502, "PAYMENT_CHECK_FAILED", "We couldn't check the payment just now. Try again in a moment.")
+		}
+		if txn.Status == "failed" && (share.AuthorizationUrl == nil || *share.AuthorizationUrl == "") {
+			// A saved card that was declined after Paystack went quiet.
+			if err := s.queries.ReleaseSharePayment(ctx, togetherdb.ReleaseSharePaymentParams{ShareID: share.ID, Reference: *share.PaymentReference}); err != nil {
+				return Group{}, err
+			}
 		}
 		if err := s.Confirm(ctx, txn); err != nil {
 			return Group{}, err

@@ -10,6 +10,40 @@ import (
 	"time"
 )
 
+const addOrderItem = `-- name: AddOrderItem :exec
+INSERT INTO stall_order_items (order_id, position, item_id, variant_id, kind, name, variant_name, adult_only, unit_kobo, quantity)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+`
+
+type AddOrderItemParams struct {
+	OrderID     string
+	Position    int32
+	ItemID      string
+	VariantID   *string
+	Kind        string
+	Name        string
+	VariantName string
+	AdultOnly   bool
+	UnitKobo    int64
+	Quantity    int32
+}
+
+func (q *Queries) AddOrderItem(ctx context.Context, arg AddOrderItemParams) error {
+	_, err := q.db.Exec(ctx, addOrderItem,
+		arg.OrderID,
+		arg.Position,
+		arg.ItemID,
+		arg.VariantID,
+		arg.Kind,
+		arg.Name,
+		arg.VariantName,
+		arg.AdultOnly,
+		arg.UnitKobo,
+		arg.Quantity,
+	)
+	return err
+}
+
 const addToShortlist = `-- name: AddToShortlist :exec
 INSERT INTO vendor_shortlists (organizer_id, vendor_id) VALUES ($1, $2) ON CONFLICT DO NOTHING
 `
@@ -55,6 +89,18 @@ func (q *Queries) ArchiveStallType(ctx context.Context, arg ArchiveStallTypePara
 	return err
 }
 
+const cancelPendingOrder = `-- name: CancelPendingOrder :execrows
+UPDATE stall_orders SET status = 'cancelled' WHERE id = $1 AND status = 'pending'
+`
+
+func (q *Queries) CancelPendingOrder(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelPendingOrder, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const cancelStallPayment = `-- name: CancelStallPayment :one
 UPDATE stall_payments SET status = 'cancelled' WHERE id = $1 AND status = 'pending' RETURNING id
 `
@@ -64,6 +110,35 @@ func (q *Queries) CancelStallPayment(ctx context.Context, id string) (string, er
 	var id_2 string
 	err := row.Scan(&id_2)
 	return id_2, err
+}
+
+const changeStallMenu = `-- name: ChangeStallMenu :execrows
+INSERT INTO stall_menu_changes (stall_id, item_id, offered, sold_out)
+SELECT s.id, i.id, $1, $2
+FROM stalls s JOIN vendor_items i ON i.vendor_id = s.vendor_id AND i.archived_at IS NULL
+WHERE s.id = $3::uuid AND i.id = $4::uuid
+ON CONFLICT (stall_id, item_id) DO UPDATE SET offered = EXCLUDED.offered, sold_out = EXCLUDED.sold_out
+`
+
+type ChangeStallMenuParams struct {
+	Offered bool
+	SoldOut bool
+	StallID string
+	ItemID  string
+}
+
+// Only for the stall's own vendor's items.
+func (q *Queries) ChangeStallMenu(ctx context.Context, arg ChangeStallMenuParams) (int64, error) {
+	result, err := q.db.Exec(ctx, changeStallMenu,
+		arg.Offered,
+		arg.SoldOut,
+		arg.StallID,
+		arg.ItemID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const countItems = `-- name: CountItems :one
@@ -142,6 +217,58 @@ func (q *Queries) CreateStall(ctx context.Context, arg CreateStallParams) (strin
 	var id string
 	err := row.Scan(&id)
 	return id, err
+}
+
+const createStallOrder = `-- name: CreateStallOrder :one
+INSERT INTO stall_orders (stall_id, event_id, date_id, organizer_id, vendor_owner_id, buyer_id, code, note, items_kobo, processing_fee_kobo,
+    amount_kobo, payment_reference, idempotency_key, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6,
+    $7, $8, $9, $10,
+    $9::bigint + $10::bigint, $11, $12, $13)
+RETURNING id, amount_kobo, currency
+`
+
+type CreateStallOrderParams struct {
+	StallID           string
+	EventID           string
+	DateID            string
+	OrganizerID       string
+	VendorOwnerID     string
+	BuyerID           string
+	Code              string
+	Note              string
+	ItemsKobo         int64
+	ProcessingFeeKobo int64
+	PaymentReference  string
+	IdempotencyKey    *string
+	ExpiresAt         time.Time
+}
+
+type CreateStallOrderRow struct {
+	ID         string
+	AmountKobo int64
+	Currency   string
+}
+
+func (q *Queries) CreateStallOrder(ctx context.Context, arg CreateStallOrderParams) (CreateStallOrderRow, error) {
+	row := q.db.QueryRow(ctx, createStallOrder,
+		arg.StallID,
+		arg.EventID,
+		arg.DateID,
+		arg.OrganizerID,
+		arg.VendorOwnerID,
+		arg.BuyerID,
+		arg.Code,
+		arg.Note,
+		arg.ItemsKobo,
+		arg.ProcessingFeeKobo,
+		arg.PaymentReference,
+		arg.IdempotencyKey,
+		arg.ExpiresAt,
+	)
+	var i CreateStallOrderRow
+	err := row.Scan(&i.ID, &i.AmountKobo, &i.Currency)
+	return i, err
 }
 
 const createStallPayment = `-- name: CreateStallPayment :one
@@ -236,6 +363,90 @@ func (q *Queries) EventForStalls(ctx context.Context, id string) (EventForStalls
 		&i.FirstStartsAt,
 		&i.LastEndsAt,
 	)
+	return i, err
+}
+
+const eventMenu = `-- name: EventMenu :many
+SELECT s.id, v.name AS vendor_name, v.logo_url AS vendor_logo_url, v.categories AS vendor_categories, t.name AS stall_type_name,
+    COALESCE(s.open_date_id = d.id, false)::boolean AS is_open,
+    m.items::integer AS items, m.names::text[] AS names
+FROM stalls s
+JOIN vendors v ON v.id = s.vendor_id
+JOIN stall_types t ON t.id = s.stall_type_id
+LEFT JOIN LATERAL (
+    SELECT o.id FROM event_occurrences o WHERE o.event_id = s.event_id AND o.status = 'scheduled' AND o.ends_at > now()
+    ORDER BY o.starts_at LIMIT 1) d ON true
+CROSS JOIN LATERAL (
+    SELECT count(*) AS items, COALESCE((array_agg(i.name ORDER BY i.sort_order, i.created_at))[1:3], '{}') AS names
+    FROM vendor_items i LEFT JOIN stall_menu_changes c ON c.stall_id = s.id AND c.item_id = i.id
+    WHERE i.vendor_id = v.id AND i.archived_at IS NULL AND COALESCE(c.offered, true)) m
+WHERE s.event_id = $1 AND s.status = 'confirmed'
+ORDER BY is_open DESC, v.name, s.id
+LIMIT 200
+`
+
+type EventMenuRow struct {
+	ID               string
+	VendorName       string
+	VendorLogoUrl    string
+	VendorCategories []string
+	StallTypeName    string
+	IsOpen           bool
+	Items            int32
+	Names            []string
+}
+
+// An event's confirmed stalls, open ones first, for someone going.
+func (q *Queries) EventMenu(ctx context.Context, eventID string) ([]EventMenuRow, error) {
+	rows, err := q.db.Query(ctx, eventMenu, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []EventMenuRow
+	for rows.Next() {
+		var i EventMenuRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.VendorName,
+			&i.VendorLogoUrl,
+			&i.VendorCategories,
+			&i.StallTypeName,
+			&i.IsOpen,
+			&i.Items,
+			&i.Names,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const eventMenuAccess = `-- name: EventMenuAccess :one
+SELECT e.organizer_id = $1::uuid AS runs_it,
+    EXISTS (SELECT 1 FROM tickets k WHERE k.event_id = e.id AND k.holder_id = $1::uuid AND k.status IN ('valid', 'used')) AS holds_ticket
+FROM events e WHERE e.id = $2::uuid AND e.status = 'published'
+`
+
+type EventMenuAccessParams struct {
+	ViewerID string
+	EventID  string
+}
+
+type EventMenuAccessRow struct {
+	RunsIt      bool
+	HoldsTicket bool
+}
+
+// Whether the viewer may see an event's stalls: they hold a ticket, or run it.
+func (q *Queries) EventMenuAccess(ctx context.Context, arg EventMenuAccessParams) (EventMenuAccessRow, error) {
+	row := q.db.QueryRow(ctx, eventMenuAccess, arg.ViewerID, arg.EventID)
+	var i EventMenuAccessRow
+	err := row.Scan(&i.RunsIt, &i.HoldsTicket)
 	return i, err
 }
 
@@ -359,6 +570,32 @@ func (q *Queries) EventsOpenToRequests(ctx context.Context, viewerID string) ([]
 	return items, nil
 }
 
+const expireStallOrders = `-- name: ExpireStallOrders :many
+UPDATE stall_orders SET status = 'expired'
+WHERE id IN (SELECT x.id FROM stall_orders x WHERE x.status = 'pending' AND x.expires_at < now() LIMIT 500 FOR UPDATE SKIP LOCKED)
+RETURNING id
+`
+
+func (q *Queries) ExpireStallOrders(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, expireStallOrders)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const expireStallPayments = `-- name: ExpireStallPayments :many
 UPDATE stall_payments p SET status = 'expired'
 FROM stalls s
@@ -453,7 +690,7 @@ func (q *Queries) ExpireStalls(ctx context.Context) ([]ExpireStallsRow, error) {
 }
 
 const getStall = `-- name: GetStall :one
-SELECT s.id, s.event_id, s.vendor_id, s.stall_type_id, s.origin, s.status, s.note, s.closed_reason, s.pay_by, s.created_at, s.responded_at, s.confirmed_at, s.closed_at, v.name AS vendor_name, v.owner_id AS vendor_owner_id, v.logo_url AS vendor_logo_url, v.city AS vendor_city,
+SELECT s.id, s.event_id, s.vendor_id, s.stall_type_id, s.origin, s.status, s.note, s.closed_reason, s.pay_by, s.created_at, s.responded_at, s.confirmed_at, s.closed_at, s.open_date_id, s.last_order_number, v.name AS vendor_name, v.owner_id AS vendor_owner_id, v.logo_url AS vendor_logo_url, v.city AS vendor_city,
     v.categories AS vendor_categories,
     e.name AS event_name, e.organizer_id, e.image_url AS event_image_url, e.status AS event_status,
     COALESCE((SELECT min(d.starts_at) FROM event_occurrences d WHERE d.event_id = e.id AND d.status = 'scheduled'), e.starts_at)::timestamptz AS event_starts_at,
@@ -479,6 +716,8 @@ type GetStallRow struct {
 	RespondedAt      *time.Time
 	ConfirmedAt      *time.Time
 	ClosedAt         *time.Time
+	OpenDateID       *string
+	LastOrderNumber  int32
 	VendorName       string
 	VendorOwnerID    string
 	VendorLogoUrl    string
@@ -513,6 +752,8 @@ func (q *Queries) GetStall(ctx context.Context, id string) (GetStallRow, error) 
 		&i.RespondedAt,
 		&i.ConfirmedAt,
 		&i.ClosedAt,
+		&i.OpenDateID,
+		&i.LastOrderNumber,
 		&i.VendorName,
 		&i.VendorOwnerID,
 		&i.VendorLogoUrl,
@@ -527,6 +768,45 @@ func (q *Queries) GetStall(ctx context.Context, id string) (GetStallRow, error) 
 		&i.StallCategory,
 		&i.FeeKobo,
 		&i.StallIncludes,
+	)
+	return i, err
+}
+
+const getStallOrder = `-- name: GetStallOrder :one
+SELECT id, stall_id, event_id, date_id, vendor_owner_id, buyer_id, status, number, code, note, items_kobo, processing_fee_kobo, amount_kobo, payment_reference, authorization_url, refund_reason, expires_at, created_at, paid_at, ready_at, collected_at, settled_at, vendor_name, vendor_logo_url, event_name, buyer_name, items FROM stall_order_cards WHERE id = $1
+`
+
+func (q *Queries) GetStallOrder(ctx context.Context, id string) (StallOrderCard, error) {
+	row := q.db.QueryRow(ctx, getStallOrder, id)
+	var i StallOrderCard
+	err := row.Scan(
+		&i.ID,
+		&i.StallID,
+		&i.EventID,
+		&i.DateID,
+		&i.VendorOwnerID,
+		&i.BuyerID,
+		&i.Status,
+		&i.Number,
+		&i.Code,
+		&i.Note,
+		&i.ItemsKobo,
+		&i.ProcessingFeeKobo,
+		&i.AmountKobo,
+		&i.PaymentReference,
+		&i.AuthorizationUrl,
+		&i.RefundReason,
+		&i.ExpiresAt,
+		&i.CreatedAt,
+		&i.PaidAt,
+		&i.ReadyAt,
+		&i.CollectedAt,
+		&i.SettledAt,
+		&i.VendorName,
+		&i.VendorLogoUrl,
+		&i.EventName,
+		&i.BuyerName,
+		&i.Items,
 	)
 	return i, err
 }
@@ -667,7 +947,7 @@ func (q *Queries) LockPaidStallPayment(ctx context.Context, stallID string) (Sta
 }
 
 const lockStall = `-- name: LockStall :one
-SELECT id, event_id, vendor_id, stall_type_id, origin, status, note, closed_reason, pay_by, created_at, responded_at, confirmed_at, closed_at FROM stalls WHERE id = $1 FOR UPDATE
+SELECT id, event_id, vendor_id, stall_type_id, origin, status, note, closed_reason, pay_by, created_at, responded_at, confirmed_at, closed_at, open_date_id, last_order_number FROM stalls WHERE id = $1 FOR UPDATE
 `
 
 func (q *Queries) LockStall(ctx context.Context, id string) (Stall, error) {
@@ -687,6 +967,92 @@ func (q *Queries) LockStall(ctx context.Context, id string) (Stall, error) {
 		&i.RespondedAt,
 		&i.ConfirmedAt,
 		&i.ClosedAt,
+		&i.OpenDateID,
+		&i.LastOrderNumber,
+	)
+	return i, err
+}
+
+const lockStallOrder = `-- name: LockStallOrder :one
+SELECT id, stall_id, event_id, date_id, organizer_id, vendor_owner_id, buyer_id, status, number, code, note, items_kobo, processing_fee_kobo, amount_kobo, currency, payment_reference, authorization_url, idempotency_key, processor_fee_kobo, refund_cause, refund_reason, refund_attempts, expires_at, created_at, paid_at, preparing_at, ready_at, collected_at, refunded_at, settled_at FROM stall_orders WHERE id = $1 FOR UPDATE
+`
+
+func (q *Queries) LockStallOrder(ctx context.Context, id string) (StallOrder, error) {
+	row := q.db.QueryRow(ctx, lockStallOrder, id)
+	var i StallOrder
+	err := row.Scan(
+		&i.ID,
+		&i.StallID,
+		&i.EventID,
+		&i.DateID,
+		&i.OrganizerID,
+		&i.VendorOwnerID,
+		&i.BuyerID,
+		&i.Status,
+		&i.Number,
+		&i.Code,
+		&i.Note,
+		&i.ItemsKobo,
+		&i.ProcessingFeeKobo,
+		&i.AmountKobo,
+		&i.Currency,
+		&i.PaymentReference,
+		&i.AuthorizationUrl,
+		&i.IdempotencyKey,
+		&i.ProcessorFeeKobo,
+		&i.RefundCause,
+		&i.RefundReason,
+		&i.RefundAttempts,
+		&i.ExpiresAt,
+		&i.CreatedAt,
+		&i.PaidAt,
+		&i.PreparingAt,
+		&i.ReadyAt,
+		&i.CollectedAt,
+		&i.RefundedAt,
+		&i.SettledAt,
+	)
+	return i, err
+}
+
+const lockStallOrderByReference = `-- name: LockStallOrderByReference :one
+SELECT id, stall_id, event_id, date_id, organizer_id, vendor_owner_id, buyer_id, status, number, code, note, items_kobo, processing_fee_kobo, amount_kobo, currency, payment_reference, authorization_url, idempotency_key, processor_fee_kobo, refund_cause, refund_reason, refund_attempts, expires_at, created_at, paid_at, preparing_at, ready_at, collected_at, refunded_at, settled_at FROM stall_orders WHERE payment_reference = $1 FOR UPDATE
+`
+
+func (q *Queries) LockStallOrderByReference(ctx context.Context, paymentReference string) (StallOrder, error) {
+	row := q.db.QueryRow(ctx, lockStallOrderByReference, paymentReference)
+	var i StallOrder
+	err := row.Scan(
+		&i.ID,
+		&i.StallID,
+		&i.EventID,
+		&i.DateID,
+		&i.OrganizerID,
+		&i.VendorOwnerID,
+		&i.BuyerID,
+		&i.Status,
+		&i.Number,
+		&i.Code,
+		&i.Note,
+		&i.ItemsKobo,
+		&i.ProcessingFeeKobo,
+		&i.AmountKobo,
+		&i.Currency,
+		&i.PaymentReference,
+		&i.AuthorizationUrl,
+		&i.IdempotencyKey,
+		&i.ProcessorFeeKobo,
+		&i.RefundCause,
+		&i.RefundReason,
+		&i.RefundAttempts,
+		&i.ExpiresAt,
+		&i.CreatedAt,
+		&i.PaidAt,
+		&i.PreparingAt,
+		&i.ReadyAt,
+		&i.CollectedAt,
+		&i.RefundedAt,
+		&i.SettledAt,
 	)
 	return i, err
 }
@@ -721,6 +1087,45 @@ func (q *Queries) LockStallPaymentByReference(ctx context.Context, paymentRefere
 		&i.CreatedAt,
 	)
 	return i, err
+}
+
+const markStallOrderPaid = `-- name: MarkStallOrderPaid :exec
+WITH paid AS (
+    UPDATE stall_orders SET status = $1::text, number = $2::integer, paid_at = $3::timestamptz,
+        ready_at = CASE WHEN $1::text = 'ready' THEN now() END, processor_fee_kobo = $4::bigint
+    WHERE id = $5::uuid AND status IN ('pending', 'expired', 'cancelled')
+    RETURNING id, event_id, date_id, vendor_owner_id, items_kobo, processing_fee_kobo, processor_fee_kobo, currency
+), txn AS (SELECT gen_random_uuid() AS id)
+INSERT INTO ledger_entries (txn_id, from_account, to_account, to_user, amount_kobo, currency, kind, event_id, date_id, stall_order_id)
+SELECT txn.id, x.from_account, x.to_account, x.to_user, x.amount, p.currency, x.kind, p.event_id, p.date_id, p.id
+FROM paid p, txn, LATERAL (VALUES
+    ('outside', 'pending', p.vendor_owner_id, p.items_kobo, 'stall_sale'),
+    ('outside', 'vera', NULL::uuid, p.processing_fee_kobo, 'fee'),
+    ('vera', 'paystack_fees', NULL::uuid, p.processor_fee_kobo, 'processor_fee')
+) AS x(from_account, to_account, to_user, amount, kind)
+WHERE x.amount > 0
+`
+
+type MarkStallOrderPaidParams struct {
+	Status           string
+	Number           int32
+	PaidAt           time.Time
+	ProcessorFeeKobo int64
+	ID               string
+}
+
+// Paid: the items' price waits in the vendor's pending balance until the
+// date is over. What the buyer paid for processing is Vera's, and covers
+// what Paystack kept. All in one statement.
+func (q *Queries) MarkStallOrderPaid(ctx context.Context, arg MarkStallOrderPaidParams) error {
+	_, err := q.db.Exec(ctx, markStallOrderPaid,
+		arg.Status,
+		arg.Number,
+		arg.PaidAt,
+		arg.ProcessorFeeKobo,
+		arg.ID,
+	)
+	return err
 }
 
 const markStallPaid = `-- name: MarkStallPaid :exec
@@ -812,6 +1217,90 @@ func (q *Queries) MoveStall(ctx context.Context, arg MoveStallParams) (MoveStall
 	return i, err
 }
 
+const moveStallOrder = `-- name: MoveStallOrder :execrows
+UPDATE stall_orders SET status = $1::text,
+    preparing_at = CASE WHEN $1::text = 'preparing' THEN now() ELSE preparing_at END,
+    ready_at = CASE WHEN $1::text = 'ready' THEN now() ELSE ready_at END,
+    collected_at = CASE WHEN $1::text = 'collected' THEN now() ELSE collected_at END
+WHERE id = $2::uuid AND status = ANY ($3::text[])
+`
+
+type MoveStallOrderParams struct {
+	Status       string
+	ID           string
+	FromStatuses []string
+}
+
+func (q *Queries) MoveStallOrder(ctx context.Context, arg MoveStallOrderParams) (int64, error) {
+	result, err := q.db.Exec(ctx, moveStallOrder, arg.Status, arg.ID, arg.FromStatuses)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const myStallOrders = `-- name: MyStallOrders :many
+SELECT id, stall_id, event_id, date_id, vendor_owner_id, buyer_id, status, number, code, note, items_kobo, processing_fee_kobo, amount_kobo, payment_reference, authorization_url, refund_reason, expires_at, created_at, paid_at, ready_at, collected_at, settled_at, vendor_name, vendor_logo_url, event_name, buyer_name, items FROM stall_order_cards
+WHERE buyer_id = $1::uuid AND status NOT IN ('expired', 'cancelled')
+  AND (status <> 'pending' OR expires_at > now())
+  AND ($2::uuid IS NULL OR event_id = $2::uuid)
+ORDER BY created_at DESC LIMIT 100
+`
+
+type MyStallOrdersParams struct {
+	BuyerID string
+	EventID *string
+}
+
+// The caller's orders, newest first; ones they never paid for are left out.
+func (q *Queries) MyStallOrders(ctx context.Context, arg MyStallOrdersParams) ([]StallOrderCard, error) {
+	rows, err := q.db.Query(ctx, myStallOrders, arg.BuyerID, arg.EventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StallOrderCard
+	for rows.Next() {
+		var i StallOrderCard
+		if err := rows.Scan(
+			&i.ID,
+			&i.StallID,
+			&i.EventID,
+			&i.DateID,
+			&i.VendorOwnerID,
+			&i.BuyerID,
+			&i.Status,
+			&i.Number,
+			&i.Code,
+			&i.Note,
+			&i.ItemsKobo,
+			&i.ProcessingFeeKobo,
+			&i.AmountKobo,
+			&i.PaymentReference,
+			&i.AuthorizationUrl,
+			&i.RefundReason,
+			&i.ExpiresAt,
+			&i.CreatedAt,
+			&i.PaidAt,
+			&i.ReadyAt,
+			&i.CollectedAt,
+			&i.SettledAt,
+			&i.VendorName,
+			&i.VendorLogoUrl,
+			&i.EventName,
+			&i.BuyerName,
+			&i.Items,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const myVendor = `-- name: MyVendor :one
 
 SELECT id, owner_id, name, bio, city, categories, logo_url, photos, instagram, created_at, updated_at FROM vendors WHERE owner_id = $1
@@ -835,6 +1324,17 @@ func (q *Queries) MyVendor(ctx context.Context, ownerID string) (Vendor, error) 
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const nextOrderNumber = `-- name: NextOrderNumber :one
+UPDATE stalls SET last_order_number = last_order_number + 1 WHERE id = $1 RETURNING last_order_number
+`
+
+func (q *Queries) NextOrderNumber(ctx context.Context, id string) (int32, error) {
+	row := q.db.QueryRow(ctx, nextOrderNumber, id)
+	var last_order_number int32
+	err := row.Scan(&last_order_number)
+	return last_order_number, err
 }
 
 const openEventForVendors = `-- name: OpenEventForVendors :one
@@ -906,6 +1406,126 @@ func (q *Queries) OpenStallsOfType(ctx context.Context, stallTypeID string) (int
 	return column_1, err
 }
 
+const orderStock = `-- name: OrderStock :many
+SELECT variant_id::uuid AS variant_id, sum(quantity)::integer AS quantity
+FROM stall_order_items WHERE order_id = $1 AND variant_id IS NOT NULL
+GROUP BY variant_id ORDER BY variant_id
+`
+
+type OrderStockRow struct {
+	VariantID string
+	Quantity  int32
+}
+
+// What an order takes from each variant, in a fixed order so two orders
+// can't deadlock.
+func (q *Queries) OrderStock(ctx context.Context, orderID string) ([]OrderStockRow, error) {
+	rows, err := q.db.Query(ctx, orderStock, orderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []OrderStockRow
+	for rows.Next() {
+		var i OrderStockRow
+		if err := rows.Scan(&i.VariantID, &i.Quantity); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const orderedVariants = `-- name: OrderedVariants :many
+SELECT item_id, variant_id, quantity FROM stall_order_items WHERE order_id = $1 ORDER BY position
+`
+
+type OrderedVariantsRow struct {
+	ItemID    string
+	VariantID *string
+	Quantity  int32
+}
+
+// What an order asked for, to place it again with another way to pay.
+func (q *Queries) OrderedVariants(ctx context.Context, orderID string) ([]OrderedVariantsRow, error) {
+	rows, err := q.db.Query(ctx, orderedVariants, orderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []OrderedVariantsRow
+	for rows.Next() {
+		var i OrderedVariantsRow
+		if err := rows.Scan(&i.ItemID, &i.VariantID, &i.Quantity); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const orderingBuyer = `-- name: OrderingBuyer :one
+SELECT u.email,
+    COALESCE((SELECT o.id::text FROM stall_orders o WHERE o.buyer_id = u.id AND o.idempotency_key = $1::text), '')::text AS existing_order_id,
+    (SELECT count(*) FROM stall_orders o WHERE o.buyer_id = u.id AND o.status = 'pending' AND o.expires_at > now())::integer AS unpaid
+FROM users u WHERE u.id = $2::uuid AND u.deleted_at IS NULL
+`
+
+type OrderingBuyerParams struct {
+	IdempotencyKey *string
+	BuyerID        string
+}
+
+type OrderingBuyerRow struct {
+	Email           string
+	ExistingOrderID string
+	Unpaid          int32
+}
+
+// The buyer, whether this same order was already started, and how many
+// they have waiting to be paid.
+func (q *Queries) OrderingBuyer(ctx context.Context, arg OrderingBuyerParams) (OrderingBuyerRow, error) {
+	row := q.db.QueryRow(ctx, orderingBuyer, arg.IdempotencyKey, arg.BuyerID)
+	var i OrderingBuyerRow
+	err := row.Scan(&i.Email, &i.ExistingOrderID, &i.Unpaid)
+	return i, err
+}
+
+const refundStallOrder = `-- name: RefundStallOrder :execrows
+UPDATE stall_orders SET status = 'refund_due', refund_cause = $1::text, refund_reason = $2::text,
+    processor_fee_kobo = CASE WHEN $1::text = 'late' THEN $3::bigint ELSE processor_fee_kobo END
+WHERE id = $4::uuid AND settled_at IS NULL AND status = ANY ($5::text[])
+`
+
+type RefundStallOrderParams struct {
+	Cause            string
+	Reason           string
+	ProcessorFeeKobo int64
+	ID               string
+	FromStatuses     []string
+}
+
+// Queues the whole payment to go back to the buyer.
+func (q *Queries) RefundStallOrder(ctx context.Context, arg RefundStallOrderParams) (int64, error) {
+	result, err := q.db.Exec(ctx, refundStallOrder,
+		arg.Cause,
+		arg.Reason,
+		arg.ProcessorFeeKobo,
+		arg.ID,
+		arg.FromStatuses,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const releaseStall = `-- name: ReleaseStall :exec
 UPDATE stall_types SET taken = greatest(taken - 1, 0) WHERE id = $1
 `
@@ -930,21 +1550,54 @@ func (q *Queries) RemoveFromShortlist(ctx context.Context, arg RemoveFromShortli
 }
 
 const replaceVariants = `-- name: ReplaceVariants :exec
-WITH gone AS (DELETE FROM vendor_item_variants WHERE item_id = $1::uuid)
+WITH wanted AS (
+    SELECT ($2::text[])[g.i] AS name, NULLIF(($3::integer[])[g.i], -1) AS stock,
+        NULLIF(($4::integer[])[g.i], -1) AS was, g.i AS sort_order
+    FROM generate_subscripts($2::text[], 1) AS g(i)
+), gone AS (
+    DELETE FROM vendor_item_variants v WHERE v.item_id = $1::uuid
+      AND NOT EXISTS (SELECT 1 FROM wanted w WHERE lower(w.name) = lower(v.name))
+), kept AS (
+    UPDATE vendor_item_variants v SET name = w.name, sort_order = w.sort_order,
+        stock = CASE WHEN w.stock IS NOT NULL AND w.was IS NOT NULL AND v.stock IS NOT NULL
+                     THEN greatest(v.stock + w.stock - w.was, 0) ELSE w.stock END
+    FROM wanted w WHERE v.item_id = $1::uuid AND lower(w.name) = lower(v.name)
+)
 INSERT INTO vendor_item_variants (item_id, name, stock, sort_order)
-SELECT $1::uuid, ($2::text[])[g.i], NULLIF(($3::integer[])[g.i], -1), g.i
-FROM generate_subscripts($2::text[], 1) AS g(i)
+SELECT $1::uuid, w.name, w.stock, w.sort_order FROM wanted w
+WHERE NOT EXISTS (SELECT 1 FROM vendor_item_variants v WHERE v.item_id = $1::uuid AND lower(v.name) = lower(w.name))
 `
 
 type ReplaceVariantsParams struct {
-	ItemID string
-	Names  []string
-	Stocks []int32
+	ItemID   string
+	Names    []string
+	Stocks   []int32
+	StockWas []int32
 }
 
-// An item's variants, in order. Stock -1 means not counted.
+// An item's variants, in order. One that keeps its name keeps its id, so
+// orders and held stock still point at it. Stock -1 means not counted.
+// Stock_was is what the vendor was looking at (-1: they didn't say): the
+// change they made is applied, so stock sold meanwhile isn't put back.
 func (q *Queries) ReplaceVariants(ctx context.Context, arg ReplaceVariantsParams) error {
-	_, err := q.db.Exec(ctx, replaceVariants, arg.ItemID, arg.Names, arg.Stocks)
+	_, err := q.db.Exec(ctx, replaceVariants,
+		arg.ItemID,
+		arg.Names,
+		arg.Stocks,
+		arg.StockWas,
+	)
+	return err
+}
+
+const returnStock = `-- name: ReturnStock :exec
+UPDATE vendor_item_variants v SET stock = v.stock + x.quantity
+FROM (SELECT variant_id, sum(quantity)::integer AS quantity FROM stall_order_items
+      WHERE order_id = ANY ($1::uuid[]) AND variant_id IS NOT NULL GROUP BY variant_id) x
+WHERE v.id = x.variant_id AND v.stock IS NOT NULL
+`
+
+func (q *Queries) ReturnStock(ctx context.Context, orderIds []string) error {
+	_, err := q.db.Exec(ctx, returnStock, orderIds)
 	return err
 }
 
@@ -1024,6 +1677,34 @@ func (q *Queries) SearchVendors(ctx context.Context, arg SearchVendorsParams) ([
 	return items, nil
 }
 
+const setStallOpen = `-- name: SetStallOpen :exec
+UPDATE stalls SET open_date_id = $1::uuid WHERE id = $2::uuid
+`
+
+type SetStallOpenParams struct {
+	DateID *string
+	ID     string
+}
+
+func (q *Queries) SetStallOpen(ctx context.Context, arg SetStallOpenParams) error {
+	_, err := q.db.Exec(ctx, setStallOpen, arg.DateID, arg.ID)
+	return err
+}
+
+const setStallOrderURL = `-- name: SetStallOrderURL :exec
+UPDATE stall_orders SET authorization_url = $2 WHERE id = $1
+`
+
+type SetStallOrderURLParams struct {
+	ID               string
+	AuthorizationUrl *string
+}
+
+func (q *Queries) SetStallOrderURL(ctx context.Context, arg SetStallOrderURLParams) error {
+	_, err := q.db.Exec(ctx, setStallOrderURL, arg.ID, arg.AuthorizationUrl)
+	return err
+}
+
 const setStallPaymentURL = `-- name: SetStallPaymentURL :exec
 UPDATE stall_payments SET authorization_url = $2 WHERE id = $1
 `
@@ -1071,6 +1752,232 @@ func (q *Queries) SettleStallFees(ctx context.Context, delay time.Duration) (Set
 	return i, err
 }
 
+const settleStallOrders = `-- name: SettleStallOrders :one
+WITH due AS (
+    UPDATE stall_orders o SET settled_at = now()
+    WHERE o.id IN (
+        SELECT x.id FROM stall_orders x JOIN event_occurrences d ON d.id = x.date_id
+        WHERE x.status IN ('ready', 'collected') AND x.settled_at IS NULL AND d.status = 'scheduled'
+          AND d.ends_at + $1::interval < now()
+        LIMIT 1000 FOR UPDATE OF x SKIP LOCKED)
+    RETURNING o.id, o.event_id, o.date_id, o.vendor_owner_id, o.items_kobo, o.currency
+), moved AS (
+    INSERT INTO ledger_entries (txn_id, from_account, from_user, to_account, to_user, amount_kobo, currency, kind, event_id, date_id, stall_order_id)
+    SELECT gen_random_uuid(), 'pending', d.vendor_owner_id, 'available', d.vendor_owner_id, d.items_kobo, d.currency, 'settlement', d.event_id, d.date_id, d.id
+    FROM due d
+    RETURNING amount_kobo
+)
+SELECT count(*)::integer AS orders, COALESCE(sum(amount_kobo), 0)::bigint AS amount_kobo FROM moved
+`
+
+type SettleStallOrdersRow struct {
+	Orders     int32
+	AmountKobo int64
+}
+
+// Vendors' sales move from pending to available once the date has been over
+// for the settling delay: what was handed over, and what was ready and
+// never picked up.
+func (q *Queries) SettleStallOrders(ctx context.Context, delay time.Duration) (SettleStallOrdersRow, error) {
+	row := q.db.QueryRow(ctx, settleStallOrders, delay)
+	var i SettleStallOrdersRow
+	err := row.Scan(&i.Orders, &i.AmountKobo)
+	return i, err
+}
+
+const stallMenuItems = `-- name: StallMenuItems :many
+SELECT i.id, i.kind, i.name, i.description, i.photo_url, i.price_kobo, i.adult_only, i.sort_order,
+    COALESCE(c.offered, true)::boolean AS offered, COALESCE(c.sold_out, false)::boolean AS sold_out,
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('id', x.id, 'name', x.name, 'stock', x.stock) ORDER BY x.sort_order)
+              FROM vendor_item_variants x WHERE x.item_id = i.id), '[]')::jsonb AS variants
+FROM stalls s
+JOIN vendor_items i ON i.vendor_id = s.vendor_id AND i.archived_at IS NULL
+LEFT JOIN stall_menu_changes c ON c.stall_id = s.id AND c.item_id = i.id
+WHERE s.id = $1
+ORDER BY i.sort_order, i.created_at
+`
+
+type StallMenuItemsRow struct {
+	ID          string
+	Kind        string
+	Name        string
+	Description string
+	PhotoUrl    string
+	PriceKobo   int64
+	AdultOnly   bool
+	SortOrder   int32
+	Offered     bool
+	SoldOut     bool
+	Variants    []byte
+}
+
+// A stall's items for its event, with what the vendor changed for it.
+func (q *Queries) StallMenuItems(ctx context.Context, id string) ([]StallMenuItemsRow, error) {
+	rows, err := q.db.Query(ctx, stallMenuItems, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StallMenuItemsRow
+	for rows.Next() {
+		var i StallMenuItemsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Name,
+			&i.Description,
+			&i.PhotoUrl,
+			&i.PriceKobo,
+			&i.AdultOnly,
+			&i.SortOrder,
+			&i.Offered,
+			&i.SoldOut,
+			&i.Variants,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const stallOrderByCode = `-- name: StallOrderByCode :one
+SELECT id FROM stall_orders WHERE stall_id = $1 AND code = $2 AND paid_at IS NOT NULL
+`
+
+type StallOrderByCodeParams struct {
+	StallID string
+	Code    string
+}
+
+func (q *Queries) StallOrderByCode(ctx context.Context, arg StallOrderByCodeParams) (string, error) {
+	row := q.db.QueryRow(ctx, stallOrderByCode, arg.StallID, arg.Code)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
+const stallOrderRefunded = `-- name: StallOrderRefunded :exec
+WITH done AS (
+    UPDATE stall_orders SET status = 'refunded', refunded_at = now()
+    WHERE id = $1::uuid AND status = 'refund_due'
+    RETURNING id, event_id, date_id, organizer_id, vendor_owner_id, items_kobo, processing_fee_kobo, processor_fee_kobo, refund_cause, currency
+), txn AS (SELECT gen_random_uuid() AS id)
+INSERT INTO ledger_entries (txn_id, from_account, from_user, to_account, amount_kobo, currency, kind, event_id, date_id, stall_order_id)
+SELECT txn.id, x.from_account, x.from_user, x.to_account, x.amount, d.currency, x.kind, d.event_id, d.date_id, d.id
+FROM done d, txn, LATERAL (VALUES
+    ('pending', d.vendor_owner_id, 'outside', CASE WHEN d.refund_cause <> 'late' THEN d.items_kobo ELSE 0 END, 'refund'),
+    ('vera', NULL::uuid, 'outside', CASE WHEN d.refund_cause <> 'late' THEN d.processing_fee_kobo ELSE 0 END, 'refund'),
+    ('pending', CASE d.refund_cause WHEN 'organizer' THEN d.organizer_id ELSE d.vendor_owner_id END, 'vera',
+        CASE WHEN d.refund_cause <> 'late' THEN d.processor_fee_kobo ELSE 0 END, 'cancellation_cost'),
+    ('vera', NULL::uuid, 'paystack_fees', CASE WHEN d.refund_cause = 'late' THEN d.processor_fee_kobo ELSE 0 END, 'processor_fee')
+) AS x(from_account, from_user, to_account, amount, kind)
+WHERE x.amount > 0
+`
+
+// The money went back. The sale leaves the vendor's pending balance, Vera
+// returns the processing charge, and whoever's doing it was covers what
+// Paystack kept. A late payment never reached anyone's balance.
+func (q *Queries) StallOrderRefunded(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, stallOrderRefunded, id)
+	return err
+}
+
+const stallOrderRefundsDue = `-- name: StallOrderRefundsDue :many
+UPDATE stall_orders SET refund_attempts = refund_attempts + 1
+WHERE id IN (SELECT x.id FROM stall_orders x WHERE x.status = 'refund_due' AND x.refund_attempts < 8 LIMIT 50 FOR UPDATE SKIP LOCKED)
+RETURNING id, payment_reference, amount_kobo, currency
+`
+
+type StallOrderRefundsDueRow struct {
+	ID               string
+	PaymentReference string
+	AmountKobo       int64
+	Currency         string
+}
+
+func (q *Queries) StallOrderRefundsDue(ctx context.Context) ([]StallOrderRefundsDueRow, error) {
+	rows, err := q.db.Query(ctx, stallOrderRefundsDue)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StallOrderRefundsDueRow
+	for rows.Next() {
+		var i StallOrderRefundsDueRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.PaymentReference,
+			&i.AmountKobo,
+			&i.Currency,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const stallOrdersDone = `-- name: StallOrdersDone :many
+SELECT id, stall_id, event_id, date_id, vendor_owner_id, buyer_id, status, number, code, note, items_kobo, processing_fee_kobo, amount_kobo, payment_reference, authorization_url, refund_reason, expires_at, created_at, paid_at, ready_at, collected_at, settled_at, vendor_name, vendor_logo_url, event_name, buyer_name, items FROM stall_order_cards
+WHERE stall_id = $1 AND status IN ('collected', 'refund_due', 'refunded') AND paid_at IS NOT NULL
+ORDER BY paid_at DESC, id LIMIT 100
+`
+
+func (q *Queries) StallOrdersDone(ctx context.Context, stallID string) ([]StallOrderCard, error) {
+	rows, err := q.db.Query(ctx, stallOrdersDone, stallID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StallOrderCard
+	for rows.Next() {
+		var i StallOrderCard
+		if err := rows.Scan(
+			&i.ID,
+			&i.StallID,
+			&i.EventID,
+			&i.DateID,
+			&i.VendorOwnerID,
+			&i.BuyerID,
+			&i.Status,
+			&i.Number,
+			&i.Code,
+			&i.Note,
+			&i.ItemsKobo,
+			&i.ProcessingFeeKobo,
+			&i.AmountKobo,
+			&i.PaymentReference,
+			&i.AuthorizationUrl,
+			&i.RefundReason,
+			&i.ExpiresAt,
+			&i.CreatedAt,
+			&i.PaidAt,
+			&i.ReadyAt,
+			&i.CollectedAt,
+			&i.SettledAt,
+			&i.VendorName,
+			&i.VendorLogoUrl,
+			&i.EventName,
+			&i.BuyerName,
+			&i.Items,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const stallPaymentRefunded = `-- name: StallPaymentRefunded :exec
 WITH done AS (
     UPDATE stall_payments SET status = 'refunded'
@@ -1103,6 +2010,61 @@ WHERE x.amount > 0
 func (q *Queries) StallPaymentRefunded(ctx context.Context, paymentID string) error {
 	_, err := q.db.Exec(ctx, stallPaymentRefunded, paymentID)
 	return err
+}
+
+const stallQueue = `-- name: StallQueue :many
+SELECT id, stall_id, event_id, date_id, vendor_owner_id, buyer_id, status, number, code, note, items_kobo, processing_fee_kobo, amount_kobo, payment_reference, authorization_url, refund_reason, expires_at, created_at, paid_at, ready_at, collected_at, settled_at, vendor_name, vendor_logo_url, event_name, buyer_name, items FROM stall_order_cards
+WHERE stall_id = $1 AND status IN ('paid', 'preparing', 'ready')
+ORDER BY paid_at, id LIMIT 300
+`
+
+// A stall's orders still to hand over, the longest waiting first.
+func (q *Queries) StallQueue(ctx context.Context, stallID string) ([]StallOrderCard, error) {
+	rows, err := q.db.Query(ctx, stallQueue, stallID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []StallOrderCard
+	for rows.Next() {
+		var i StallOrderCard
+		if err := rows.Scan(
+			&i.ID,
+			&i.StallID,
+			&i.EventID,
+			&i.DateID,
+			&i.VendorOwnerID,
+			&i.BuyerID,
+			&i.Status,
+			&i.Number,
+			&i.Code,
+			&i.Note,
+			&i.ItemsKobo,
+			&i.ProcessingFeeKobo,
+			&i.AmountKobo,
+			&i.PaymentReference,
+			&i.AuthorizationUrl,
+			&i.RefundReason,
+			&i.ExpiresAt,
+			&i.CreatedAt,
+			&i.PaidAt,
+			&i.ReadyAt,
+			&i.CollectedAt,
+			&i.SettledAt,
+			&i.VendorName,
+			&i.VendorLogoUrl,
+			&i.EventName,
+			&i.BuyerName,
+			&i.Items,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const stallRefundsDue = `-- name: StallRefundsDue :many
@@ -1210,6 +2172,113 @@ func (q *Queries) StallRemindersDue(ctx context.Context) ([]StallRemindersDueRow
 	return items, nil
 }
 
+const stallSelling = `-- name: StallSelling :one
+
+SELECT s.id, s.status, s.event_id, s.open_date_id, e.organizer_id, e.status AS event_status, e.name AS event_name,
+    v.id AS vendor_id, v.owner_id AS vendor_owner_id, v.name AS vendor_name, v.bio AS vendor_bio, v.logo_url AS vendor_logo_url,
+    v.photos AS vendor_photos, v.categories AS vendor_categories, v.instagram AS vendor_instagram, t.name AS stall_type_name,
+    -- No date left: '' and the event's own times.
+    COALESCE(d.id::text, '')::text AS date_id, COALESCE(d.starts_at, e.starts_at)::timestamptz AS starts_at,
+    COALESCE(d.ends_at, e.ends_at)::timestamptz AS ends_at,
+    EXISTS (SELECT 1 FROM tickets k WHERE k.event_id = e.id AND k.holder_id = $1::uuid AND k.status IN ('valid', 'used')) AS holds_ticket,
+    EXISTS (SELECT 1 FROM tickets k WHERE k.date_id = d.id AND k.holder_id = $1::uuid AND k.status IN ('valid', 'used')) AS holds_date
+FROM stalls s
+JOIN events e ON e.id = s.event_id
+JOIN vendors v ON v.id = s.vendor_id
+JOIN stall_types t ON t.id = s.stall_type_id
+LEFT JOIN LATERAL (
+    SELECT o.id, o.starts_at, o.ends_at FROM event_occurrences o
+    WHERE o.event_id = e.id AND o.status = 'scheduled' AND o.ends_at > now()
+    ORDER BY o.starts_at LIMIT 1) d ON true
+WHERE s.id = $2::uuid
+`
+
+type StallSellingParams struct {
+	ViewerID string
+	StallID  string
+}
+
+type StallSellingRow struct {
+	ID               string
+	Status           string
+	EventID          string
+	OpenDateID       *string
+	OrganizerID      string
+	EventStatus      string
+	EventName        string
+	VendorID         string
+	VendorOwnerID    string
+	VendorName       string
+	VendorBio        string
+	VendorLogoUrl    string
+	VendorPhotos     []string
+	VendorCategories []string
+	VendorInstagram  string
+	StallTypeName    string
+	DateID           string
+	StartsAt         time.Time
+	EndsAt           time.Time
+	HoldsTicket      bool
+	HoldsDate        bool
+}
+
+// ---- Ordering from a stall ----
+// Where a stall stands for selling: its event's current date (the one on
+// now, else the next), whether it's open for it, and whether the viewer
+// holds a ticket to the event and to that date.
+func (q *Queries) StallSelling(ctx context.Context, arg StallSellingParams) (StallSellingRow, error) {
+	row := q.db.QueryRow(ctx, stallSelling, arg.ViewerID, arg.StallID)
+	var i StallSellingRow
+	err := row.Scan(
+		&i.ID,
+		&i.Status,
+		&i.EventID,
+		&i.OpenDateID,
+		&i.OrganizerID,
+		&i.EventStatus,
+		&i.EventName,
+		&i.VendorID,
+		&i.VendorOwnerID,
+		&i.VendorName,
+		&i.VendorBio,
+		&i.VendorLogoUrl,
+		&i.VendorPhotos,
+		&i.VendorCategories,
+		&i.VendorInstagram,
+		&i.StallTypeName,
+		&i.DateID,
+		&i.StartsAt,
+		&i.EndsAt,
+		&i.HoldsTicket,
+		&i.HoldsDate,
+	)
+	return i, err
+}
+
+const stallTakings = `-- name: StallTakings :one
+SELECT count(*)::integer AS orders, COALESCE(sum(items_kobo), 0)::bigint AS items_kobo
+FROM stall_orders WHERE stall_id = $1::uuid AND date_id = $2::uuid
+  AND status IN ('paid', 'preparing', 'ready', 'collected')
+`
+
+type StallTakingsParams struct {
+	StallID string
+	DateID  string
+}
+
+type StallTakingsRow struct {
+	Orders    int32
+	ItemsKobo int64
+}
+
+// What a stall has sold on a date: orders not refunded, and their items.
+func (q *Queries) StallTakings(ctx context.Context, arg StallTakingsParams) (StallTakingsRow, error) {
+	row := q.db.QueryRow(ctx, stallTakings, arg.StallID, arg.DateID)
+	var i StallTakingsRow
+	err := row.Scan(&i.Orders, &i.ItemsKobo)
+	return i, err
+}
+
 const stallTypes = `-- name: StallTypes :many
 SELECT t.id, t.event_id, t.name, t.category, t.fee_kobo, t.quantity, t.taken, t.includes, t.sort_order, t.archived_at,
     (SELECT count(*) FROM stalls s WHERE s.stall_type_id = t.id AND s.status = 'confirmed')::integer AS confirmed,
@@ -1307,6 +2376,61 @@ func (q *Queries) TakeStall(ctx context.Context, id string) (int64, error) {
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const takeStock = `-- name: TakeStock :execrows
+UPDATE vendor_item_variants SET stock = stock - $1::integer
+WHERE id = $2::uuid AND (stock IS NULL OR stock >= $1::integer)
+`
+
+type TakeStockParams struct {
+	Quantity int32
+	ID       string
+}
+
+// Holds stock for an order. Nothing comes back when there isn't enough.
+func (q *Queries) TakeStock(ctx context.Context, arg TakeStockParams) (int64, error) {
+	result, err := q.db.Exec(ctx, takeStock, arg.Quantity, arg.ID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const unservedOrders = `-- name: UnservedOrders :many
+SELECT o.id, (e.status = 'cancelled' OR d.status = 'cancelled')::boolean AS called_off
+FROM stall_orders o JOIN events e ON e.id = o.event_id JOIN event_occurrences d ON d.id = o.date_id
+WHERE o.settled_at IS NULL
+  AND ((o.status IN ('paid', 'preparing', 'ready') AND (e.status = 'cancelled' OR d.status = 'cancelled'))
+       OR (o.status IN ('paid', 'preparing') AND d.ends_at < now() - interval '1 hour'))
+LIMIT 200
+`
+
+type UnservedOrdersRow struct {
+	ID        string
+	CalledOff bool
+}
+
+// Paid orders that won't be served: their date or event was called off, or
+// the date ended an hour ago and the stall never got them ready.
+func (q *Queries) UnservedOrders(ctx context.Context) ([]UnservedOrdersRow, error) {
+	rows, err := q.db.Query(ctx, unservedOrders)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UnservedOrdersRow
+	for rows.Next() {
+		var i UnservedOrdersRow
+		if err := rows.Scan(&i.ID, &i.CalledOff); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const updateItem = `-- name: UpdateItem :execrows

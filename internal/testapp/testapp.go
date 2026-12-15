@@ -41,6 +41,7 @@ import (
 	"github.com/use-vera/backend/internal/messaging"
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/pages"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/people"
 	"github.com/use-vera/backend/internal/ratelimit"
@@ -162,15 +163,17 @@ func New(t *testing.T) *App {
 	if err != nil {
 		t.Fatal(err)
 	}
-	featuredService := featured.NewService(pool, paystackClient, []string{"vera://checkout/done"})
-	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, Emails: box, ReturnURLs: []string{"vera://checkout/done"}})
+	gateway := payments.NewGateway(paystackClient, pool, cipher, true)
+	featuredService := featured.NewService(pool, gateway, []string{"vera://checkout/done"})
+	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: gateway, Notifier: notifyService, Emails: box, ReturnURLs: []string{"vera://checkout/done"}})
 	var togetherService *together.Service
 	ticketsService, err := tickets.NewService(tickets.Options{
-		Pool: pool, Paystack: paystackClient,
+		Pool: pool, Paystack: gateway,
 		TicketKey: ticketKey, ReturnURLs: []string{"vera://checkout/done", "https://vera.tickets/checkout/done"},
 		Emails: box, Notifier: notifyService, Transfers: walletService.TransferWebhook,
 		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
 		Stalls: vendorsService.Confirm, StallsPrefix: vendors.ReferencePrefix,
+		StallOrders: vendorsService.ConfirmOrder, StallOrdersPrefix: vendors.OrderReferencePrefix,
 		Together:       func(ctx context.Context, txn paystack.Transaction) error { return togetherService.Confirm(ctx, txn) },
 		TogetherPrefix: together.ReferencePrefix,
 	})
@@ -188,10 +191,11 @@ func New(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	togetherService = together.NewService(together.Options{
-		Pool: pool, Paystack: paystackClient, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: []string{"vera://checkout/done"},
+		Pool: pool, Paystack: gateway, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: []string{"vera://checkout/done"},
 	})
 	walletService.SetCodes(service)
 	limiter := ratelimit.New(cache)
+	paymentsHandlers := payments.NewHandlers(gateway, tokens, revocations, limiter)
 	togetherHandlers := together.NewHandlers(togetherService, tokens, revocations, limiter)
 	handlers := identity.NewHandlers(service, tokens, revocations, limiter)
 	notifyHandlers := notify.NewHandlers(notifyService, tokens, revocations)
@@ -234,7 +238,7 @@ func New(t *testing.T) *App {
 			// One proxy hop, so a test can say which network a request comes from
 			// with X-Forwarded-For; without the header it's the test client's address.
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8, TrustedProxyHops: 1},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes, paymentsHandlers.Routes},
 		}),
 	}
 }
@@ -244,6 +248,8 @@ type Response struct {
 	Code    string
 	Message string
 	Data    map[string]any
+	// Details is extra about an error, when it's an object.
+	Details map[string]any
 	Queries int
 	Header  http.Header
 }
@@ -280,9 +286,10 @@ func (a *App) callFrom(address, method, path, token string, body any) Response {
 	a.handler.ServeHTTP(recorder, request)
 
 	var envelope struct {
-		Code    string         `json:"code"`
-		Message string         `json:"message"`
-		Data    map[string]any `json:"data"`
+		Code    string          `json:"code"`
+		Message string          `json:"message"`
+		Data    map[string]any  `json:"data"`
+		Details json.RawMessage `json:"details"`
 	}
 	if err := json.Unmarshal(recorder.Body.Bytes(), &envelope); err != nil {
 		a.t.Fatalf("%s %s: response is not JSON: %s", method, path, recorder.Body.String())
@@ -291,7 +298,9 @@ func (a *App) callFrom(address, method, path, token string, body any) Response {
 	if match := queriesPattern.FindStringSubmatch(recorder.Header().Get("Server-Timing")); match != nil {
 		queries, _ = strconv.Atoi(match[1])
 	}
-	return Response{Status: recorder.Code, Code: envelope.Code, Message: envelope.Message, Data: envelope.Data, Queries: queries, Header: recorder.Header()}
+	var details map[string]any
+	_ = json.Unmarshal(envelope.Details, &details) // not always an object
+	return Response{Details: details, Status: recorder.Code, Code: envelope.Code, Message: envelope.Message, Data: envelope.Data, Queries: queries, Header: recorder.Header()}
 }
 
 func (r Response) Expect(t *testing.T, status int, code string) Response {

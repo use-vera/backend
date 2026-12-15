@@ -2,7 +2,8 @@
 // telling Paystack's webhooks from forgeries.
 //
 // Only what Paystack documents is used: POST /transaction/initialize,
-// GET /transaction/verify/:reference, and the x-paystack-signature header
+// GET /transaction/verify/:reference, POST /transaction/charge_authorization,
+// and the x-paystack-signature header
 // (HMAC-SHA512 of the raw body with the secret key).
 package paystack
 
@@ -118,6 +119,9 @@ type InitializeRequest struct {
 	Reference   string         `json:"reference"`
 	CallbackURL string         `json:"callback_url,omitempty"`
 	Metadata    map[string]any `json:"metadata,omitempty"`
+	// Channels limits the checkout page to these ways to pay; none means
+	// everything the account offers.
+	Channels []string `json:"channels,omitempty"`
 }
 
 type Initialized struct {
@@ -141,6 +145,74 @@ type Transaction struct {
 	PaidAt     time.Time `json:"paid_at"`
 	// FeesKobo is what Paystack kept for processing it, when it says.
 	FeesKobo int64 `json:"fees"`
+	// Authorization is the card it was paid with, when it was a card.
+	Authorization Authorization `json:"authorization"`
+	// Paused: the bank wants the customer to approve a saved card's charge
+	// on the page at AuthorizationURL.
+	Paused           bool   `json:"paused"`
+	AuthorizationURL string `json:"authorization_url"`
+	// GatewayResponse is why a charge failed, for logs.
+	GatewayResponse string `json:"gateway_response"`
+}
+
+// Authorization is a way someone paid, as Paystack keeps it. Reusable ones
+// can be charged again with Code and the same email.
+type Authorization struct {
+	Code      string `json:"authorization_code"`
+	Signature string `json:"signature"`
+	Channel   string `json:"channel"`
+	Reusable  bool   `json:"reusable"`
+	Brand     string `json:"brand"`
+	Last4     string `json:"last4"`
+	ExpMonth  string `json:"exp_month"`
+	ExpYear   string `json:"exp_year"`
+	Bank      string `json:"bank"`
+}
+
+// UnmarshalJSON reads whatever is there and never fails: what it holds
+// differs between cards, transfers and USSD, and a surprise in it must not
+// stop a payment from being confirmed.
+func (a *Authorization) UnmarshalJSON(raw []byte) error {
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil //nolint:nilerr // see above
+	}
+	text := func(name string) string {
+		switch v := fields[name].(type) {
+		case string:
+			return v
+		case float64:
+			return fmt.Sprintf("%02.0f", v)
+		}
+		return ""
+	}
+	*a = Authorization{Code: text("authorization_code"), Signature: text("signature"), Channel: text("channel"), Brand: text("brand"),
+		Last4: text("last4"), ExpMonth: text("exp_month"), ExpYear: text("exp_year"), Bank: text("bank")}
+	a.Reusable, _ = fields["reusable"].(bool)
+	return nil
+}
+
+// ChargeRequest charges a card someone saved. The reference makes it safe
+// to lose the answer: Paystack won't charge the same one twice.
+type ChargeRequest struct {
+	AuthorizationCode string `json:"authorization_code"`
+	Email             string `json:"email"`
+	AmountKobo        int64  `json:"amount"`
+	Currency          string `json:"currency"`
+	Reference         string `json:"reference"`
+	// Metadata is a JSON object, as text.
+	Metadata string `json:"metadata,omitempty"`
+}
+
+func (c *Client) ChargeAuthorization(ctx context.Context, in ChargeRequest) (Transaction, error) {
+	var out Transaction
+	err := c.call(ctx, http.MethodPost, "/transaction/charge_authorization", in, &out)
+	return out, err
+}
+
+// DeactivateAuthorization stops a saved card from ever being charged again.
+func (c *Client) DeactivateAuthorization(ctx context.Context, code string) error {
+	return c.call(ctx, http.MethodPost, "/customer/authorization/deactivate", map[string]string{"authorization_code": code}, nil)
 }
 
 // EstimateFee is Paystack's charge for a local payment, for when a

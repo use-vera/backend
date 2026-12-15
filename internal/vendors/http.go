@@ -18,9 +18,13 @@ var (
 	limitInvite  = ratelimit.Rule{Name: "stall_invite", Max: 60, Per: time.Hour}
 	limitRequest = ratelimit.Rule{Name: "stall_request", Max: 20, Per: time.Hour}
 	limitPay     = ratelimit.Rule{Name: "stall_pay", Max: 20, Per: time.Hour}
-	limitEdit    = ratelimit.Rule{Name: "vendor_edit", Max: 120, Per: time.Hour}
-	uuidLike     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	stallActions = map[string]bool{"accept": true, "decline": true, "approve": true, "cancel": true, "withdraw": true, "remove": true}
+	limitOrder   = ratelimit.Rule{Name: "stall_order", Max: 30, Per: time.Hour}
+	// Looking for a code is how a vendor hands over; guessing them isn't.
+	limitCollect   = ratelimit.Rule{Name: "stall_collect", Max: 60, Per: time.Minute}
+	limitOrderPoll = ratelimit.Rule{Name: "stall_order_verify", Max: 30, Per: time.Minute}
+	limitEdit      = ratelimit.Rule{Name: "vendor_edit", Max: 120, Per: time.Hour}
+	uuidLike       = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	stallActions   = map[string]bool{"accept": true, "decline": true, "approve": true, "cancel": true, "withdraw": true, "remove": true}
 )
 
 type Handlers struct {
@@ -61,6 +65,24 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.With(edit).Put("/events/{eventID}/stall-plan", h.savePlan)
 		r.Get("/events/{eventID}/stalls", h.eventStalls)
 		r.With(h.limiter.Middleware(limitInvite, principalKey)).Post("/events/{eventID}/stalls", h.invite)
+
+		// Ordering, for people with a ticket.
+		r.Get("/events/{eventID}/menu", h.eventMenu)
+		r.Get("/stalls/{stallID}/menu", h.stallMenu)
+		r.With(h.limiter.Middleware(limitOrder, principalKey)).Post("/stalls/{stallID}/orders", h.order)
+		r.Get("/me/stall-orders", h.myOrders)
+		r.Get("/stall-orders/{orderID}", h.getOrder)
+		r.With(h.limiter.Middleware(limitOrderPoll, principalKey)).Post("/stall-orders/{orderID}/verify", h.verifyOrder)
+		r.Post("/stall-orders/{orderID}/cancel", h.cancelOrder)
+		r.With(h.limiter.Middleware(limitOrder, principalKey)).Post("/stall-orders/{orderID}/pay", h.payOrder)
+
+		// The vendor's side on the day.
+		r.Get("/stalls/{stallID}/desk", h.desk)
+		r.Put("/stalls/{stallID}/open", h.setOpen)
+		r.Put("/stalls/{stallID}/menu/{itemID}", h.changeMenu)
+		r.Get("/stalls/{stallID}/orders", h.stallOrders)
+		r.With(h.limiter.Middleware(limitCollect, principalKey)).Post("/stalls/{stallID}/collect", h.collect)
+		r.Post("/stall-orders/{orderID}/{action}", h.moveOrder)
 
 		// One stall, for either side.
 		r.Get("/stalls/{stallID}", h.stall)

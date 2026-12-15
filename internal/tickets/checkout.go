@@ -17,6 +17,7 @@ import (
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/httpx"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/secure"
 	"github.com/use-vera/backend/internal/tickets/ticketsdb"
@@ -99,8 +100,10 @@ type CheckoutInput struct {
 	AddOns       []AddOnChoice `json:"addOns"`
 	// ReturnURL is where Paystack sends the buyer after paying. It must be
 	// one of the server's allowed return addresses; the first is the default.
-	ReturnURL      string `json:"returnUrl"`
-	IdempotencyKey string `json:"-"`
+	ReturnURL string `json:"returnUrl"`
+	// PayWith is how they want to pay; left out, Paystack's page asks.
+	PayWith        payments.Choice `json:"payWith"`
+	IdempotencyKey string          `json:"-"`
 }
 
 func invalid(field, message string) error {
@@ -341,7 +344,7 @@ func (s *Service) Checkout(ctx context.Context, buyer auth.Principal, eventID st
 		order.AddOns = append(order.AddOns, OrderAddOn{VariantID: line.VariantID, AddOnID: line.AddOnID, Name: line.name, Variant: line.variant,
 			Quantity: line.Quantity, UnitPrice: Price{BaseKobo: line.UnitBase, FeeKobo: line.UnitFee, DiscountKobo: line.UnitDiscount, TotalKobo: line.UnitTotal}})
 	}
-	return s.placeAndPay(ctx, buyer, params, c, in.ReturnURL, order, lookup)
+	return s.placeAndPay(ctx, buyer, params, c, in.ReturnURL, in.PayWith, order, lookup)
 }
 
 func saleOpen(c ticketsdb.CheckoutContextRow, now time.Time) error {
@@ -363,7 +366,7 @@ func saleOpen(c ticketsdb.CheckoutContextRow, now time.Time) error {
 // placeAndPay places the order and, if it costs money, starts the Paystack
 // payment. order arrives filled in except for what placing it decides.
 func (s *Service) placeAndPay(ctx context.Context, buyer auth.Principal, params ticketsdb.PlaceOrderParams, c ticketsdb.CheckoutContextRow,
-	requestedReturn string, order Order, lookup ticketsdb.CheckoutContextParams) (Order, error) {
+	requestedReturn string, payWith payments.Choice, order Order, lookup ticketsdb.CheckoutContextParams) (Order, error) {
 	free := params.Sell
 	var callback string
 	var err error
@@ -372,6 +375,9 @@ func (s *Service) placeAndPay(ctx context.Context, buyer auth.Principal, params 
 			return Order{}, errNoPayments
 		}
 		if callback, err = s.returnURL(requestedReturn); err != nil {
+			return Order{}, err
+		}
+		if err := s.paystack.Check(ctx, buyer.UserID, payWith); err != nil {
 			return Order{}, err
 		}
 		reference, err := newReference()
@@ -401,25 +407,37 @@ func (s *Service) placeAndPay(ctx context.Context, buyer auth.Principal, params 
 		return order, nil
 	}
 
-	started, err := s.paystack.Initialize(ctx, paystack.InitializeRequest{
+	started, err := s.paystack.Start(ctx, payments.Request{UserID: buyer.UserID, Choice: payWith, InitializeRequest: paystack.InitializeRequest{
 		Email: c.BuyerEmail, AmountKobo: params.TotalKobo, Currency: c.Currency, Reference: *params.PaymentReference,
 		CallbackURL: callback, Metadata: map[string]any{"orderId": placed.OrderID, "eventId": c.EventID},
-	})
+	}})
 	if err != nil {
-		slog.ErrorContext(ctx, "starting a Paystack payment failed", "order", placed.OrderID, "error", err)
 		// Give everything back; nothing was charged.
 		if _, cancelErr := s.queries.CancelOrder(ctx, ticketsdb.CancelOrderParams{ID: placed.OrderID, BuyerID: buyer.UserID}); cancelErr != nil {
 			slog.ErrorContext(ctx, "releasing a checkout after a failed payment start", "order", placed.OrderID, "error", cancelErr)
 		}
-		return Order{}, apierr.New(502, "PAYMENT_START_FAILED", "We couldn't start the payment. Nothing was charged; try again.")
+		return Order{}, err
 	}
-	if err := s.queries.SetPayment(ctx, ticketsdb.SetPaymentParams{ID: placed.OrderID, AuthorizationUrl: &started.AuthorizationURL, AccessCode: &started.AccessCode}); err != nil {
+	if started.Settled != nil {
+		return s.settled(ctx, buyer, placed.OrderID, *started.Settled)
+	}
+	if err := s.queries.SetPayment(ctx, ticketsdb.SetPaymentParams{ID: placed.OrderID, AuthorizationUrl: started.AuthorizationURL, AccessCode: started.AccessCode}); err != nil {
 		return Order{}, err
 	}
 	order.Status = "pending"
-	order.Payment = &Payment{Reference: *params.PaymentReference, AuthorizationURL: &started.AuthorizationURL, AccessCode: &started.AccessCode}
+	order.Payment = &Payment{Reference: *params.PaymentReference, AuthorizationURL: started.AuthorizationURL, AccessCode: started.AccessCode}
 	order.ExpiresAt = &params.ExpiresAt
 	return order, nil
+}
+
+// settled finishes an order whose saved card has just been charged. If
+// recording it fails the money has still moved, so the order is returned
+// as it stands: the webhook or the buyer's next check finishes it.
+func (s *Service) settled(ctx context.Context, buyer auth.Principal, orderID string, txn paystack.Transaction) (Order, error) {
+	if err := s.confirm(ctx, "verify", "charge.saved_card", txn.Reference, txn); err != nil {
+		slog.ErrorContext(ctx, "confirming a saved card payment", "order", orderID, "error", err)
+	}
+	return s.Order(ctx, buyer, orderID)
 }
 
 // place runs the checkout statement. A plain checkout needs no transaction:
@@ -488,7 +506,7 @@ func (s *Service) placeOnce(ctx context.Context, params ticketsdb.PlaceOrderPara
 // Upgrade moves a ticket to a better tier on the same date, for the
 // difference in price. The new seat is held while the buyer pays; paying
 // moves the ticket and frees its old seat. Only up, never down.
-func (s *Service) Upgrade(ctx context.Context, holder auth.Principal, ticketID, tierID, returnURL string) (Order, error) {
+func (s *Service) Upgrade(ctx context.Context, holder auth.Principal, ticketID, tierID, returnURL string, payWith payments.Choice) (Order, error) {
 	t, err := s.queries.UpgradeContext(ctx, ticketsdb.UpgradeContextParams{TicketID: ticketID, HolderID: holder.UserID, TierID: tierID})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Order{}, errTicketNotFound
@@ -533,5 +551,5 @@ func (s *Service) Upgrade(ctx context.Context, holder auth.Principal, ticketID, 
 		StartsAt: t.StartsAt, EndsAt: t.EndsAt, TierID: t.NewTierID, TierName: t.NewTierName, Quantity: 1, UnitPrice: price,
 		AddOns: []OrderAddOn{}, TotalKobo: difference, Currency: t.Currency,
 	}
-	return s.placeAndPay(ctx, holder, params, c, returnURL, order, ticketsdb.CheckoutContextParams{})
+	return s.placeAndPay(ctx, holder, params, c, returnURL, payWith, order, ticketsdb.CheckoutContextParams{})
 }

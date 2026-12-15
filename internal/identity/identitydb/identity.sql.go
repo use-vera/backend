@@ -227,6 +227,8 @@ WITH code AS (
         deleted_at = now(), purge_after = now() + interval '30 days', updated_at = now()
     WHERE users.id = $3 AND users.deleted_at IS NULL AND EXISTS (SELECT 1 FROM code)
     RETURNING users.id
+), uncarded AS (
+    DELETE FROM saved_cards sc USING wiped WHERE sc.user_id = wiped.id
 ), unfollowed AS (
     DELETE FROM follows f USING wiped WHERE f.follower_id = wiped.id OR f.following_id = wiped.id
 ), unblocked AS (
@@ -299,7 +301,7 @@ type DeleteAccountRow struct {
 //
 //	the profile is wiped and the email freed, so the person can sign up
 //	again (the row stays, anonymised, for receipts the law asks us to keep);
-//	follows, blocks, saved events, ratings, reminders, door-staff places and
+//	saved cards, follows, blocks, saved events, ratings, reminders, door-staff places and
 //	notifications (theirs, and others' about them) and their assistant
 //	conversation go, their messages
 //	are unsent, and their feed posts, comments and likes go (follows and

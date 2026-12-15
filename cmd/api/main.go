@@ -29,6 +29,7 @@ import (
 	"github.com/use-vera/backend/internal/messaging"
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/pages"
+	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/people"
 	"github.com/use-vera/backend/internal/places"
@@ -102,25 +103,27 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
-	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, Emails: queue, ReturnURLs: cfg.CheckoutReturnURLs})
+	gateway := payments.NewGateway(paystackClient, pool, cipher, cfg.SavedCards)
+	featuredService := featured.NewService(pool, gateway, cfg.CheckoutReturnURLs)
+	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: gateway, Notifier: notifyService, Emails: queue, ReturnURLs: cfg.CheckoutReturnURLs})
 	// Built once tickets exists (it sends Together's tickets); the payment
 	// webhook reaches it through the closure below.
 	var togetherService *together.Service
 	ticketsService, err := tickets.NewService(tickets.Options{
-		Pool: pool, Paystack: paystackClient, Emails: queue, Notifier: notifyService,
+		Pool: pool, Paystack: gateway, Emails: queue, Notifier: notifyService,
 		TicketKey: cfg.TicketKey, ReturnURLs: cfg.CheckoutReturnURLs, Transfers: walletService.TransferWebhook,
 		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
 		Together:       func(ctx context.Context, txn paystack.Transaction) error { return togetherService.Confirm(ctx, txn) },
 		TogetherPrefix: together.ReferencePrefix,
 		Stalls:         vendorsService.Confirm, StallsPrefix: vendors.ReferencePrefix,
+		StallOrders: vendorsService.ConfirmOrder, StallOrdersPrefix: vendors.OrderReferencePrefix,
 	})
 	if err != nil {
 		return err
 	}
 	eventsService.SetAttendance(ticketsService.Attendance)
 	togetherService = together.NewService(together.Options{
-		Pool: pool, Paystack: paystackClient, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs,
+		Pool: pool, Paystack: gateway, Tickets: ticketsService, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs,
 	})
 	identityService, err := identity.NewService(identity.Options{
 		Pool: pool, Tokens: tokens, Cipher: cipher, FieldKey: cfg.FieldKey,
@@ -142,6 +145,7 @@ func run() error {
 	ticketsHandlers := tickets.NewHandlers(ticketsService, tokens, revocations, limiter)
 	walletHandlers := wallet.NewHandlers(walletService, tokens, revocations, limiter)
 	featuredHandlers := featured.NewHandlers(featuredService, tokens, revocations, limiter)
+	paymentsHandlers := payments.NewHandlers(gateway, tokens, revocations, limiter)
 	vendorsHandlers := vendors.NewHandlers(vendorsService, tokens, revocations, limiter)
 	placesHandlers := places.NewHandlers(places.NewService(cfg.NominatimBaseURL, cfg.NominatimUserAgent), tokens, revocations, limiter)
 	doorHandlers := door.NewHandlers(door.NewService(pool, cfg.TicketKey), tokens, revocations, limiter)
@@ -174,7 +178,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, placesHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, placesHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes, paymentsHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

@@ -1116,6 +1116,7 @@ paths:
               properties:
                 tierId: { type: string, format: uuid }
                 returnUrl: { type: string }
+                payWith: { $ref: "#/components/schemas/PayWith" }
       responses:
         "201": { description: "The upgrade order (kind: upgrade)" }
 
@@ -1798,6 +1799,7 @@ paths:
               additionalProperties: false
               properties:
                 returnUrl: { type: string }
+                payWith: { $ref: "#/components/schemas/PayWith" }
       responses:
         "201": { description: "order (kind: resale)" }
 
@@ -1870,6 +1872,7 @@ paths:
                 firstDay: { type: string, format: date }
                 days: { type: integer, minimum: 1, maximum: 30 }
                 returnUrl: { type: string }
+                payWith: { $ref: "#/components/schemas/PayWith" }
       responses:
         "201": { description: "booking (with authorizationUrl)" }
     get:
@@ -2456,6 +2459,7 @@ paths:
               additionalProperties: false
               properties:
                 returnUrl: { type: string }
+                payWith: { $ref: "#/components/schemas/PayWith" }
       responses:
         "200": { description: "payment (shareId, amountKobo, feeKobo, totalKobo, reference, authorizationUrl, status)" }
         "409": { description: "TICKET_NOT_ACCEPTED, ALREADY_PAID, SHARE_NOT_OPEN, DATE_CANCELLED" }
@@ -2967,7 +2971,7 @@ paths:
       requestBody:
         content:
           application/json:
-            schema: { type: object, additionalProperties: false, properties: { returnUrl: { type: string } } }
+            schema: { type: object, additionalProperties: false, properties: { returnUrl: { type: string }, payWith: { $ref: "#/components/schemas/PayWith" } } }
       responses:
         "200": { description: "stall with payment (status, amountKobo, reference, authorizationUrl, holdExpiresAt)" }
         "409": { description: "WRONG_STAGE, PAY_BY_PASSED, STALLS_FULL" }
@@ -2982,6 +2986,213 @@ paths:
         "200": { description: stall }
         "404": { description: PAYMENT_NOT_FOUND }
 
+  /v2/events/{eventId}/menu:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: An event's confirmed stalls, for someone with a ticket (or its organizer)
+      responses:
+        "200": { description: "stalls (id, vendorName, logoUrl, categories, stallType, open, itemCount, itemNames: the first three), open ones first" }
+        "403": { description: TICKET_NEEDED }
+        "404": { description: EVENT_NOT_FOUND }
+
+  /v2/stalls/{stallId}/menu:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: What a stall sells at its event
+      responses:
+        "200": { description: "stallId, event, vendor, items (with variants and soldOut), canOrder, and whyNot: what's in the way, in words for the viewer" }
+        "403": { description: TICKET_NEEDED }
+        "404": { description: STALL_NOT_FOUND }
+
+  /v2/stalls/{stallId}/orders:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: The stall's queue, longest waiting first (vendor)
+      parameters:
+        - { name: done, in: query, schema: { type: boolean }, description: "true: what has left the queue instead, newest first" }
+      responses:
+        "200": { description: "items: orders with buyerName and youCan, never the buyer's code" }
+    post:
+      summary: Order from a stall while the event is on
+      description: >
+        Prices come from the menu. The buyer pays them plus Paystack's charge; the vendor gets the items' full price. Counted stock is held
+        for 15 minutes and a Paystack payment starts. Send an Idempotency-Key: the same key returns the same order.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [items, itemsKobo]
+              properties:
+                items:
+                  type: array
+                  maxItems: 20
+                  items:
+                    type: object
+                    required: [itemId, variantId, quantity]
+                    properties:
+                      itemId: { type: string, format: uuid }
+                      variantId: { type: string, format: uuid }
+                      quantity: { type: integer, minimum: 1, maximum: 20 }
+                itemsKobo: { type: integer, description: "The items' total the buyer was shown; a different one is refused (PRICE_CHANGED)" }
+                note: { type: string, maxLength: 200 }
+                returnUrl: { type: string }
+                payWith: { $ref: "#/components/schemas/PayWith" }
+      responses:
+        "201": { description: "order with payment (reference, authorizationUrl, expiresAt), amountKobo and processingFeeKobo" }
+        "403": { description: "TICKET_NEEDED: a ticket for the date that's on" }
+        "409": { description: "NOT_STARTED, STALL_CLOSED, EVENT_OVER, ITEM_UNAVAILABLE, PRICE_CHANGED, FINISH_PAYING, OWN_STALL" }
+
+  /v2/me/stall-orders:
+    get:
+      summary: What you've ordered from stalls, newest first
+      parameters:
+        - { name: eventId, in: query, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "items: orders; paid ones not yet handed over carry the code to show" }
+
+  /v2/stall-orders/{orderId}:
+    parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: One order, for its buyer or its vendor
+      description: "Statuses: pending, paid, preparing, ready, collected, expired, cancelled, refund_due, refunded."
+      responses:
+        "200": { description: order }
+        "404": { description: ORDER_NOT_FOUND }
+
+  /v2/stall-orders/{orderId}/verify:
+    parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Check the order's payment with Paystack (buyer)
+      responses:
+        "200": { description: order }
+
+  /v2/stall-orders/{orderId}/cancel:
+    parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Drop an order before paying for it (buyer)
+      responses:
+        "200": { description: order }
+        "409": { description: WRONG_STAGE }
+
+  /v2/stall-orders/{orderId}/{action}:
+    parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: action, in: path, required: true, schema: { type: string, enum: [start, ready, refund] } }
+    post:
+      summary: Move an order on (vendor)
+      description: >
+        Start it, call the buyer, or refund it in full because it can't be fulfilled. The vendor covers what Paystack keeps on a refund.
+        Nothing is refunded once it has been handed over.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, properties: { reason: { type: string, maxLength: 300 } } }
+      responses:
+        "200": { description: order }
+        "409": { description: WRONG_STAGE }
+
+  /v2/stalls/{stallId}/desk:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: The vendor's stall on the day
+      responses:
+        "200": { description: "open, started, canOpen, whyNot, items (offered, soldOut), and the date's orders and salesKobo" }
+        "409": { description: STALL_NOT_CONFIRMED }
+
+  /v2/stalls/{stallId}/open:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Open or close the stall (vendor)
+      description: From 12 hours before the date starts. It closes by itself when the date ends.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [open], properties: { open: { type: boolean } } }
+      responses:
+        "200": { description: the desk }
+        "409": { description: "TOO_EARLY, EVENT_OVER, EMPTY_MENU" }
+
+  /v2/stalls/{stallId}/menu/{itemId}:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: itemId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Whether an item is sold at this event, and whether it has run out (vendor)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties: { offered: { type: boolean }, soldOut: { type: boolean } }
+      responses:
+        "200": { description: the desk }
+        "404": { description: ITEM_NOT_FOUND }
+
+  /v2/stalls/{stallId}/collect:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Hand an order over by the buyer's code (vendor)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, required: [code], properties: { code: { type: string } } }
+      responses:
+        "200": { description: "the order handed over; check adultOnly lines for ID" }
+        "404": { description: CODE_NOT_FOUND }
+        "409": { description: "ALREADY_COLLECTED, ORDER_REFUNDED" }
+
+  /v2/me/payment-options:
+    get:
+      summary: The cards you've kept, and the other ways to pay
+      description: >
+        Anything that costs money (checkout, resale, upgrades, paybacks, featured days, stall fees and stall orders) takes an optional payWith:
+        a method (card, transfer, bank or ussd) opens Paystack straight on it, with saveCard to keep the card; or a cardId with amountKobo, the
+        total on screen, charges a saved card there and then. Left out, Paystack's page offers everything.
+
+        After a saved card: the thing comes back paid; or with an authorizationUrl, when the bank wants the buyer to approve it; or still
+        pending with no authorizationUrl, when Paystack hasn't said how it went. That last one must be verified, never paid for again.
+        Errors, all with nothing charged: CARD_DECLINED (402), CARD_EXPIRED, CARD_NOT_FOUND, and AMOUNT_CHANGED with the real amountKobo in details.
+      responses:
+        "200": { description: "cards (id, brand, last4, expMonth, expYear, bank, expired), most recently used first; methods; canSaveCard" }
+
+  /v2/me/cards/{cardId}:
+    parameters:
+      - { name: cardId, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      summary: Forget a saved card
+      responses:
+        "200": { description: removed }
+        "404": { description: CARD_NOT_FOUND }
+
+  /v2/stall-orders/{orderId}/pay:
+    parameters:
+      - { name: orderId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Pay for a pending order another way (buyer)
+      description: >
+        Takes payWith and returnUrl. The order is placed again to do it, so the answer can have a different id. If the card is declined, what
+        was ordered is held again and the error's details carry that order's id.
+      responses:
+        "200": { description: order }
+        "402": { description: CARD_DECLINED }
+        "409": { description: "WRONG_STAGE, AMOUNT_CHANGED, ITEM_UNAVAILABLE" }
+
 components:
   securitySchemes:
     bearer:
@@ -2991,6 +3202,16 @@ components:
       description: A short-lived access token (15 minutes), signed with Ed25519.
 
   schemas:
+    PayWith:
+      type: object
+      additionalProperties: false
+      description: How to pay (see /v2/me/payment-options).
+      properties:
+        method: { type: string, enum: [card, transfer, bank, ussd] }
+        saveCard: { type: boolean }
+        cardId: { type: string, format: uuid }
+        amountKobo: { type: integer }
+
     Error:
       type: object
       required: [success, message, code]

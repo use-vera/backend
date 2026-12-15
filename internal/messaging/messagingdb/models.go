@@ -81,6 +81,13 @@ type Block struct {
 	CreatedAt time.Time
 }
 
+type CardSaveRequest struct {
+	Reference string
+	UserID    string
+	Email     string
+	CreatedAt time.Time
+}
+
 type Category struct {
 	ID          string
 	Slug        string
@@ -412,6 +419,7 @@ type LedgerEntry struct {
 	FeaturedBookingID *string
 	TogetherShareID   *string
 	StallPaymentID    *string
+	StallOrderID      *string
 }
 
 type Message struct {
@@ -583,6 +591,20 @@ type ResaleListing struct {
 	SoldAt        *time.Time
 }
 
+type SavedCard struct {
+	ID          string
+	UserID      string
+	Signature   string
+	TokenSealed string
+	Brand       string
+	Last4       string
+	ExpMonth    int16
+	ExpYear     int16
+	Bank        string
+	CreatedAt   time.Time
+	LastUsedAt  time.Time
+}
+
 type SavedEvent struct {
 	UserID       string
 	EventID      string
@@ -612,19 +634,104 @@ type Session struct {
 }
 
 type Stall struct {
-	ID           string
-	EventID      string
-	VendorID     string
-	StallTypeID  string
-	Origin       string
-	Status       string
-	Note         string
-	ClosedReason string
-	PayBy        time.Time
-	CreatedAt    time.Time
-	RespondedAt  *time.Time
-	ConfirmedAt  *time.Time
-	ClosedAt     *time.Time
+	ID              string
+	EventID         string
+	VendorID        string
+	StallTypeID     string
+	Origin          string
+	Status          string
+	Note            string
+	ClosedReason    string
+	PayBy           time.Time
+	CreatedAt       time.Time
+	RespondedAt     *time.Time
+	ConfirmedAt     *time.Time
+	ClosedAt        *time.Time
+	OpenDateID      *string
+	LastOrderNumber int32
+}
+
+type StallMenuChange struct {
+	StallID string
+	ItemID  string
+	Offered bool
+	SoldOut bool
+}
+
+type StallOrder struct {
+	ID                string
+	StallID           string
+	EventID           string
+	DateID            string
+	OrganizerID       string
+	VendorOwnerID     string
+	BuyerID           string
+	Status            string
+	Number            *int32
+	Code              string
+	Note              string
+	ItemsKobo         int64
+	ProcessingFeeKobo int64
+	AmountKobo        int64
+	Currency          string
+	PaymentReference  string
+	AuthorizationUrl  *string
+	IdempotencyKey    *string
+	ProcessorFeeKobo  int64
+	RefundCause       *string
+	RefundReason      string
+	RefundAttempts    int32
+	ExpiresAt         time.Time
+	CreatedAt         time.Time
+	PaidAt            *time.Time
+	PreparingAt       *time.Time
+	ReadyAt           *time.Time
+	CollectedAt       *time.Time
+	RefundedAt        *time.Time
+	SettledAt         *time.Time
+}
+
+type StallOrderCard struct {
+	ID                string
+	StallID           string
+	EventID           string
+	DateID            string
+	VendorOwnerID     string
+	BuyerID           string
+	Status            string
+	Number            *int32
+	Code              string
+	Note              string
+	ItemsKobo         int64
+	ProcessingFeeKobo int64
+	AmountKobo        int64
+	PaymentReference  string
+	AuthorizationUrl  *string
+	RefundReason      string
+	ExpiresAt         time.Time
+	CreatedAt         time.Time
+	PaidAt            *time.Time
+	ReadyAt           *time.Time
+	CollectedAt       *time.Time
+	SettledAt         *time.Time
+	VendorName        string
+	VendorLogoUrl     string
+	EventName         string
+	BuyerName         string
+	Items             []byte
+}
+
+type StallOrderItem struct {
+	OrderID     string
+	Position    int32
+	ItemID      string
+	VariantID   *string
+	Kind        string
+	Name        string
+	VariantName string
+	AdultOnly   bool
+	UnitKobo    int64
+	Quantity    int32
 }
 
 type StallPayment struct {

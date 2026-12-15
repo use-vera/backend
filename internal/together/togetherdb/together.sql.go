@@ -557,6 +557,22 @@ func (q *Queries) OnMe(ctx context.Context, arg OnMeParams) (OnMeRow, error) {
 	return i, err
 }
 
+const releaseSharePayment = `-- name: ReleaseSharePayment :exec
+UPDATE together_shares SET payment_reference = NULL, authorization_url = NULL, updated_at = now()
+WHERE id = $1::uuid AND payment_reference = $2::text AND status = 'open'
+`
+
+type ReleaseSharePaymentParams struct {
+	ShareID   string
+	Reference string
+}
+
+// A payment that came to nothing: the friend can start another.
+func (q *Queries) ReleaseSharePayment(ctx context.Context, arg ReleaseSharePaymentParams) error {
+	_, err := q.db.Exec(ctx, releaseSharePayment, arg.ShareID, arg.Reference)
+	return err
+}
+
 const remind = `-- name: Remind :one
 WITH target AS (
     SELECT m.group_id, m.user_id, m.last_reminded_at FROM together_members m
@@ -667,6 +683,22 @@ func (q *Queries) SetSharePayment(ctx context.Context, arg SetSharePaymentParams
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const setSharePaymentURL = `-- name: SetSharePaymentURL :exec
+UPDATE together_shares SET authorization_url = $1::text, updated_at = now()
+WHERE id = $2::uuid AND payment_reference = $3::text
+`
+
+type SetSharePaymentURLParams struct {
+	AuthorizationUrl string
+	ShareID          string
+	Reference        string
+}
+
+func (q *Queries) SetSharePaymentURL(ctx context.Context, arg SetSharePaymentURLParams) error {
+	_, err := q.db.Exec(ctx, setSharePaymentURL, arg.AuthorizationUrl, arg.ShareID, arg.Reference)
+	return err
 }
 
 const settlePaybacks = `-- name: SettlePaybacks :one
@@ -804,7 +836,8 @@ const shareToPay = `-- name: ShareToPay :one
 SELECT s.id, s.amount_kobo, s.fee_kobo, s.currency, s.payment_reference, s.authorization_url, s.status,
     (tt.status = 'accepted')::boolean AS ticket_accepted,
     (d.status = 'scheduled')::boolean AS date_on,
-    u.email AS member_email, g.event_id, s.group_id
+    u.email AS member_email, g.event_id, s.group_id,
+    (s.updated_at < now() - interval '10 minutes')::boolean AS payment_stale
 FROM together_shares s
 JOIN ticket_transfers tt ON tt.id = s.transfer_id
 JOIN together_groups g ON g.id = s.group_id
@@ -831,6 +864,7 @@ type ShareToPayRow struct {
 	MemberEmail      string
 	EventID          string
 	GroupID          string
+	PaymentStale     bool
 }
 
 // A friend's own open share, once they've accepted the ticket, while the
@@ -851,6 +885,7 @@ func (q *Queries) ShareToPay(ctx context.Context, arg ShareToPayParams) (ShareTo
 		&i.MemberEmail,
 		&i.EventID,
 		&i.GroupID,
+		&i.PaymentStale,
 	)
 	return i, err
 }
