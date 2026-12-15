@@ -411,6 +411,7 @@ type LedgerEntry struct {
 	ListingID         *string
 	FeaturedBookingID *string
 	TogetherShareID   *string
+	StallPaymentID    *string
 }
 
 type Message struct {
@@ -610,6 +611,65 @@ type Session struct {
 	PushRegisteredAt    *time.Time
 }
 
+type Stall struct {
+	ID           string
+	EventID      string
+	VendorID     string
+	StallTypeID  string
+	Origin       string
+	Status       string
+	Note         string
+	ClosedReason string
+	PayBy        time.Time
+	CreatedAt    time.Time
+	RespondedAt  *time.Time
+	ConfirmedAt  *time.Time
+	ClosedAt     *time.Time
+}
+
+type StallPayment struct {
+	ID               string
+	StallID          string
+	EventID          string
+	OrganizerID      string
+	VendorOwnerID    string
+	FeeKobo          int64
+	VeraFeeKobo      int64
+	AmountKobo       int64
+	Currency         string
+	Status           string
+	PaymentReference string
+	AuthorizationUrl *string
+	ProcessorFeeKobo int64
+	RefundCause      *string
+	RefundKobo       int64
+	RefundAttempts   int32
+	ExpiresAt        time.Time
+	PaidAt           *time.Time
+	SettledAt        *time.Time
+	CreatedAt        time.Time
+}
+
+type StallPlan struct {
+	EventID         string
+	AcceptsRequests bool
+	PayBy           time.Time
+	UpdatedAt       time.Time
+}
+
+type StallType struct {
+	ID         string
+	EventID    string
+	Name       string
+	Category   string
+	FeeKobo    int64
+	Quantity   int32
+	Taken      int32
+	Includes   string
+	SortOrder  int32
+	ArchivedAt *time.Time
+}
+
 type Ticket struct {
 	ID               string
 	Code             string
@@ -765,6 +825,49 @@ type User struct {
 	PendingEmail          *string
 	FollowersCount        int32
 	FollowingCount        int32
+}
+
+type Vendor struct {
+	ID         string
+	OwnerID    string
+	Name       string
+	Bio        string
+	City       string
+	Categories []string
+	LogoUrl    string
+	Photos     []string
+	Instagram  string
+	CreatedAt  time.Time
+	UpdatedAt  time.Time
+}
+
+type VendorItem struct {
+	ID          string
+	VendorID    string
+	Kind        string
+	Name        string
+	Description string
+	PhotoUrl    string
+	PriceKobo   int64
+	AdultOnly   bool
+	SortOrder   int32
+	ArchivedAt  *time.Time
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
+}
+
+type VendorItemVariant struct {
+	ID        string
+	ItemID    string
+	Name      string
+	Stock     *int32
+	SortOrder int32
+}
+
+type VendorShortlist struct {
+	OrganizerID string
+	VendorID    string
+	CreatedAt   time.Time
 }
 
 type Venue struct {

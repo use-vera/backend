@@ -51,6 +51,7 @@ import (
 	"github.com/use-vera/backend/internal/tickets"
 	"github.com/use-vera/backend/internal/together"
 	"github.com/use-vera/backend/internal/uploads"
+	"github.com/use-vera/backend/internal/vendors"
 	"github.com/use-vera/backend/internal/wallet"
 )
 
@@ -105,6 +106,7 @@ type App struct {
 	Tickets  *tickets.Service
 	Wallet   *wallet.Service
 	Featured *featured.Service
+	Vendors  *vendors.Service
 	// Hub serves sockets; Serve starts a real server to open them against.
 	Hub *realtime.Hub
 	// Cloudinary stands in for Cloudinary: uploads land in it.
@@ -161,12 +163,14 @@ func New(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	featuredService := featured.NewService(pool, paystackClient, []string{"vera://checkout/done"})
+	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, ReturnURLs: []string{"vera://checkout/done"}})
 	var togetherService *together.Service
 	ticketsService, err := tickets.NewService(tickets.Options{
 		Pool: pool, Paystack: paystackClient,
 		TicketKey: ticketKey, ReturnURLs: []string{"vera://checkout/done", "https://vera.tickets/checkout/done"},
 		Emails: box, Notifier: notifyService, Transfers: walletService.TransferWebhook,
 		Featured: featuredService.Confirm, FeaturedPrefix: featured.ReferencePrefix,
+		Stalls: vendorsService.Confirm, StallsPrefix: vendors.ReferencePrefix,
 		Together:       func(ctx context.Context, txn paystack.Transaction) error { return togetherService.Confirm(ctx, txn) },
 		TogetherPrefix: together.ReferencePrefix,
 	})
@@ -199,6 +203,7 @@ func New(t *testing.T) *App {
 	doorHandlers := door.NewHandlers(door.NewService(pool, ticketKey), tokens, revocations, limiter)
 	walletHandlers := wallet.NewHandlers(walletService, tokens, revocations, limiter)
 	featuredHandlers := featured.NewHandlers(featuredService, tokens, revocations, limiter)
+	vendorsHandlers := vendors.NewHandlers(vendorsService, tokens, revocations, limiter)
 	hubCtx, stopHub := context.WithCancel(context.Background())
 	t.Cleanup(stopHub)
 	hub := realtime.NewHub(pool)
@@ -222,14 +227,14 @@ func New(t *testing.T) *App {
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
-		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService,
+		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService, Vendors: vendorsService,
 		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService, Together: togetherService, Model: model, Safety: safetyService, Uploads: uploadsService,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
 			// One proxy hop, so a test can say which network a request comes from
 			// with X-Forwarded-For; without the header it's the test client's address.
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8, TrustedProxyHops: 1},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes},
 		}),
 	}
 }

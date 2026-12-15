@@ -592,6 +592,9 @@ paths:
     get:
       summary: The event page
       description: >
+        viewer.friendsGoing is {count, people[] (up to 50)}: people the viewer
+        follows who hold a ticket for the page's date and share where they go
+        (preferences.shareActivity), never across a block.
         Works signed out. A draft exists only for its organizer; everyone
         else, door staff included, gets EVENT_NOT_FOUND. A token that is sent must
         be valid.
@@ -743,7 +746,7 @@ paths:
       parameters:
         - { name: tz, in: query, schema: { type: string, default: Africa/Lagos } }
       responses:
-        "200": { description: "city, forYou[], weekend[{date, items[]}], startHere[], scenes[]" }
+        "200": { description: "city, featured[], nextNight, friendsGoing[] (each card's friends: up to 5 people you follow who are going, as {id, fullName, handle, avatarUrl}, with friendsGoingCount), forYou[], weekend[{date, items[]}], startHere[], scenes[]" }
         "401": { $ref: "#/components/responses/Unauthorized" }
 
   /v2/discover:
@@ -2160,7 +2163,7 @@ paths:
               additionalProperties: false
               required: [purpose, kind]
               properties:
-                purpose: { type: string, enum: [post_media, avatar, event_image], description: "avatar and event_image are images only; use the uploaded file's secure_url as avatarUrl or imageUrl." }
+                purpose: { type: string, enum: [post_media, avatar, event_image, vendor_image], description: "avatar, event_image and vendor_image are images only; use the uploaded file's secure_url as avatarUrl, imageUrl, logoUrl, photos or photoUrl." }
                 kind: { type: string, enum: [image, video] }
       responses:
         "201": { description: "uploadId, url, fields (api_key, timestamp, public_id, allowed_formats, overwrite, signature), expiresAt, maxBytes" }
@@ -2706,6 +2709,278 @@ paths:
         - { name: lng, in: query, schema: { type: number } }
       responses:
         "200": { description: "items: id, name, latitude, longitude, verified, eventsHeld" }
+
+  # ---- Vendors at events (phase 1: vendors, catalogues, stall plans, invitations, requests, stall fees) ----
+  /v2/me/vendor:
+    get:
+      summary: Your vendor profile and catalogue
+      responses:
+        "200": { description: "vendor (id, name, bio, city, categories, logoUrl, photos, instagram), items" }
+        "404": { description: VENDOR_NOT_FOUND (no profile yet) }
+    put:
+      summary: Create or update your vendor profile
+      description: >
+        categories: one to four of food, drinks, fashion, art, beauty, services, other. Pictures must be uploaded to Vera (purpose vendor_image).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [name, categories]
+              properties:
+                name: { type: string, minLength: 2, maxLength: 80 }
+                bio: { type: string, maxLength: 600 }
+                city: { type: string, maxLength: 60 }
+                categories: { type: array, minItems: 1, maxItems: 4, items: { type: string } }
+                logoUrl: { type: string }
+                photos: { type: array, maxItems: 8, items: { type: string } }
+                instagram: { type: string }
+      responses:
+        "200": { description: vendor }
+        "400": { description: VALIDATION_FAILED }
+
+  /v2/me/vendor/items:
+    post:
+      summary: Add an item to your catalogue
+      description: >
+        kind decides how it's handed over: made_to_order (prepared, then ready), ready_stock (stock counted per variant) or service.
+        Prices ₦100–₦1,000,000. Variants (up to 20) are sizes, colours or portions; stock counts only for ready_stock. Up to 100 items.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind, name, priceKobo]
+              properties:
+                kind: { type: string, enum: [made_to_order, ready_stock, service] }
+                name: { type: string, maxLength: 80 }
+                description: { type: string, maxLength: 400 }
+                photoUrl: { type: string }
+                priceKobo: { type: integer, minimum: 10000, maximum: 100000000 }
+                adultOnly: { type: boolean }
+                sortOrder: { type: integer }
+                variants: { type: array, maxItems: 20, items: { type: object, properties: { name: { type: string }, stock: { type: [integer, "null"] } } } }
+      responses:
+        "201": { description: item }
+        "404": { description: VENDOR_NOT_FOUND }
+        "409": { description: TOO_MANY_ITEMS }
+
+  /v2/me/vendor/items/{itemId}:
+    parameters:
+      - { name: itemId, in: path, required: true, schema: { type: string, format: uuid } }
+    patch:
+      summary: Change an item (same body as adding one)
+      responses:
+        "200": { description: item }
+        "404": { description: ITEM_NOT_FOUND }
+    delete:
+      summary: Take an item out of your catalogue
+      responses:
+        "200": { description: "removed" }
+
+  /v2/me/vendor/stalls:
+    get:
+      summary: Your invitations, requests and stalls as a vendor
+      responses:
+        "200": { description: "items (id, status, origin, note, payBy, event, stallType, price)" }
+
+  /v2/vendor-events:
+    get:
+      summary: Events taking requests from vendors
+      responses:
+        "200": { description: "items (id, name, imageUrl, city, startsAt, payBy)" }
+
+  /v2/vendor-events/{eventId}:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: One event taking requests, with the stalls on offer
+      responses:
+        "200": { description: "event, hostName, stalls (id, name, category, feeKobo, veraFeeKobo, vendorPaysKobo, left, includes), and stallId when the caller already has a stall going there" }
+        "404": { description: "No such event, or it isn't taking requests" }
+
+  /v2/events/{eventId}/stall-requests:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Ask for a stall at an event (vendors)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [stallTypeId]
+              properties:
+                stallTypeId: { type: string, format: uuid }
+                pitch: { type: string, maxLength: 600 }
+      responses:
+        "201": { description: stall }
+        "409": { description: "REQUESTS_CLOSED, STALLS_FULL, ALREADY_IN_TOUCH, PAY_BY_PASSED, OWN_EVENT" }
+
+  /v2/vendors:
+    get:
+      summary: The vendor directory
+      parameters:
+        - { name: q, in: query, schema: { type: string } }
+        - { name: category, in: query, schema: { type: string } }
+        - { name: city, in: query, schema: { type: string } }
+        - { name: shortlisted, in: query, schema: { type: boolean } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1, maximum: 20 } }
+      responses:
+        "200": { description: "items (vendor with stallsCount and shortlisted), page, hasMore (24 a page, busiest first)" }
+
+  /v2/vendors/{vendorId}:
+    parameters:
+      - { name: vendorId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: A vendor's profile and catalogue, for organisers
+      responses:
+        "200": { description: "vendor, items" }
+        "404": { description: VENDOR_NOT_FOUND }
+
+  /v2/vendors/{vendorId}/shortlist:
+    parameters:
+      - { name: vendorId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      summary: Add a vendor to your shortlist
+      responses: { "200": { description: shortlisted } }
+    delete:
+      summary: Take a vendor off your shortlist
+      responses: { "200": { description: shortlisted } }
+
+  /v2/events/{eventId}/stall-plan:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: An event's stall plan (its organiser)
+      responses:
+        "200": { description: "planned, acceptsRequests, payBy, eventStartsAt, types (id, name, category, feeKobo, veraFeeKobo, vendorPaysKobo, quantity, taken, left, confirmed, inProgress, includes)" }
+    put:
+      summary: Save an event's stall plan
+      description: >
+        Types with an id change; without one they're added; ones left out are removed. A type's fee can't change, and it can't be removed,
+        once vendors are invited to or holding it. The vendor pays the fee plus Vera's 5% + ₦100 on top; the organiser receives the fee.
+        payBy is after now and before the event starts.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [payBy, types]
+              properties:
+                acceptsRequests: { type: boolean }
+                payBy: { type: string, format: date-time }
+                types:
+                  type: array
+                  minItems: 1
+                  maxItems: 12
+                  items:
+                    type: object
+                    properties:
+                      id: { type: string, format: uuid }
+                      name: { type: string }
+                      category: { type: string, enum: [food, drinks, fashion, art, beauty, services, other] }
+                      feeKobo: { type: integer, description: "0 (free) or 10000–1000000000" }
+                      quantity: { type: integer, minimum: 1, maximum: 500 }
+                      includes: { type: string, maxLength: 300 }
+      responses:
+        "200": { description: the plan }
+        "409": { description: "FEE_LOCKED, STALL_TYPE_IN_USE, EVENT_STARTED, EVENT_CANCELLED" }
+
+  /v2/events/{eventId}/stalls:
+    parameters:
+      - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: Everyone at an event (its organiser)
+      responses:
+        "200": { description: "items (id, status, origin, note, closedReason, payBy, vendor, stallType, price), newest first" }
+    post:
+      summary: Invite a vendor
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [vendorId, stallTypeId]
+              properties:
+                vendorId: { type: string, format: uuid }
+                stallTypeId: { type: string, format: uuid }
+                note: { type: string, maxLength: 600 }
+      responses:
+        "201": { description: stall }
+        "409": { description: "NO_STALL_PLAN, STALLS_FULL, ALREADY_IN_TOUCH, PAY_BY_PASSED, EVENT_NOT_LIVE, OWN_EVENT" }
+
+  /v2/stalls/{stallId}:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+    get:
+      summary: One stall, for its organiser or vendor
+      description: >
+        status: invited, requested, awaiting_payment, confirmed, declined, expired, withdrawn, removed, cancelled.
+        role says who's looking; youCan lists the actions that will work now, so screens only offer those.
+      responses:
+        "200": { description: "stall (status, origin, note, payBy, vendor, event, stallType, price, payment, role, youCan)" }
+        "404": { description: STALL_NOT_FOUND (also for anyone who isn't one of the two sides) }
+
+  /v2/stalls/{stallId}/{action}:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+      - { name: action, in: path, required: true, schema: { type: string, enum: [accept, decline, approve, cancel, withdraw, remove] } }
+    post:
+      summary: Move a stall on
+      description: >
+        Vendor: accept or decline an invitation; withdraw a request, an unpaid acceptance, or a confirmed stall before the event starts
+        (a paid fee comes back less what Paystack kept). Organiser: approve (optionally onto another stallTypeId) or decline a request;
+        cancel an invitation; remove a confirmed stall before the event starts (the vendor gets it all back; the organiser covers
+        Paystack's fee). A free stall is confirmed as soon as both sides agree.
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                reason: { type: string, maxLength: 300 }
+                stallTypeId: { type: string, format: uuid }
+      responses:
+        "200": { description: stall }
+        "409": { description: "WRONG_STAGE, PAY_BY_PASSED, EVENT_STARTED, STALLS_FULL" }
+
+  /v2/stalls/{stallId}/pay:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Pay the stall fee (vendor)
+      description: >
+        Holds a stall of the type for 30 minutes and starts a Paystack payment for the fee plus Vera's fee; asking again while paying
+        returns the same payment. Confirmed by the Paystack webhook or verify.
+      requestBody:
+        content:
+          application/json:
+            schema: { type: object, additionalProperties: false, properties: { returnUrl: { type: string } } }
+      responses:
+        "200": { description: "stall with payment (status, amountKobo, reference, authorizationUrl, holdExpiresAt)" }
+        "409": { description: "WRONG_STAGE, PAY_BY_PASSED, STALLS_FULL" }
+        "503": { description: PAYMENTS_UNAVAILABLE }
+
+  /v2/stalls/{stallId}/verify:
+    parameters:
+      - { name: stallId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      summary: Check the stall fee payment with Paystack
+      responses:
+        "200": { description: stall }
+        "404": { description: PAYMENT_NOT_FOUND }
 
 components:
   securitySchemes:

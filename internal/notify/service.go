@@ -58,6 +58,11 @@ const (
 	KindTogetherPaid      Kind = "together_paid"
 	KindEmergencyAlert    Kind = "emergency_alert"
 	KindEmergencyUpdate   Kind = "emergency_update"
+	// Vendors at events: an invitation to a vendor, a request to an
+	// organiser, and every later step for either side.
+	KindStallInvite  Kind = "stall_invite"
+	KindStallRequest Kind = "stall_request"
+	KindStallUpdate  Kind = "stall_update"
 )
 
 var topics = map[Kind]Topic{
@@ -82,6 +87,10 @@ var topics = map[Kind]Topic{
 	// Safety always pushes.
 	KindEmergencyAlert:  TopicNone,
 	KindEmergencyUpdate: TopicNone,
+	// Business between organisers and vendors: always tell them.
+	KindStallInvite:  TopicNone,
+	KindStallRequest: TopicNone,
+	KindStallUpdate:  TopicNone,
 }
 
 // pushOnly kinds light up the phone but stay out of the inbox: messages are

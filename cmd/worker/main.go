@@ -27,6 +27,7 @@ import (
 	"github.com/use-vera/backend/internal/tickets"
 	"github.com/use-vera/backend/internal/together"
 	"github.com/use-vera/backend/internal/uploads"
+	"github.com/use-vera/backend/internal/vendors"
 	"github.com/use-vera/backend/internal/wallet"
 )
 
@@ -81,6 +82,7 @@ func run() error {
 		return err
 	}
 	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
+	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs})
 	walletService, err := wallet.NewService(wallet.Options{
 		Pool: pool, Paystack: paystackClient, Emails: queue,
 		PayoutFeeMultiple: int64(cfg.PayoutFeeMultiple), SettleAfter: cfg.SettleAfter, PayoutHold: cfg.PayoutHold,
@@ -123,6 +125,11 @@ func run() error {
 		every("send_withdrawals", time.Minute, walletService.SendWithdrawals, "handled withdrawals"),
 		every("expire_featured", time.Minute, featuredService.ExpireHolds, "released unpaid featured days"),
 		every("featured_refunds", 5*time.Minute, featuredService.SendRefunds, "refunded late featured payments"),
+		every("expire_stall_holds", time.Minute, vendorsService.ExpireHolds, "released unpaid stall holds"),
+		every("expire_stalls", 5*time.Minute, vendorsService.ExpireStalls, "closed stall invitations past their pay-by date"),
+		every("close_called_off_stalls", 5*time.Minute, vendorsService.CloseCalledOffEvents, "closed stalls at called-off events"),
+		every("stall_refunds", 5*time.Minute, vendorsService.SendRefunds, "refunded stall fees"),
+		every("settle_stall_fees", 5*time.Minute, vendorsService.SettleFees(cfg.SettleAfter), "made stall fees available"),
 		jobs.Periodic{
 			// Seats held by checkouts that ran out of time go back on sale.
 			Name: "expire_holds", Every: time.Minute,

@@ -31,6 +31,8 @@ const (
 	// res.cloudinary.com address directly, as avatarUrl or imageUrl.
 	PurposeAvatar     Purpose = "avatar"
 	PurposeEventImage Purpose = "event_image"
+	// A vendor's logo, shop photos and item photos.
+	PurposeVendorImage Purpose = "vendor_image"
 )
 
 var pictureFormats = map[string][]string{"image": {"jpg", "jpeg", "png", "webp", "heic"}}
@@ -52,8 +54,9 @@ var purposes = map[Purpose]rules{
 		},
 		maxBytes: map[string]int64{"image": 15 << 20, "video": 100 << 20},
 	},
-	PurposeAvatar:     {folder: "vera/avatars", formats: pictureFormats, maxBytes: map[string]int64{"image": 10 << 20}},
-	PurposeEventImage: {folder: "vera/events", formats: pictureFormats, maxBytes: map[string]int64{"image": 15 << 20}},
+	PurposeAvatar:      {folder: "vera/avatars", formats: pictureFormats, maxBytes: map[string]int64{"image": 10 << 20}},
+	PurposeEventImage:  {folder: "vera/events", formats: pictureFormats, maxBytes: map[string]int64{"image": 15 << 20}},
+	PurposeVendorImage: {folder: "vera/vendors", formats: pictureFormats, maxBytes: map[string]int64{"image": 10 << 20}},
 }
 
 // signatureLife is how long a permission can be used to send the file.
