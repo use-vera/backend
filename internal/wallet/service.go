@@ -197,6 +197,7 @@ type ActivityPage struct {
 
 var labels = map[string]string{
 	"sale":                "Ticket sale",
+	"stall_fee":           "Stall fee from a vendor",
 	"settlement":          "Ready to withdraw",
 	"refund":              "Refunded to a buyer",
 	"cancellation_cost":   "Paystack's fee on a refunded payment",

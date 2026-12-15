@@ -11,6 +11,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
+	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/vendors/vendorsdb"
 )
@@ -431,9 +432,20 @@ func (s *Service) Invite(ctx context.Context, organizer auth.Principal, eventID 
 	}
 	if _, err := s.notifier.Send(ctx, tx, notify.Notification{
 		UserID: vendor.OwnerID, ActorID: organizer.UserID, Kind: notify.KindStallInvite, EventID: eventID,
-		Title: "You're invited to sell at " + event.Name, Body: stallType.Name + ". Accept and pay by " + plan.PayBy.Format("2 Jan") + ".",
+		Title: "You're invited to sell at " + event.Name, Body: stallType.Name + ". Accept and pay by " + lagosDay(plan.PayBy) + ".",
 		Data: map[string]string{"stallId": id, "eventId": eventID},
 	}); err != nil {
+		return Stall{}, err
+	}
+	email, err := s.ownerEmail(ctx, vendor.OwnerID)
+	if err != nil {
+		return Stall{}, err
+	}
+	cost := "It's a free stall."
+	if stallType.FeeKobo > 0 {
+		cost = "It costs " + mail.Naira(stallType.FeeKobo+VeraFee(stallType.FeeKobo)) + ", including Vera's fee."
+	}
+	if err := s.emails.EnqueueEmail(ctx, tx, mail.StallInvitation(email, event.Name, stallType.Name, cost, note, lagosDay(plan.PayBy))); err != nil {
 		return Stall{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
@@ -601,7 +613,7 @@ func (s *Service) Act(ctx context.Context, caller auth.Principal, stallID, actio
 			}
 			update(row.OrganizerID, row.VendorName+" accepted your invitation", body)
 		} else {
-			body := fmt.Sprintf("Pay %s by %s to confirm it.", naira(row.FeeKobo+VeraFee(row.FeeKobo)), row.PayBy.Format("2 Jan"))
+			body := fmt.Sprintf("Pay %s by %s to confirm it.", naira(row.FeeKobo+VeraFee(row.FeeKobo)), lagosDay(row.PayBy))
 			if to == "confirmed" {
 				body = "Your stall is confirmed."
 			}
@@ -612,12 +624,12 @@ func (s *Service) Act(ctx context.Context, caller auth.Principal, stallID, actio
 			if err := move("declined", "invited"); err != nil {
 				return Stall{}, err
 			}
-			update(row.OrganizerID, row.VendorName+" declined your invitation", reason)
+			update(row.OrganizerID, row.VendorName+" declined your invitation", orElse(reason, "The "+row.StallTypeName+" stall at "+row.EventName+" is still open."))
 		} else {
 			if err := move("declined", "requested"); err != nil {
 				return Stall{}, err
 			}
-			update(row.VendorOwnerID, row.EventName+" declined your request", reason)
+			update(row.VendorOwnerID, row.EventName+" declined your request", orElse(reason, "They didn't give a reason."))
 		}
 	case "cancel":
 		if err := s.dropHold(ctx, queries, stallID); err != nil {
@@ -626,7 +638,7 @@ func (s *Service) Act(ctx context.Context, caller auth.Principal, stallID, actio
 		if err := move("cancelled", "invited", "awaiting_payment"); err != nil {
 			return Stall{}, err
 		}
-		update(row.VendorOwnerID, row.EventName+" withdrew its invitation", reason)
+		update(row.VendorOwnerID, row.EventName+" withdrew its invitation", orElse(reason, "They didn't give a reason."))
 	case "withdraw":
 		if row.Status == "confirmed" {
 			if err := s.refundConfirmed(ctx, queries, row, "vendor"); err != nil {
@@ -638,7 +650,7 @@ func (s *Service) Act(ctx context.Context, caller auth.Principal, stallID, actio
 		if err := move("withdrawn", "requested", "awaiting_payment", "confirmed"); err != nil {
 			return Stall{}, err
 		}
-		update(row.OrganizerID, row.VendorName+" withdrew from "+row.EventName, reason)
+		update(row.OrganizerID, row.VendorName+" withdrew from "+row.EventName, orElse(reason, "Their "+row.StallTypeName+" stall is free again."))
 	case "remove":
 		if err := s.refundConfirmed(ctx, queries, row, "organizer"); err != nil {
 			return Stall{}, err
@@ -660,6 +672,15 @@ func (s *Service) Act(ctx context.Context, caller auth.Principal, stallID, actio
 		return Stall{}, err
 	}
 	return s.Get(ctx, caller, stallID)
+}
+
+// orElse is the reason someone gave, or what to say when they gave none: a
+// notification always needs a body.
+func orElse(reason, otherwise string) string {
+	if reason == "" {
+		return otherwise
+	}
+	return reason
 }
 
 // takeOne takes a stall of a type, or says they've all gone.
@@ -852,6 +873,12 @@ func (s *Service) OpenEventPage(ctx context.Context, caller auth.Principal, even
 		return out, err
 	}
 	return out, nil
+}
+
+// lagosDay is a pay-by date as people in Lagos read it. Lagos is UTC+1 all
+// year, so no timezone data is needed.
+func lagosDay(at time.Time) string {
+	return at.In(time.FixedZone("Africa/Lagos", 60*60)).Format("2 Jan")
 }
 
 func naira(kobo int64) string {

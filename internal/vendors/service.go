@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
+	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/vendors/vendorsdb"
@@ -67,11 +68,17 @@ type Notifier interface {
 	Send(ctx context.Context, tx pgx.Tx, notifications ...notify.Notification) (int, error)
 }
 
+// EmailQueue queues an email in a transaction.
+type EmailQueue interface {
+	EnqueueEmail(ctx context.Context, tx pgx.Tx, message mail.Message) error
+}
+
 type Service struct {
 	pool       *pgxpool.Pool
 	queries    *vendorsdb.Queries
 	paystack   *paystack.Client
 	notifier   Notifier
+	emails     EmailQueue
 	returnURLs []string
 	now        func() time.Time
 }
@@ -80,11 +87,12 @@ type Options struct {
 	Pool       *pgxpool.Pool
 	Paystack   *paystack.Client
 	Notifier   Notifier
+	Emails     EmailQueue
 	ReturnURLs []string
 }
 
 func NewService(o Options) *Service {
-	return &Service{pool: o.Pool, queries: vendorsdb.New(o.Pool), paystack: o.Paystack, notifier: o.Notifier, returnURLs: o.ReturnURLs, now: time.Now}
+	return &Service{pool: o.Pool, queries: vendorsdb.New(o.Pool), paystack: o.Paystack, notifier: o.Notifier, emails: o.Emails, returnURLs: o.ReturnURLs, now: time.Now}
 }
 
 func invalid(field, message string) error {

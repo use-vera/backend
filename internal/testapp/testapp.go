@@ -163,7 +163,7 @@ func New(t *testing.T) *App {
 		t.Fatal(err)
 	}
 	featuredService := featured.NewService(pool, paystackClient, []string{"vera://checkout/done"})
-	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, ReturnURLs: []string{"vera://checkout/done"}})
+	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, Emails: box, ReturnURLs: []string{"vera://checkout/done"}})
 	var togetherService *together.Service
 	ticketsService, err := tickets.NewService(tickets.Options{
 		Pool: pool, Paystack: paystackClient,

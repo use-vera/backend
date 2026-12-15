@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -383,5 +384,93 @@ func TestRemovedStallsCalledOffEventsAndSettling(t *testing.T) {
 	}
 	if available := a.Call("GET", "/me/wallet", host.Access, nil).Expect(t, 200, "").Data["availableKobo"].(float64); available != 1000000 {
 		t.Fatalf("available after settling: %v", available)
+	}
+}
+
+// A reason is optional wherever one is asked for.
+func TestClosingAStallWithoutAReason(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	ada := a.SignUp("Ada")
+	eventID := publish(t, a, host)
+	vendorID := becomeVendor(t, a, ada, "Ada's Kitchen")
+	saved := plan(t, a, host, eventID, true, map[string]any{"name": "Food stall", "category": "food", "feeKobo": 1000000, "quantity": 3})
+	typeID := saved["types"].([]any)[0].(map[string]any)["id"]
+	invite := func() string {
+		return "/stalls/" + stall(a.Call("POST", "/events/"+eventID+"/stalls", host.Access, map[string]any{"vendorId": vendorID, "stallTypeId": typeID}).Expect(t, 201, ""))["id"].(string)
+	}
+	request := func() string {
+		return "/stalls/" + stall(a.Call("POST", "/events/"+eventID+"/stall-requests", ada.Access, map[string]any{"stallTypeId": typeID}).Expect(t, 201, ""))["id"].(string)
+	}
+	a.Call("POST", invite()+"/decline", ada.Access, nil).Expect(t, 200, "")
+	a.Call("POST", invite()+"/cancel", host.Access, nil).Expect(t, 200, "")
+	a.Call("POST", request()+"/decline", host.Access, nil).Expect(t, 200, "")
+	a.Call("POST", request()+"/withdraw", ada.Access, nil).Expect(t, 200, "")
+}
+
+func TestStallRemindersAndClosingNotices(t *testing.T) {
+	a := testapp.New(t)
+	ctx := context.Background()
+	host := a.SignUp("Host")
+	ada := a.SignUp("Ada")
+	eventID := publish(t, a, host)
+	vendorID := becomeVendor(t, a, ada, "Ada's Kitchen")
+	saved := plan(t, a, host, eventID, false, map[string]any{"name": "Food stall", "category": "food", "feeKobo": 1000000, "quantity": 3})
+	typeID := saved["types"].([]any)[0].(map[string]any)["id"]
+	id := stall(a.Call("POST", "/events/"+eventID+"/stalls", host.Access, map[string]any{"vendorId": vendorID, "stallTypeId": typeID}).Expect(t, 201, ""))["id"].(string)
+
+	told := func(who testapp.SignedIn) []string {
+		out := []string{}
+		for _, n := range a.Call("GET", "/me/notifications", who.Access, nil).Expect(t, 200, "").Data["items"].([]any) {
+			out = append(out, n.(map[string]any)["title"].(string))
+		}
+		return out
+	}
+	// The job covers the whole test database, so this vendor's inbox says
+	// what went to them.
+	remind := func() {
+		t.Helper()
+		if _, err := a.Vendors.SendPayByReminders(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	move := func(payBy, created string) {
+		t.Helper()
+		if _, err := a.Pool.Exec(ctx, "UPDATE stalls SET pay_by = now() + $2::text::interval, created_at = now() - $3::text::interval WHERE id = $1", id, payBy, created); err != nil {
+			t.Fatal(err)
+		}
+	}
+	remind() // seven days to go
+	if got := told(ada); len(got) != 1 {
+		t.Fatalf("too early to remind: %v", got)
+	}
+	move("2 days", "1 hour") // invited after the three-day mark
+	remind()
+	if got := told(ada); len(got) != 1 {
+		t.Fatalf("a late invitation isn't a reminder yet: %v", got)
+	}
+	move("2 days", "5 days")
+	remind()
+	remind()
+	if got := told(ada); len(got) != 2 {
+		t.Fatalf("one reminder at three days: %v", got)
+	}
+	a.Call("POST", "/stalls/"+id+"/accept", ada.Access, nil).Expect(t, 200, "")
+	move("12 hours", "5 days")
+	remind()
+	remind()
+	if got := told(ada); len(got) != 3 || !strings.HasPrefix(got[0], "Pay for your stall by") {
+		t.Fatalf("a second, to pay, the day before: %v", got)
+	}
+
+	move("-1 minute", "5 days")
+	if _, err := a.Vendors.ExpireStalls(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := told(ada); len(got) != 4 || got[0] != "Your stall at Stall Night closed" {
+		t.Fatalf("the vendor hears it closed: %v", got)
+	}
+	if got := told(host); got[0] != "Ada's Kitchen didn't pay in time" {
+		t.Fatalf("so does the organiser: %v", got)
 	}
 }

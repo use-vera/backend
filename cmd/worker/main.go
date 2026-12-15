@@ -82,7 +82,7 @@ func run() error {
 		return err
 	}
 	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
-	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs})
+	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, Emails: queue, ReturnURLs: cfg.CheckoutReturnURLs})
 	walletService, err := wallet.NewService(wallet.Options{
 		Pool: pool, Paystack: paystackClient, Emails: queue,
 		PayoutFeeMultiple: int64(cfg.PayoutFeeMultiple), SettleAfter: cfg.SettleAfter, PayoutHold: cfg.PayoutHold,
@@ -127,6 +127,7 @@ func run() error {
 		every("featured_refunds", 5*time.Minute, featuredService.SendRefunds, "refunded late featured payments"),
 		every("expire_stall_holds", time.Minute, vendorsService.ExpireHolds, "released unpaid stall holds"),
 		every("expire_stalls", 5*time.Minute, vendorsService.ExpireStalls, "closed stall invitations past their pay-by date"),
+		every("stall_reminders", 5*time.Minute, vendorsService.SendPayByReminders, "reminded vendors to accept or pay"),
 		every("close_called_off_stalls", 5*time.Minute, vendorsService.CloseCalledOffEvents, "closed stalls at called-off events"),
 		every("stall_refunds", 5*time.Minute, vendorsService.SendRefunds, "refunded stall fees"),
 		every("settle_stall_fees", 5*time.Minute, vendorsService.SettleFees(cfg.SettleAfter), "made stall fees available"),

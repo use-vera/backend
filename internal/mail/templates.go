@@ -201,3 +201,21 @@ func PurchaseRefunded(to, eventName, when, amount string, tickets int) Message {
 		layoutData{Heading: "you've been refunded.", Body: body, Footnote: "You're getting this because you bought tickets for " + eventName + " on Vera."},
 		body)
 }
+
+// StallInvitation tells a vendor an organiser wants them at an event.
+func StallInvitation(to, eventName, stallName, cost, note, payBy string) Message {
+	body := fmt.Sprintf("The organiser of %s would like you to take a %s stall. %s Open Vera to accept or decline by %s.", eventName, stallName, cost, payBy)
+	if note != "" {
+		body += "\n\nTheir note: " + note
+	}
+	return render(to, "You're invited to sell at "+eventName,
+		layoutData{Heading: "you're invited to sell.", Body: body, Footnote: "You're getting this because you have a shop on Vera."},
+		body)
+}
+
+// StallReminder tells a vendor the date to accept or pay by is close.
+func StallReminder(to, title, message string) Message {
+	return render(to, title,
+		layoutData{Heading: "your stall is waiting.", Body: title + ". " + message, Footnote: "You're getting this because you have a shop on Vera."},
+		title+". "+message)
+}

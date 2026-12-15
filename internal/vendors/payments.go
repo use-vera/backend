@@ -12,6 +12,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
+	"github.com/use-vera/backend/internal/mail"
 	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/vendors/vendorsdb"
@@ -295,10 +296,75 @@ func (s *Service) ExpireHolds(ctx context.Context) (int, error) {
 }
 
 // ExpireStalls closes invitations, requests and acceptances nobody acted
-// on by the pay-by date.
+// on by the pay-by date, and tells both sides.
 func (s *Service) ExpireStalls(ctx context.Context) (int, error) {
-	expired, err := s.queries.ExpireStalls(ctx)
-	return len(expired), err
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	expired, err := s.queries.WithTx(tx).ExpireStalls(ctx)
+	if err != nil || len(expired) == 0 {
+		return 0, err
+	}
+	notices := make([]notify.Notification, 0, 2*len(expired))
+	for _, row := range expired {
+		vendorBody, hostTitle := "The date to accept passed, so the invitation closed.", row.VendorName+" didn't answer in time"
+		switch {
+		case row.RespondedAt != nil:
+			vendorBody, hostTitle = "The stall fee wasn't paid in time, so the stall went back.", row.VendorName+" didn't pay in time"
+		case row.Origin == "request":
+			vendorBody, hostTitle = "The organiser didn't answer your request in time.", "A request from "+row.VendorName+" closed"
+		}
+		data := map[string]string{"stallId": row.ID, "eventId": row.EventID}
+		notices = append(notices,
+			notify.Notification{UserID: row.VendorOwnerID, Kind: notify.KindStallUpdate, EventID: row.EventID,
+				Title: "Your stall at " + row.EventName + " closed", Body: vendorBody, Data: data, DedupeKey: "stall-expired:" + row.ID},
+			notify.Notification{UserID: row.OrganizerID, Kind: notify.KindStallUpdate, EventID: row.EventID,
+				Title: hostTitle, Body: "Their " + row.StallTypeName + " stall at " + row.EventName + " is free again.", Data: data, DedupeKey: "stall-expired:" + row.ID})
+	}
+	if _, err := s.notifier.Send(ctx, tx, notices...); err != nil {
+		return 0, err
+	}
+	return len(expired), tx.Commit(ctx)
+}
+
+// SendPayByReminders tells vendors with an invitation to answer or a stall
+// to pay for that the date is close: three days before, and again the day
+// before. Each goes once, in the app and by email.
+func (s *Service) SendPayByReminders(ctx context.Context) (int, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	due, err := s.queries.WithTx(tx).StallRemindersDue(ctx)
+	if err != nil || len(due) == 0 {
+		return 0, err
+	}
+	sent := 0
+	for _, row := range due {
+		day := lagosDay(row.PayBy)
+		title, body := "Answer "+row.EventName+" by "+day, "Your invitation to a "+row.StallTypeName+" stall closes after that."
+		if row.Status == "awaiting_payment" {
+			title, body = "Pay for your stall by "+day, naira(row.FeeKobo+VeraFee(row.FeeKobo))+" keeps your "+row.StallTypeName+" stall at "+row.EventName+"."
+		}
+		stored, err := s.notifier.Send(ctx, tx, notify.Notification{
+			UserID: row.VendorOwnerID, Kind: notify.KindStallUpdate, EventID: row.EventID, Title: title, Body: body,
+			Data: map[string]string{"stallId": row.ID, "eventId": row.EventID}, DedupeKey: row.ReminderKey,
+		})
+		if err != nil {
+			return 0, err
+		}
+		if stored == 0 {
+			continue // the vendor's account has gone
+		}
+		if err := s.emails.EnqueueEmail(ctx, tx, mail.StallReminder(row.VendorEmail, title, body)); err != nil {
+			return 0, err
+		}
+		sent++
+	}
+	return sent, tx.Commit(ctx)
 }
 
 // SendRefunds sends stall fees back through Paystack.

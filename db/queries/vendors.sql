@@ -211,13 +211,40 @@ LIMIT 200;
 -- name: ExpireStalls :many
 -- Invitations, requests and unpaid acceptances past their pay-by date close,
 -- unless the vendor is on Paystack right now.
-UPDATE stalls SET status = 'expired', closed_at = now()
-WHERE id IN (
-    SELECT s.id FROM stalls s
-    WHERE s.status IN ('invited', 'requested', 'awaiting_payment') AND s.pay_by < now()
-      AND NOT EXISTS (SELECT 1 FROM stall_payments p WHERE p.stall_id = s.id AND p.status = 'pending' AND p.expires_at > now())
-    LIMIT 500 FOR UPDATE SKIP LOCKED)
-RETURNING id, event_id, vendor_id;
+WITH closed AS (
+    UPDATE stalls SET status = 'expired', closed_at = now()
+    WHERE id IN (
+        SELECT s.id FROM stalls s
+        WHERE s.status IN ('invited', 'requested', 'awaiting_payment') AND s.pay_by < now()
+          AND NOT EXISTS (SELECT 1 FROM stall_payments p WHERE p.stall_id = s.id AND p.status = 'pending' AND p.expires_at > now())
+        LIMIT 500 FOR UPDATE SKIP LOCKED)
+    RETURNING id, event_id, vendor_id, stall_type_id, origin, responded_at
+)
+SELECT c.id, c.event_id, c.origin, c.responded_at, v.name AS vendor_name, v.owner_id AS vendor_owner_id,
+    e.name AS event_name, e.organizer_id, t.name AS stall_type_name
+FROM closed c JOIN vendors v ON v.id = c.vendor_id JOIN events e ON e.id = c.event_id JOIN stall_types t ON t.id = c.stall_type_id;
+
+-- name: StallRemindersDue :many
+-- Vendors who still have to accept or pay, three days and one day before
+-- the pay-by date. A reminder whose moment came before the stall was even
+-- opened (a late invitation) is skipped, and so is one already sent.
+SELECT s.id, s.event_id, s.status, s.pay_by, v.owner_id AS vendor_owner_id, u.email AS vendor_email,
+    e.name AS event_name, t.name AS stall_type_name, t.fee_kobo, r.key::text AS reminder_key
+FROM stalls s
+JOIN vendors v ON v.id = s.vendor_id
+JOIN users u ON u.id = v.owner_id AND u.deleted_at IS NULL
+JOIN events e ON e.id = s.event_id AND e.status = 'published'
+JOIN stall_types t ON t.id = s.stall_type_id
+CROSS JOIN LATERAL (
+    SELECT 'stall-reminder:' || s.id || ':' || min(d) AS key
+    FROM unnest('{1,3}'::integer[]) AS d
+    WHERE s.pay_by - make_interval(days => d) <= now() AND s.created_at < s.pay_by - make_interval(days => d)) r
+WHERE s.status IN ('invited', 'awaiting_payment') AND s.pay_by > now() AND s.pay_by < now() + interval '3 days' AND r.key IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM stall_payments p WHERE p.stall_id = s.id AND p.status = 'pending' AND p.expires_at > now())
+  AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id = v.owner_id AND n.dedupe_key = r.key)
+ORDER BY s.pay_by
+LIMIT 200
+FOR UPDATE OF s SKIP LOCKED;
 
 -- name: StallsOfCalledOffEvents :many
 -- Open stalls at events that have been called off.

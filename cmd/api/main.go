@@ -103,7 +103,7 @@ func run() error {
 		return err
 	}
 	featuredService := featured.NewService(pool, paystackClient, cfg.CheckoutReturnURLs)
-	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, ReturnURLs: cfg.CheckoutReturnURLs})
+	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: paystackClient, Notifier: notifyService, Emails: queue, ReturnURLs: cfg.CheckoutReturnURLs})
 	// Built once tickets exists (it sends Together's tickets); the payment
 	// webhook reaches it through the closure below.
 	var togetherService *together.Service
