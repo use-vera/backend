@@ -1,0 +1,79 @@
+# Vera on one server: the API, the worker, Redis and the web behind Caddy,
+# which gets and renews HTTPS certificates for free. Postgres stays on
+# Supabase. See DEPLOY.md.
+#
+# Run from this folder on the server:
+#   docker compose run --rm migrate     # before the first start and each release
+#   docker compose up -d --build
+
+name: vera
+
+services:
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in deploy/.env}
+      WEB_DOMAIN: ${WEB_DOMAIN:?set WEB_DOMAIN in deploy/.env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - api
+      - web
+
+  # Rate limits and socket tickets only: nothing here needs to survive a
+  # restart, so it keeps no files and drops old keys if memory runs short.
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "128mb", "--maxmemory-policy", "allkeys-lru"]
+
+  api:
+    build: ..
+    image: vera-backend
+    restart: unless-stopped
+    command: ["/api"]
+    env_file: ./backend.env
+    environment:
+      REDIS_URL: redis://redis:6379
+      TRUSTED_PROXY_HOPS: "1"
+    depends_on:
+      - redis
+
+  worker:
+    image: vera-backend
+    restart: unless-stopped
+    command: ["/worker"]
+    env_file: ./backend.env
+    environment:
+      REDIS_URL: redis://redis:6379
+    depends_on:
+      - api
+      - redis
+
+  migrate:
+    image: vera-backend
+    build: ..
+    command: ["/migrate"]
+    env_file: ./backend.env
+    profiles: ["tools"]
+
+  web:
+    build: ${WEB_SOURCE:-../../web}
+    restart: unless-stopped
+    environment:
+      # Server to server, inside the machine: no trip out to the internet.
+      BACKEND_API_URL: http://api:8080/v2
+      CHECKOUT_RETURN_URL: https://${WEB_DOMAIN}/checkout/done
+    depends_on:
+      - api
+
+volumes:
+  caddy_data:
+  caddy_config:

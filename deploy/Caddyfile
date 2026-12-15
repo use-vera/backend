@@ -1,0 +1,12 @@
+# HTTPS for both addresses, certificates from Let's Encrypt (free, renewed
+# automatically). WebSockets pass straight through.
+
+{$API_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy api:8080
+}
+
+{$WEB_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy web:3000
+}

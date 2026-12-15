@@ -74,6 +74,9 @@ func TestDeployedEnvironmentsRequireEncryptedConnections(t *testing.T) {
 	validEnv(t)
 	t.Setenv("APP_ENV", "production")
 	t.Setenv("CORS_ORIGINS", "https://vera.app")
+	// Hosts across a network: both must be encrypted.
+	t.Setenv("DATABASE_URL", "postgres://vera:vera@db.example.com:5432/vera")
+	t.Setenv("REDIS_URL", "redis://cache.example.com:6379")
 
 	_, err := Load()
 	if err == nil || !strings.Contains(err.Error(), "sslmode") || !strings.Contains(err.Error(), "rediss://") {
@@ -110,6 +113,24 @@ func TestDeployedEnvironmentsRequireEncryptedConnections(t *testing.T) {
 	t.Setenv("CLOUDINARY_API_SECRET", "example-secret")
 	if _, err := Load(); err != nil {
 		t.Fatalf("Load with TLS: %v", err)
+	}
+
+	// On the same machine (a Docker service name or loopback) plain is fine:
+	// that traffic never leaves the host.
+	for _, local := range [][2]string{
+		{"postgres://vera:vera@postgres:5432/vera", "redis://redis:6379"},
+		{"postgres://vera:vera@127.0.0.1:5432/vera", "redis://localhost:6379"},
+	} {
+		t.Setenv("DATABASE_URL", local[0])
+		t.Setenv("REDIS_URL", local[1])
+		if _, err := Load(); err != nil {
+			t.Fatalf("Load with %v on this machine: %v", local, err)
+		}
+	}
+	// A private address on another machine is still a network: no exception.
+	t.Setenv("REDIS_URL", "redis://10.0.0.5:6379")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "rediss://") {
+		t.Fatalf("a Redis on another machine must use TLS, got %v", err)
 	}
 }
 

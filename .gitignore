@@ -12,3 +12,7 @@
 .DS_Store
 .idea/
 .vscode/
+
+# Settings on the deploy server
+deploy/.env
+deploy/backend.env

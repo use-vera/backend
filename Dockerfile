@@ -14,4 +14,6 @@ FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/api /out/worker /out/migrate /
 USER nonroot:nonroot
 EXPOSE 8080
-ENTRYPOINT ["/api"]
+# A command, not an entrypoint, so the platform can run /worker or /migrate
+# from the same image instead.
+CMD ["/api"]

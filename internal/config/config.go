@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"strconv"
@@ -181,8 +182,8 @@ func Load() (*Config, error) {
 
 	if cfg.RedisURL == "" {
 		fail("REDIS_URL is required")
-	} else if cfg.Env.Deployed() && !strings.HasPrefix(cfg.RedisURL, "rediss://") {
-		fail("REDIS_URL must use TLS (rediss://) in %s", cfg.Env)
+	} else if cfg.Env.Deployed() && !strings.HasPrefix(cfg.RedisURL, "rediss://") && !onThisMachine(cfg.RedisURL) {
+		fail("REDIS_URL must use TLS (rediss://) in %s, unless Redis runs on this machine", cfg.Env)
 	}
 
 	cfg.AccessTokenKey = signingKeyVar("ACCESS_TOKEN_PRIVATE_KEY", fail)
@@ -315,7 +316,7 @@ func checkDatabaseURL(raw string, env Environment) error {
 	if err != nil || (parsed.Scheme != "postgres" && parsed.Scheme != "postgresql") {
 		return errors.New("must be a postgres:// URL")
 	}
-	if !env.Deployed() {
+	if !env.Deployed() || onThisMachine(raw) {
 		return nil
 	}
 	switch mode := parsed.Query().Get("sslmode"); mode {
@@ -324,6 +325,25 @@ func checkDatabaseURL(raw string, env Environment) error {
 	default:
 		return fmt.Errorf("sslmode must be require, verify-ca or verify-full in %s (got %q)", env, mode)
 	}
+}
+
+// onThisMachine is a database or cache reached without leaving the host:
+// localhost, a loopback address, or a container on the same Docker network
+// (a bare service name such as "redis"). Traffic to anything else crosses a
+// network someone else runs, so it must be encrypted.
+func onThisMachine(raw string) bool {
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	host := parsed.Hostname()
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return host != "" && !strings.Contains(host, ".")
 }
 
 func getDefault(name, fallback string) string {
