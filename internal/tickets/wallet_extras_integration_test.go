@@ -3,6 +3,7 @@
 package tickets_test
 
 import (
+	"context"
 	"testing"
 
 	"github.com/use-vera/backend/internal/testapp"
@@ -64,5 +65,15 @@ func TestWalletTicketExtras(t *testing.T) {
 	single := a.Call("GET", "/tickets/"+first, fan.Access, nil).Expect(t, 200, "")
 	if tk := single.Data["tickets"].([]any)[0].(map[string]any); tk["resale"] == nil || tk["canUpgrade"] != true {
 		t.Fatalf("one ticket: %v", tk)
+	}
+
+	// Once the date is over, there's nothing left to upgrade to.
+	if _, err := a.Pool.Exec(context.Background(),
+		"UPDATE event_occurrences SET starts_at = now() - interval '6 hours', ends_at = now() - interval '1 hour' WHERE id = $1", e.dateID); err != nil {
+		t.Fatal(err)
+	}
+	over := a.Call("GET", "/tickets/"+first, fan.Access, nil).Expect(t, 200, "")
+	if tk := over.Data["tickets"].([]any)[0].(map[string]any); tk["canUpgrade"] != false {
+		t.Fatalf("a ticket for a date that's over: %v", tk)
 	}
 }

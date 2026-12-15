@@ -49,7 +49,15 @@ SELECT
     m.created_at, m.edited_at, m.deleted_at,
     s.full_name AS sender_full_name, s.handle AS sender_handle, s.avatar_url AS sender_avatar_url,
     COALESCE(left(r.body, 140), '')::text AS reply_body, r.deleted_at AS reply_deleted_at, rs.full_name AS reply_sender_name,
-    e.name AS event_name, e.image_url AS event_image_url, e.starts_at AS event_starts_at,
+    e.name AS event_name, e.image_url AS event_image_url,
+    -- The shared event's next date (its latest, once all have passed), so
+    -- the card can say upcoming, live or ended.
+    (SELECT jsonb_build_object('startsAt', d.starts_at, 'endsAt', d.ends_at) FROM event_occurrences d
+     WHERE d.event_id = e.id
+     ORDER BY (d.status = 'scheduled' AND d.ends_at > now()) DESC,
+              CASE WHEN d.status = 'scheduled' AND d.ends_at > now() THEN d.starts_at END, d.starts_at DESC
+     LIMIT 1) AS event_date,
+    e.status AS event_status,
     m.mentions_everyone,
     COALESCE((SELECT jsonb_agg(jsonb_build_object('id', mu.id, 'fullName', mu.full_name, 'handle', mu.handle))
               FROM users mu WHERE mu.id = ANY (m.mentions) AND mu.deleted_at IS NULL), '[]')::jsonb AS mentioned

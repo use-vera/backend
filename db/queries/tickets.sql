@@ -88,7 +88,8 @@ SELECT k.id, k.code, k.status, k.attendee_name, k.used_at, k.unit_total_kobo, k.
                        FROM order_add_ons a JOIN add_ons ad ON ad.id = a.add_on_id JOIN add_on_variants v2 ON v2.id = a.variant_id
                        WHERE a.order_id = k.order_id), '[]'::jsonb)
                   ELSE '[]'::jsonb END,
-        'canUpgrade', k.status = 'valid' AND d.status = 'scheduled' AND EXISTS (
+        -- Upgrades are for a date still to come (or under way) of a live event.
+        'canUpgrade', k.status = 'valid' AND d.status = 'scheduled' AND d.ends_at > now() AND e.status = 'published' AND EXISTS (
             SELECT 1 FROM ticket_tiers up
             LEFT JOIN tier_sales ts ON ts.tier_id = up.id AND ts.occurrence_id = k.date_id
             WHERE up.event_id = k.event_id AND up.id <> k.tier_id AND NOT up.presale
@@ -139,7 +140,8 @@ SELECT k.id, k.code, k.status, k.attendee_name, k.used_at, k.unit_total_kobo, k.
                        FROM order_add_ons a JOIN add_ons ad ON ad.id = a.add_on_id JOIN add_on_variants v2 ON v2.id = a.variant_id
                        WHERE a.order_id = k.order_id), '[]'::jsonb)
                   ELSE '[]'::jsonb END,
-        'canUpgrade', k.status = 'valid' AND d.status = 'scheduled' AND EXISTS (
+        -- Upgrades are for a date still to come (or under way) of a live event.
+        'canUpgrade', k.status = 'valid' AND d.status = 'scheduled' AND d.ends_at > now() AND e.status = 'published' AND EXISTS (
             SELECT 1 FROM ticket_tiers up
             LEFT JOIN tier_sales ts ON ts.tier_id = up.id AND ts.occurrence_id = k.date_id
             WHERE up.event_id = k.event_id AND up.id <> k.tier_id AND NOT up.presale

@@ -113,9 +113,13 @@ func TestSalesSettleIntoTheWallet(t *testing.T) {
 		t.Fatalf("buyer's wallet: %v %v", pending, available)
 	}
 
-	// Not yet: the date isn't over.
-	if settled, err := a.Wallet.Settle(context.Background()); err != nil || settled != 0 {
-		t.Fatalf("settled %d before the date (%v)", settled, err)
+	// Not yet: the date isn't over. (Settle runs over the whole test
+	// database, so judge by this host's balance, not the count.)
+	if _, err := a.Wallet.Settle(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if pending, available, _ := balances(t, a, host); pending != 930000 || available != 0 {
+		t.Fatalf("settled before the date: pending %v, available %v", pending, available)
 	}
 	// Over, but only just: still waiting.
 	endDate(t, a, e.dateID, time.Hour)

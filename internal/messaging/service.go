@@ -80,6 +80,9 @@ type EventCard struct {
 	Name     string    `json:"name"`
 	ImageURL string    `json:"imageUrl"`
 	StartsAt time.Time `json:"startsAt"`
+	EndsAt   time.Time `json:"endsAt"`
+	// Status is "published" or "cancelled".
+	Status string `json:"status"`
 }
 
 type ReplyPreview struct {
@@ -155,10 +158,16 @@ func messageFrom(row messagingdb.MessagesPageRow) (Message, error) {
 	if err := json.Unmarshal(row.Mentioned, &m.Mentions); err != nil {
 		return Message{}, fmt.Errorf("messaging: reading mentions of %s: %w", row.ID, err)
 	}
-	if row.EventID != nil && row.EventName != nil && row.EventStartsAt != nil {
-		m.Event = &EventCard{ID: *row.EventID, Name: *row.EventName, StartsAt: *row.EventStartsAt}
+	if row.EventID != nil && row.EventName != nil && len(row.EventDate) > 0 {
+		m.Event = &EventCard{ID: *row.EventID, Name: *row.EventName, Status: "published"}
+		if err := json.Unmarshal(row.EventDate, m.Event); err != nil {
+			return Message{}, fmt.Errorf("messaging: reading the event card of %s: %w", row.ID, err)
+		}
 		if row.EventImageUrl != nil {
 			m.Event.ImageURL = *row.EventImageUrl
+		}
+		if row.EventStatus != nil {
+			m.Event.Status = *row.EventStatus
 		}
 	}
 	if row.ReplyToID != nil {

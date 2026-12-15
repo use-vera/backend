@@ -210,8 +210,15 @@ func TestMessageRules(t *testing.T) {
 	a.Call("POST", path, ada.Access, map[string]any{"eventId": event(false)}).Expect(t, 400, "EVENT_NOT_FOUND")
 	published := event(true)
 	card := send(t, a, ada, id, map[string]any{"eventId": published})
-	if card["event"].(map[string]any)["name"] != "Card Night" || card["body"] != "" {
+	shared := card["event"].(map[string]any)
+	if shared["name"] != "Card Night" || card["body"] != "" || shared["status"] != "published" ||
+		shared["startsAt"] == nil || shared["endsAt"] == nil {
 		t.Fatalf("event card: %v", card)
+	}
+	// The card carries the event's date, so apps can tell upcoming, live and over apart.
+	ends, err := time.Parse(time.RFC3339, shared["endsAt"].(string))
+	if err != nil || !ends.Equal(start.Add(4*time.Hour).Truncate(time.Second)) {
+		t.Fatalf("card endsAt %v (%v)", shared["endsAt"], err)
 	}
 	first := send(t, a, bayo, id, map[string]any{"body": "Is it good?", "replyToId": card["id"]})
 	if first["replyTo"].(map[string]any)["id"] != card["id"] {
