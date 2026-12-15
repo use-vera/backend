@@ -156,6 +156,14 @@ type Viewer struct {
 	TicketCount int32 `json:"ticketCount"`
 	// OnWaitlist is true when the viewer is waiting for seats on the page's date.
 	OnWaitlist bool `json:"onWaitlist"`
+	// FriendsGoing is the people the viewer follows who hold a ticket for the
+	// page's date and share where they go: all of them counted, up to 50 listed.
+	FriendsGoing FriendsGoing `json:"friendsGoing"`
+}
+
+type FriendsGoing struct {
+	Count  int      `json:"count"`
+	People []Person `json:"people"`
 }
 
 type AddOn struct {
@@ -333,6 +341,12 @@ func (s *Service) Page(ctx context.Context, viewerID, eventID, dateID string) (P
 	}
 	page.Viewer.TicketCount = row.MyTicketCount
 	page.Viewer.OnWaitlist = row.OnWaitlist
+	page.Viewer.FriendsGoing = FriendsGoing{People: []Person{}}
+	if len(row.FriendsGoing) > 0 {
+		if err := json.Unmarshal(row.FriendsGoing, &page.Viewer.FriendsGoing); err != nil {
+			return Page{}, fmt.Errorf("events: reading friends going: %w", err)
+		}
+	}
 	if err := json.Unmarshal(row.AddOns, &page.AddOns); err != nil {
 		return Page{}, fmt.Errorf("events: reading add-ons: %w", err)
 	}

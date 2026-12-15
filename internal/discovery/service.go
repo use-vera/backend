@@ -65,6 +65,15 @@ type HomeCard struct {
 	// FriendsGoing names up to 3 people the viewer follows who are going.
 	FriendsGoing      []string `json:"friendsGoing"`
 	FriendsGoingCount int      `json:"friendsGoingCount"`
+	// Friends is the same people as cards, up to 5, for their faces.
+	Friends []Friend `json:"friends"`
+}
+
+type Friend struct {
+	ID        string  `json:"id"`
+	FullName  string  `json:"fullName"`
+	Handle    *string `json:"handle"`
+	AvatarURL string  `json:"avatarUrl"`
 }
 
 // NextNight is the viewer's next date with tickets.
@@ -140,7 +149,10 @@ func homeCard(row discoverydb.HomeCandidatesRow, match *Match) HomeCard {
 	if friends == nil {
 		friends = []string{}
 	}
-	return HomeCard{Match: match, SavesThisWeek: row.SavesThisWeek, FriendsGoing: friends[:min(len(friends), 3)], FriendsGoingCount: len(friends), Card: card(
+	people := []Friend{}
+	// Written by the query itself, so it always reads; an empty list if not.
+	_ = json.Unmarshal(row.FriendPeople, &people)
+	return HomeCard{Match: match, SavesThisWeek: row.SavesThisWeek, FriendsGoing: friends[:min(len(friends), 3)], FriendsGoingCount: len(friends), Friends: people, Card: card(
 		row.DateID, row.StartsAt, row.EndsAt, row.ID, row.Status, row.Name, row.ImageUrl, row.Recurrence, row.Timezone,
 		row.Address, row.City, row.IsPaid, row.PriceFromKobo, row.Currency, row.VenueName, row.Saved)}
 }
@@ -167,6 +179,17 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	if err != nil {
 		return Home{}, err
 	}
+	// The query puts friends' dates early only so they survive its limit;
+	// from here on it's featured first, then soonest.
+	slices.SortStableFunc(rows, func(a, b discoverydb.HomeCandidatesRow) int {
+		if a.Featured != b.Featured {
+			if a.Featured {
+				return -1
+			}
+			return 1
+		}
+		return a.StartsAt.Compare(b.StartsAt)
+	})
 	preferred := map[string]bool{}
 	for _, slug := range me.PreferredCategories {
 		preferred[slug] = true
@@ -203,10 +226,14 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 		}
 	}
 
+	// Each event once, at the first date a friend is going to: for a repeating
+	// event that may not be its next one.
 	var social []ranked
-	for _, r := range next {
-		if len(r.row.FriendsGoing) > 0 {
-			social = append(social, r)
+	withFriends := map[string]bool{}
+	for _, row := range rows {
+		if len(row.FriendsGoing) > 0 && !withFriends[row.ID] {
+			withFriends[row.ID] = true
+			social = append(social, ranked{row, score(row, preferred)})
 		}
 	}
 	slices.SortStableFunc(social, func(a, b ranked) int { return len(b.row.FriendsGoing) - len(a.row.FriendsGoing) })

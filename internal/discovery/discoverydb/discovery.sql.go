@@ -260,7 +260,15 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
     ARRAY(SELECT DISTINCT fu.full_name FROM tickets k
           JOIN follows f ON f.following_id = k.holder_id AND f.follower_id = $1::uuid
           JOIN users fu ON fu.id = k.holder_id AND fu.share_activity AND fu.deleted_at IS NULL
-          WHERE k.date_id = o.id AND k.status IN ('valid', 'used'))::text[] AS friends_going
+          WHERE k.date_id = o.id AND k.status IN ('valid', 'used'))::text[] AS friends_going,
+    -- The same people as cards (up to 5), for faces.
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('id', p.id, 'fullName', p.full_name, 'handle', p.handle, 'avatarUrl', p.avatar_url)
+                               ORDER BY p.full_name)
+              FROM (SELECT DISTINCT fu.id, fu.full_name, fu.handle, fu.avatar_url FROM tickets k
+                    JOIN follows f ON f.following_id = k.holder_id AND f.follower_id = $1::uuid
+                    JOIN users fu ON fu.id = k.holder_id AND fu.share_activity AND fu.deleted_at IS NULL
+                    WHERE k.date_id = o.id AND k.status IN ('valid', 'used')
+                    ORDER BY fu.full_name LIMIT 5) p), '[]')::jsonb AS friend_people
 FROM event_occurrences o
 JOIN events e ON e.id = o.event_id
 LEFT JOIN venues v ON v.id = e.venue_id
@@ -271,7 +279,12 @@ WHERE o.status = 'scheduled' AND e.status = 'published'
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)
          OR (b.blocker_id = $1::uuid AND b.blocked_id = e.organizer_id))
-ORDER BY featured DESC, o.starts_at
+ORDER BY featured DESC,
+    (o.id IN (SELECT k.date_id FROM follows f
+              JOIN tickets k ON k.holder_id = f.following_id AND k.status IN ('valid', 'used')
+              JOIN users fu ON fu.id = k.holder_id AND fu.share_activity AND fu.deleted_at IS NULL
+              WHERE f.follower_id = $1::uuid)) DESC,
+    o.starts_at
 LIMIT 300
 `
 
@@ -303,13 +316,15 @@ type HomeCandidatesRow struct {
 	SavesThisWeek int32
 	Featured      bool
 	FriendsGoing  []string
+	FriendPeople  []byte
 }
 
 // Dates in the next three weeks (in the person's city when they have one),
 // with what ranking needs: categories, whether they follow the host, and
 // how many people saved the event this week.
-// Featured dates first, so a busy fortnight can't push a paid place out of
-// the 300 that ranking looks at.
+// Featured dates first, then dates friends are going to, so a busy few
+// weeks can't push a paid place or a friend out of the 300 that ranking
+// looks at.
 func (q *Queries) HomeCandidates(ctx context.Context, arg HomeCandidatesParams) ([]HomeCandidatesRow, error) {
 	rows, err := q.db.Query(ctx, homeCandidates, arg.ViewerID, arg.Until, arg.City)
 	if err != nil {
@@ -341,6 +356,7 @@ func (q *Queries) HomeCandidates(ctx context.Context, arg HomeCandidatesParams) 
 			&i.SavesThisWeek,
 			&i.Featured,
 			&i.FriendsGoing,
+			&i.FriendPeople,
 		); err != nil {
 			return nil, err
 		}

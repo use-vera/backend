@@ -237,7 +237,22 @@ SELECT
             'appliesTo', p.applies_to, 'endsAt', p.ends_at))
         FROM promo_codes p WHERE p.event_id = e.id AND p.is_public AND p.active
             AND (p.ends_at IS NULL OR p.ends_at > now()) AND (p.max_uses = 0 OR p.uses < p.max_uses)), '[]')::jsonb AS public_promos,
-    EXISTS (SELECT 1 FROM waitlist_entries w WHERE w.date_id = (SELECT c.id FROM chosen c) AND w.user_id = sqlc.narg('viewer_id')::uuid) AS on_waitlist
+    EXISTS (SELECT 1 FROM waitlist_entries w WHERE w.date_id = (SELECT c.id FROM chosen c) AND w.user_id = sqlc.narg('viewer_id')::uuid) AS on_waitlist,
+    -- People the viewer follows who hold a ticket for this date and share
+    -- where they go (share_activity), never across a block. Up to 50, with
+    -- the count of all of them.
+    (SELECT jsonb_build_object('count', count(*),
+            'people', COALESCE(jsonb_agg(jsonb_build_object('id', f.id, 'fullName', f.full_name, 'handle', f.handle, 'avatarUrl', f.avatar_url)
+                                         ORDER BY f.full_name) FILTER (WHERE f.place <= 50), '[]'::jsonb))
+     FROM (SELECT d.*, row_number() OVER (ORDER BY d.full_name, d.id) AS place
+           FROM (SELECT DISTINCT fu.id, fu.full_name, fu.handle, fu.avatar_url
+                 FROM tickets k
+                 JOIN follows fl ON fl.following_id = k.holder_id AND fl.follower_id = sqlc.narg('viewer_id')::uuid
+                 JOIN users fu ON fu.id = k.holder_id AND fu.share_activity AND fu.deleted_at IS NULL
+                 WHERE k.date_id = (SELECT c.id FROM chosen c) AND k.status IN ('valid', 'used')
+                   AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = fu.id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
+                                                           OR (b.blocker_id = sqlc.narg('viewer_id')::uuid AND b.blocked_id = fu.id))) d) f
+    )::jsonb AS friends_going
 FROM events e
 JOIN users o ON o.id = e.organizer_id
 LEFT JOIN venues v ON v.id = e.venue_id
