@@ -258,6 +258,17 @@ func PurchaseRefunded(to, eventName, when, amount string, tickets int) Message {
 		body)
 }
 
+// BannerWaiting asks Vera's team to look at a banner before it runs.
+func BannerWaiting(to, eventName, organizer, firstDay, link string) Message {
+	body := fmt.Sprintf("%s paid for a banner for %s. It starts %s, and won't show until someone approves it.", organizer, eventName, firstDay)
+	if link != "" {
+		body += "\n\nLook at it here: " + link
+	}
+	return render(to, "A banner to approve: "+eventName,
+		layoutData{Heading: "a banner is waiting.", Body: body, Footnote: "You're getting this because you're on the Vera team."},
+		body)
+}
+
 // StallInvitation tells a vendor an organiser wants them at an event.
 func StallInvitation(to, eventName, stallName, cost, note, payBy string) Message {
 	body := fmt.Sprintf("The organiser of %s would like you to take a %s stall. %s Open Vera to accept or decline by %s.", eventName, stallName, cost, payBy)

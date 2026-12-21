@@ -56,6 +56,7 @@ type Service struct {
 	paystack   *payments.Gateway
 	returnURLs []string
 	uploads    Uploads
+	team       Team
 	now        func() time.Time
 }
 
@@ -136,6 +137,10 @@ type Booking struct {
 	// approved or refused (ReviewNote says why). Null without a banner.
 	Review     *string `json:"review"`
 	ReviewNote string  `json:"reviewNote"`
+	// RefundState is due or sent for a banner that never ran, and RefundKobo
+	// what goes back.
+	RefundState *string `json:"refundState"`
+	RefundKobo  int64   `json:"refundKobo"`
 }
 
 func present(b featureddb.FeaturedBooking) Booking {
@@ -144,6 +149,7 @@ func present(b featureddb.FeaturedBooking) Booking {
 		Currency: b.Currency, Status: b.Status, Reference: b.PaymentReference, AuthorizationURL: b.AuthorizationUrl,
 		HoldExpiresAt: b.ExpiresAt, PaidAt: b.PaidAt, CreatedAt: b.CreatedAt,
 		Formats: b.Formats, BannerURL: b.BannerUrl, Review: b.Review, ReviewNote: b.ReviewNote,
+		RefundState: b.RefundState, RefundKobo: b.RefundKobo,
 	}
 }
 
@@ -315,6 +321,9 @@ func (s *Service) confirm(ctx context.Context, txn paystack.Transaction) (string
 			paidAt = s.now()
 		}
 		err = queries.MarkBookingPaid(ctx, featureddb.MarkBookingPaidParams{BookingID: booking.ID, PaidAt: paidAt, ProcessorFeeKobo: fee})
+		if err == nil && booking.Review != nil {
+			err = s.askTeam(ctx, tx, booking.ID, booking.FirstDay)
+		}
 	} else {
 		if booking.Status == "pending" {
 			if err := queries.ReleaseDays(ctx, booking.ID); err != nil {
@@ -350,7 +359,8 @@ func (s *Service) ExpireHolds(ctx context.Context) (int, error) {
 	return len(expired), nil
 }
 
-// SendRefunds refunds payments that came too late to buy anything.
+// SendRefunds refunds payments that came too late to buy anything, and
+// banners that never ran.
 func (s *Service) SendRefunds(ctx context.Context) (int, error) {
 	due, err := s.queries.RefundsDue(ctx)
 	if err != nil {
@@ -367,5 +377,6 @@ func (s *Service) SendRefunds(ctx context.Context) (int, error) {
 		}
 		sent++
 	}
-	return sent, nil
+	banners, err := s.sendBannerRefunds(ctx)
+	return sent + banners, err
 }

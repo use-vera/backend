@@ -61,6 +61,8 @@ type Config struct {
 	EmailProvider string
 	ResendAPIKey  string
 	EmailFrom     string
+	// AdminURL is where the admin lives, for links in emails to the team.
+	AdminURL string
 
 	SlowRequest time.Duration
 	// MaxQueries is the budget for a read; MaxWriteQueries for a request that
@@ -166,10 +168,15 @@ func Load() (*Config, error) {
 		AssistantDailyLimit: intVar("ASSISTANT_DAILY_LIMIT", 15, fail),
 		WeatherBaseURL:      getDefault("WEATHER_BASE_URL", "https://api.open-meteo.com"),
 		CORSOrigins:         listVar("CORS_ORIGINS"),
+		AdminURL:            os.Getenv("ADMIN_URL"),
 		TrustedProxyHops:    intVar("TRUSTED_PROXY_HOPS", 0, fail),
 		MaxBodyBytes:        int64(intVar("MAX_BODY_BYTES", 1<<20, fail)),
 		SlowRequest:         durationVar("PERF_SLOW_REQUEST", 200*time.Millisecond, fail),
 		MaxQueries:          intVar("PERF_MAX_QUERIES", 3, fail),
+	}
+
+	if cfg.AdminURL != "" && !strings.HasPrefix(cfg.AdminURL, "https://") && (cfg.Env == Staging || cfg.Env == Production) {
+		fail("ADMIN_URL must be https in %s", cfg.Env)
 	}
 
 	switch cfg.Env {

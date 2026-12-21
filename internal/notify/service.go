@@ -69,6 +69,8 @@ const (
 	// it for the buyer.
 	KindStallOrder       Kind = "stall_order"
 	KindStallOrderUpdate Kind = "stall_order_update"
+	// What Vera's team said about a banner, or its money coming back.
+	KindAdUpdate Kind = "ad_update"
 )
 
 var topics = map[Kind]Topic{
@@ -101,6 +103,8 @@ var topics = map[Kind]Topic{
 	// Someone is waiting on both: always tell them.
 	KindStallOrder:       TopicNone,
 	KindStallOrderUpdate: TopicNone,
+	// Something they paid for: always tell them.
+	KindAdUpdate: TopicNone,
 }
 
 // pushOnly kinds light up the phone but stay out of the inbox: messages are

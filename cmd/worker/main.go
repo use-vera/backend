@@ -84,6 +84,7 @@ func run() error {
 		return err
 	}
 	featuredService := featured.NewService(pool, gateway, cfg.CheckoutReturnURLs)
+	featuredService.SetTeam(featured.Team{Notifier: notifyService, Emails: queue, AdminURL: cfg.AdminURL})
 	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: gateway, Notifier: notifyService, Emails: queue, ReturnURLs: cfg.CheckoutReturnURLs})
 	walletService, err := wallet.NewService(wallet.Options{
 		Pool: pool, Paystack: paystackClient, Emails: queue,
@@ -128,6 +129,7 @@ func run() error {
 		every("settle_wallets", 5*time.Minute, walletService.Settle, "made money from finished dates available"),
 		every("send_withdrawals", time.Minute, walletService.SendWithdrawals, "handled withdrawals"),
 		every("expire_featured", time.Minute, featuredService.ExpireHolds, "released unpaid featured days"),
+		every("return_unshown_banners", 10*time.Minute, featuredService.ReturnUnshown, "refunding banners that never ran"),
 		every("featured_refunds", 5*time.Minute, featuredService.SendRefunds, "refunded late featured payments"),
 		every("expire_stall_holds", time.Minute, vendorsService.ExpireHolds, "released unpaid stall holds"),
 		every("expire_stalls", 5*time.Minute, vendorsService.ExpireStalls, "closed stall invitations past their pay-by date"),

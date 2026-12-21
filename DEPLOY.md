@@ -538,6 +538,31 @@ The same steps, with paid or production resources. Do this when staging has been
 
 ---
 
+### The admin
+
+The team approves banners and sets ad prices in a separate site, from the **admin** repo. To add it:
+
+1. Point a DNS record such as `admin.vera.app` at the server, as in the web's.
+2. Give the **admin** repo a deploy key the way you did for the web (Part 6.4), and clone it next to the others: `git clone git@github-admin:<owner>/admin.git ~/admin`.
+3. In `deploy/.env`, add:
+
+```text
+ADMIN_DOMAIN=admin.vera.app
+COMPOSE_PROFILES=admin
+```
+
+4. In `backend.env`, set `ADMIN_URL=https://admin.vera.app`, then `docker compose build && docker compose up -d`.
+5. Let each person in. They need a Vera account first:
+
+```bash
+docker compose run --rm api /admin grant ada@example.com
+docker compose run --rm api /admin list
+```
+
+`/admin revoke` takes someone off straight away.
+
+---
+
 ## Part 15 — Releasing a new version
 
 On the server, after pushing to the `v2` and `web-v2` branches:

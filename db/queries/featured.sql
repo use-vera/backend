@@ -24,9 +24,9 @@ ORDER BY f.format DESC, g.d;
 
 -- name: CreateBooking :one
 INSERT INTO featured_bookings (event_id, organizer_id, first_day, days, amount_kobo, payment_reference, expires_at,
-    formats, banner_upload_id, banner_url, review)
+    formats, banner_upload_id, banner_url, banner_kobo, review)
 VALUES (sqlc.arg('event_id'), sqlc.arg('organizer_id'), sqlc.arg('first_day'), sqlc.arg('days'), sqlc.arg('amount_kobo'),
-    sqlc.arg('payment_reference'), sqlc.arg('expires_at'), sqlc.arg('formats')::text[], sqlc.narg('banner_upload_id'), sqlc.narg('banner_url'),
+    sqlc.arg('payment_reference'), sqlc.arg('expires_at'), sqlc.arg('formats')::text[], sqlc.narg('banner_upload_id'), sqlc.narg('banner_url'), sqlc.arg('banner_kobo'),
     CASE WHEN sqlc.narg('banner_url')::text IS NOT NULL THEN 'waiting' END)
 RETURNING *;
 
@@ -187,3 +187,108 @@ JOIN featured_bookings b ON b.id = s.booking_id AND b.status = 'paid' AND (s.for
 WHERE sqlc.narg('viewer_id')::uuid IS NULL OR b.organizer_id <> sqlc.narg('viewer_id')::uuid
 ORDER BY s.booking_id, s.format
 ON CONFLICT (day, booking_id, format) DO UPDATE SET views = ad_stats.views + excluded.views, clicks = ad_stats.clicks + excluded.clicks;
+
+-- name: AdsForTeam :many
+-- What the team looks at: every paid booking, with its event, its organizer
+-- and how it has done. Ones waiting for review come soonest first.
+SELECT sqlc.embed(b), e.name AS event_name, e.image_url AS event_image_url, e.status AS event_status, e.city AS event_city,
+    u.full_name AS organizer_name, u.email AS organizer_email, r.full_name AS reviewer_name,
+    COALESCE(t.views, 0)::bigint AS views, COALESCE(t.clicks, 0)::bigint AS clicks
+FROM featured_bookings b
+JOIN events e ON e.id = b.event_id
+JOIN users u ON u.id = b.organizer_id
+LEFT JOIN users r ON r.id = b.reviewed_by
+LEFT JOIN LATERAL (SELECT sum(s.views) AS views, sum(s.clicks) AS clicks FROM ad_stats s WHERE s.booking_id = b.id) t ON true
+WHERE b.status IN ('paid', 'refund_due', 'refunded')
+  AND (sqlc.narg('booking_id')::uuid IS NULL OR b.id = sqlc.narg('booking_id')::uuid)
+  AND CASE sqlc.arg('showing')::text
+        WHEN 'waiting' THEN b.status = 'paid' AND b.review = 'waiting' AND b.refund_state IS NULL
+        WHEN 'live' THEN b.status = 'paid' AND b.first_day <= sqlc.arg('today')::date AND b.first_day + b.days > sqlc.arg('today')::date
+             AND ('featured' = ANY (b.formats) OR b.review = 'approved')
+        WHEN 'scheduled' THEN b.status = 'paid' AND b.first_day > sqlc.arg('today')::date AND ('featured' = ANY (b.formats) OR b.review = 'approved')
+        WHEN 'ended' THEN b.status = 'paid' AND b.first_day + b.days <= sqlc.arg('today')::date
+        ELSE true
+      END
+ORDER BY CASE WHEN sqlc.arg('showing')::text = 'waiting' THEN b.first_day END, b.created_at DESC
+LIMIT 200;
+
+-- name: AdTotals :one
+SELECT count(*) FILTER (WHERE b.review = 'waiting' AND b.refund_state IS NULL)::integer AS waiting,
+    count(*) FILTER (WHERE b.review = 'approved' AND b.first_day <= sqlc.arg('today')::date AND b.first_day + b.days > sqlc.arg('today')::date)::integer AS live_banners,
+    count(*) FILTER (WHERE 'featured' = ANY (b.formats) AND b.first_day <= sqlc.arg('today')::date AND b.first_day + b.days > sqlc.arg('today')::date)::integer AS live_featured,
+    COALESCE(sum(b.amount_kobo - b.refund_kobo) FILTER (WHERE (b.paid_at AT TIME ZONE 'Africa/Lagos')::date >= date_trunc('month', sqlc.arg('today')::date)), 0)::bigint AS month_kobo
+FROM featured_bookings b WHERE b.status = 'paid';
+
+-- name: ReviewBanner :one
+-- The team's answer. Not once the money is on its way back.
+UPDATE featured_bookings b SET review = sqlc.arg('review')::text, review_note = sqlc.arg('note')::text,
+    reviewed_by = sqlc.arg('reviewer_id')::uuid, reviewed_at = now()
+FROM events e
+WHERE b.id = sqlc.arg('booking_id')::uuid AND b.status = 'paid' AND b.review IS NOT NULL AND b.refund_state IS NULL AND e.id = b.event_id
+RETURNING b.organizer_id, b.event_id, b.first_day, e.name AS event_name;
+
+-- name: ReplaceBanner :one
+-- A new picture from the organizer: back to waiting. Not for one that's
+-- already approved, or whose run is over.
+UPDATE featured_bookings SET banner_upload_id = sqlc.arg('upload_id')::uuid, banner_url = sqlc.arg('banner_url')::text,
+    review = 'waiting', reviewed_by = NULL, reviewed_at = NULL
+WHERE id = sqlc.arg('booking_id')::uuid AND organizer_id = sqlc.arg('organizer_id')::uuid AND status = 'paid'
+  AND review IN ('waiting', 'refused') AND refund_state IS NULL AND first_day + days > sqlc.arg('today')::date
+RETURNING *;
+
+-- name: GiveBackBanner :one
+-- An organizer whose banner was refused takes their money back instead.
+UPDATE featured_bookings SET refund_state = 'due', refund_kobo = banner_kobo
+WHERE id = sqlc.arg('booking_id')::uuid AND organizer_id = sqlc.arg('organizer_id')::uuid AND status = 'paid'
+  AND review = 'refused' AND refund_state IS NULL
+RETURNING *;
+
+-- name: GiveBackUnshownBanners :many
+-- Paid banners whose run ended without them ever being approved.
+UPDATE featured_bookings b SET refund_state = 'due', refund_kobo = b.banner_kobo
+FROM events e
+WHERE b.id IN (SELECT x.id FROM featured_bookings x
+               WHERE x.status = 'paid' AND x.review IN ('waiting', 'refused') AND x.refund_state IS NULL AND x.first_day + x.days <= sqlc.arg('today')::date
+               LIMIT 100 FOR UPDATE SKIP LOCKED)
+  AND e.id = b.event_id
+RETURNING b.id, b.organizer_id, b.event_id, b.refund_kobo, e.name AS event_name;
+
+-- name: ReleaseBannerDays :exec
+WITH gone AS (
+    DELETE FROM featured_slots WHERE booking_id = sqlc.arg('booking_id')::uuid AND format = 'banner' RETURNING day
+)
+UPDATE featured_days f SET taken = greatest(f.taken - 1, 0) FROM gone WHERE f.format = 'banner' AND f.day = gone.day;
+
+-- name: BannerRefundsDue :many
+UPDATE featured_bookings SET refund_attempts = refund_attempts + 1
+WHERE id IN (SELECT b.id FROM featured_bookings b WHERE b.refund_state = 'due' AND b.refund_attempts < 8 LIMIT 20 FOR UPDATE SKIP LOCKED)
+RETURNING id, payment_reference, refund_kobo, currency;
+
+-- name: BannerRefunded :exec
+-- The money was counted as Vera's when it was paid, so it leaves Vera now.
+-- What Paystack kept stays Vera's cost.
+WITH done AS (
+    UPDATE featured_bookings SET refund_state = 'sent' WHERE id = sqlc.arg('booking_id')::uuid AND refund_state = 'due'
+    RETURNING id, event_id, refund_kobo, currency
+)
+INSERT INTO ledger_entries (txn_id, from_account, to_account, amount_kobo, currency, kind, event_id, featured_booking_id)
+SELECT gen_random_uuid(), 'vera', 'outside', d.refund_kobo, d.currency, 'refund', d.event_id, d.id
+FROM done d WHERE d.refund_kobo > 0;
+
+-- name: TeamEmails :many
+SELECT email::text FROM users WHERE is_admin AND deleted_at IS NULL;
+
+-- name: BannerToReview :one
+SELECT e.name AS event_name, u.full_name AS organizer_name FROM featured_bookings b
+JOIN events e ON e.id = b.event_id JOIN users u ON u.id = b.organizer_id WHERE b.id = $1;
+
+-- name: SaveAdFormat :execrows
+UPDATE ad_formats SET places_per_day = sqlc.arg('places_per_day'), on_sale = sqlc.arg('on_sale'), updated_at = now()
+WHERE format = sqlc.arg('format');
+
+-- name: ClearAdPrices :exec
+DELETE FROM ad_prices WHERE format = $1;
+
+-- name: SaveAdPrices :exec
+INSERT INTO ad_prices (format, days, price_kobo)
+SELECT sqlc.arg('format')::text, p.days, p.price_kobo FROM jsonb_to_recordset(sqlc.arg('prices')::jsonb) AS p (days integer, price_kobo bigint);

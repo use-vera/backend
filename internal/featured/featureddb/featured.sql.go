@@ -50,6 +50,132 @@ func (q *Queries) AdFormats(ctx context.Context) ([]AdFormatsRow, error) {
 	return items, nil
 }
 
+const adTotals = `-- name: AdTotals :one
+SELECT count(*) FILTER (WHERE b.review = 'waiting' AND b.refund_state IS NULL)::integer AS waiting,
+    count(*) FILTER (WHERE b.review = 'approved' AND b.first_day <= $1::date AND b.first_day + b.days > $1::date)::integer AS live_banners,
+    count(*) FILTER (WHERE 'featured' = ANY (b.formats) AND b.first_day <= $1::date AND b.first_day + b.days > $1::date)::integer AS live_featured,
+    COALESCE(sum(b.amount_kobo - b.refund_kobo) FILTER (WHERE (b.paid_at AT TIME ZONE 'Africa/Lagos')::date >= date_trunc('month', $1::date)), 0)::bigint AS month_kobo
+FROM featured_bookings b WHERE b.status = 'paid'
+`
+
+type AdTotalsRow struct {
+	Waiting      int32
+	LiveBanners  int32
+	LiveFeatured int32
+	MonthKobo    int64
+}
+
+func (q *Queries) AdTotals(ctx context.Context, today time.Time) (AdTotalsRow, error) {
+	row := q.db.QueryRow(ctx, adTotals, today)
+	var i AdTotalsRow
+	err := row.Scan(
+		&i.Waiting,
+		&i.LiveBanners,
+		&i.LiveFeatured,
+		&i.MonthKobo,
+	)
+	return i, err
+}
+
+const adsForTeam = `-- name: AdsForTeam :many
+SELECT b.id, b.event_id, b.organizer_id, b.first_day, b.days, b.amount_kobo, b.currency, b.status, b.payment_reference, b.authorization_url, b.processor_fee_kobo, b.expires_at, b.paid_at, b.refund_attempts, b.created_at, b.formats, b.banner_upload_id, b.banner_url, b.review, b.review_note, b.reviewed_by, b.reviewed_at, b.banner_kobo, b.refund_state, b.refund_kobo, e.name AS event_name, e.image_url AS event_image_url, e.status AS event_status, e.city AS event_city,
+    u.full_name AS organizer_name, u.email AS organizer_email, r.full_name AS reviewer_name,
+    COALESCE(t.views, 0)::bigint AS views, COALESCE(t.clicks, 0)::bigint AS clicks
+FROM featured_bookings b
+JOIN events e ON e.id = b.event_id
+JOIN users u ON u.id = b.organizer_id
+LEFT JOIN users r ON r.id = b.reviewed_by
+LEFT JOIN LATERAL (SELECT sum(s.views) AS views, sum(s.clicks) AS clicks FROM ad_stats s WHERE s.booking_id = b.id) t ON true
+WHERE b.status IN ('paid', 'refund_due', 'refunded')
+  AND ($1::uuid IS NULL OR b.id = $1::uuid)
+  AND CASE $2::text
+        WHEN 'waiting' THEN b.status = 'paid' AND b.review = 'waiting' AND b.refund_state IS NULL
+        WHEN 'live' THEN b.status = 'paid' AND b.first_day <= $3::date AND b.first_day + b.days > $3::date
+             AND ('featured' = ANY (b.formats) OR b.review = 'approved')
+        WHEN 'scheduled' THEN b.status = 'paid' AND b.first_day > $3::date AND ('featured' = ANY (b.formats) OR b.review = 'approved')
+        WHEN 'ended' THEN b.status = 'paid' AND b.first_day + b.days <= $3::date
+        ELSE true
+      END
+ORDER BY CASE WHEN $2::text = 'waiting' THEN b.first_day END, b.created_at DESC
+LIMIT 200
+`
+
+type AdsForTeamParams struct {
+	BookingID *string
+	Showing   string
+	Today     time.Time
+}
+
+type AdsForTeamRow struct {
+	FeaturedBooking FeaturedBooking
+	EventName       string
+	EventImageUrl   string
+	EventStatus     string
+	EventCity       string
+	OrganizerName   string
+	OrganizerEmail  string
+	ReviewerName    *string
+	Views           int64
+	Clicks          int64
+}
+
+// What the team looks at: every paid booking, with its event, its organizer
+// and how it has done. Ones waiting for review come soonest first.
+func (q *Queries) AdsForTeam(ctx context.Context, arg AdsForTeamParams) ([]AdsForTeamRow, error) {
+	rows, err := q.db.Query(ctx, adsForTeam, arg.BookingID, arg.Showing, arg.Today)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []AdsForTeamRow
+	for rows.Next() {
+		var i AdsForTeamRow
+		if err := rows.Scan(
+			&i.FeaturedBooking.ID,
+			&i.FeaturedBooking.EventID,
+			&i.FeaturedBooking.OrganizerID,
+			&i.FeaturedBooking.FirstDay,
+			&i.FeaturedBooking.Days,
+			&i.FeaturedBooking.AmountKobo,
+			&i.FeaturedBooking.Currency,
+			&i.FeaturedBooking.Status,
+			&i.FeaturedBooking.PaymentReference,
+			&i.FeaturedBooking.AuthorizationUrl,
+			&i.FeaturedBooking.ProcessorFeeKobo,
+			&i.FeaturedBooking.ExpiresAt,
+			&i.FeaturedBooking.PaidAt,
+			&i.FeaturedBooking.RefundAttempts,
+			&i.FeaturedBooking.CreatedAt,
+			&i.FeaturedBooking.Formats,
+			&i.FeaturedBooking.BannerUploadID,
+			&i.FeaturedBooking.BannerUrl,
+			&i.FeaturedBooking.Review,
+			&i.FeaturedBooking.ReviewNote,
+			&i.FeaturedBooking.ReviewedBy,
+			&i.FeaturedBooking.ReviewedAt,
+			&i.FeaturedBooking.BannerKobo,
+			&i.FeaturedBooking.RefundState,
+			&i.FeaturedBooking.RefundKobo,
+			&i.EventName,
+			&i.EventImageUrl,
+			&i.EventStatus,
+			&i.EventCity,
+			&i.OrganizerName,
+			&i.OrganizerEmail,
+			&i.ReviewerName,
+			&i.Views,
+			&i.Clicks,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const availability = `-- name: Availability :many
 SELECT f.format, g.d::date AS day, GREATEST(f.places_per_day - COALESCE(t.taken, 0), 0)::integer AS places_left,
     (SELECT count(*) FROM featured_slots s JOIN featured_bookings b ON b.id = s.booking_id
@@ -98,6 +224,78 @@ func (q *Queries) Availability(ctx context.Context, arg AvailabilityParams) ([]A
 		return nil, err
 	}
 	return items, nil
+}
+
+const bannerRefunded = `-- name: BannerRefunded :exec
+WITH done AS (
+    UPDATE featured_bookings SET refund_state = 'sent' WHERE id = $1::uuid AND refund_state = 'due'
+    RETURNING id, event_id, refund_kobo, currency
+)
+INSERT INTO ledger_entries (txn_id, from_account, to_account, amount_kobo, currency, kind, event_id, featured_booking_id)
+SELECT gen_random_uuid(), 'vera', 'outside', d.refund_kobo, d.currency, 'refund', d.event_id, d.id
+FROM done d WHERE d.refund_kobo > 0
+`
+
+// The money was counted as Vera's when it was paid, so it leaves Vera now.
+// What Paystack kept stays Vera's cost.
+func (q *Queries) BannerRefunded(ctx context.Context, bookingID string) error {
+	_, err := q.db.Exec(ctx, bannerRefunded, bookingID)
+	return err
+}
+
+const bannerRefundsDue = `-- name: BannerRefundsDue :many
+UPDATE featured_bookings SET refund_attempts = refund_attempts + 1
+WHERE id IN (SELECT b.id FROM featured_bookings b WHERE b.refund_state = 'due' AND b.refund_attempts < 8 LIMIT 20 FOR UPDATE SKIP LOCKED)
+RETURNING id, payment_reference, refund_kobo, currency
+`
+
+type BannerRefundsDueRow struct {
+	ID               string
+	PaymentReference string
+	RefundKobo       int64
+	Currency         string
+}
+
+func (q *Queries) BannerRefundsDue(ctx context.Context) ([]BannerRefundsDueRow, error) {
+	rows, err := q.db.Query(ctx, bannerRefundsDue)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []BannerRefundsDueRow
+	for rows.Next() {
+		var i BannerRefundsDueRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.PaymentReference,
+			&i.RefundKobo,
+			&i.Currency,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const bannerToReview = `-- name: BannerToReview :one
+SELECT e.name AS event_name, u.full_name AS organizer_name FROM featured_bookings b
+JOIN events e ON e.id = b.event_id JOIN users u ON u.id = b.organizer_id WHERE b.id = $1
+`
+
+type BannerToReviewRow struct {
+	EventName     string
+	OrganizerName string
+}
+
+func (q *Queries) BannerToReview(ctx context.Context, id string) (BannerToReviewRow, error) {
+	row := q.db.QueryRow(ctx, bannerToReview, id)
+	var i BannerToReviewRow
+	err := row.Scan(&i.EventName, &i.OrganizerName)
+	return i, err
 }
 
 const bannersToday = `-- name: BannersToday :many
@@ -188,6 +386,15 @@ func (q *Queries) CancelBooking(ctx context.Context, id string) (string, error) 
 	return id_2, err
 }
 
+const clearAdPrices = `-- name: ClearAdPrices :exec
+DELETE FROM ad_prices WHERE format = $1
+`
+
+func (q *Queries) ClearAdPrices(ctx context.Context, format string) error {
+	_, err := q.db.Exec(ctx, clearAdPrices, format)
+	return err
+}
+
 const countAds = `-- name: CountAds :execrows
 INSERT INTO ad_stats (day, booking_id, format, views, clicks)
 SELECT s.day, s.booking_id, s.format, i.views, i.clicks
@@ -218,11 +425,11 @@ func (q *Queries) CountAds(ctx context.Context, arg CountAdsParams) (int64, erro
 
 const createBooking = `-- name: CreateBooking :one
 INSERT INTO featured_bookings (event_id, organizer_id, first_day, days, amount_kobo, payment_reference, expires_at,
-    formats, banner_upload_id, banner_url, review)
+    formats, banner_upload_id, banner_url, banner_kobo, review)
 VALUES ($1, $2, $3, $4, $5,
-    $6, $7, $8::text[], $9, $10,
+    $6, $7, $8::text[], $9, $10, $11,
     CASE WHEN $10::text IS NOT NULL THEN 'waiting' END)
-RETURNING id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at
+RETURNING id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at, banner_kobo, refund_state, refund_kobo
 `
 
 type CreateBookingParams struct {
@@ -236,6 +443,7 @@ type CreateBookingParams struct {
 	Formats          []string
 	BannerUploadID   *string
 	BannerUrl        *string
+	BannerKobo       int64
 }
 
 func (q *Queries) CreateBooking(ctx context.Context, arg CreateBookingParams) (FeaturedBooking, error) {
@@ -250,6 +458,7 @@ func (q *Queries) CreateBooking(ctx context.Context, arg CreateBookingParams) (F
 		arg.Formats,
 		arg.BannerUploadID,
 		arg.BannerUrl,
+		arg.BannerKobo,
 	)
 	var i FeaturedBooking
 	err := row.Scan(
@@ -275,12 +484,15 @@ func (q *Queries) CreateBooking(ctx context.Context, arg CreateBookingParams) (F
 		&i.ReviewNote,
 		&i.ReviewedBy,
 		&i.ReviewedAt,
+		&i.BannerKobo,
+		&i.RefundState,
+		&i.RefundKobo,
 	)
 	return i, err
 }
 
 const eventBookings = `-- name: EventBookings :many
-SELECT id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at FROM featured_bookings WHERE event_id = $1 ORDER BY created_at DESC LIMIT 50
+SELECT id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at, banner_kobo, refund_state, refund_kobo FROM featured_bookings WHERE event_id = $1 ORDER BY created_at DESC LIMIT 50
 `
 
 func (q *Queries) EventBookings(ctx context.Context, eventID string) ([]FeaturedBooking, error) {
@@ -315,6 +527,9 @@ func (q *Queries) EventBookings(ctx context.Context, eventID string) ([]Featured
 			&i.ReviewNote,
 			&i.ReviewedBy,
 			&i.ReviewedAt,
+			&i.BannerKobo,
+			&i.RefundState,
+			&i.RefundKobo,
 		); err != nil {
 			return nil, err
 		}
@@ -384,7 +599,7 @@ func (q *Queries) FeaturedEvent(ctx context.Context, id string) (FeaturedEventRo
 }
 
 const getBooking = `-- name: GetBooking :one
-SELECT id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at FROM featured_bookings WHERE id = $1 AND organizer_id = $2
+SELECT id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at, banner_kobo, refund_state, refund_kobo FROM featured_bookings WHERE id = $1 AND organizer_id = $2
 `
 
 type GetBookingParams struct {
@@ -418,12 +633,106 @@ func (q *Queries) GetBooking(ctx context.Context, arg GetBookingParams) (Feature
 		&i.ReviewNote,
 		&i.ReviewedBy,
 		&i.ReviewedAt,
+		&i.BannerKobo,
+		&i.RefundState,
+		&i.RefundKobo,
 	)
 	return i, err
 }
 
+const giveBackBanner = `-- name: GiveBackBanner :one
+UPDATE featured_bookings SET refund_state = 'due', refund_kobo = banner_kobo
+WHERE id = $1::uuid AND organizer_id = $2::uuid AND status = 'paid'
+  AND review = 'refused' AND refund_state IS NULL
+RETURNING id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at, banner_kobo, refund_state, refund_kobo
+`
+
+type GiveBackBannerParams struct {
+	BookingID   string
+	OrganizerID string
+}
+
+// An organizer whose banner was refused takes their money back instead.
+func (q *Queries) GiveBackBanner(ctx context.Context, arg GiveBackBannerParams) (FeaturedBooking, error) {
+	row := q.db.QueryRow(ctx, giveBackBanner, arg.BookingID, arg.OrganizerID)
+	var i FeaturedBooking
+	err := row.Scan(
+		&i.ID,
+		&i.EventID,
+		&i.OrganizerID,
+		&i.FirstDay,
+		&i.Days,
+		&i.AmountKobo,
+		&i.Currency,
+		&i.Status,
+		&i.PaymentReference,
+		&i.AuthorizationUrl,
+		&i.ProcessorFeeKobo,
+		&i.ExpiresAt,
+		&i.PaidAt,
+		&i.RefundAttempts,
+		&i.CreatedAt,
+		&i.Formats,
+		&i.BannerUploadID,
+		&i.BannerUrl,
+		&i.Review,
+		&i.ReviewNote,
+		&i.ReviewedBy,
+		&i.ReviewedAt,
+		&i.BannerKobo,
+		&i.RefundState,
+		&i.RefundKobo,
+	)
+	return i, err
+}
+
+const giveBackUnshownBanners = `-- name: GiveBackUnshownBanners :many
+UPDATE featured_bookings b SET refund_state = 'due', refund_kobo = b.banner_kobo
+FROM events e
+WHERE b.id IN (SELECT x.id FROM featured_bookings x
+               WHERE x.status = 'paid' AND x.review IN ('waiting', 'refused') AND x.refund_state IS NULL AND x.first_day + x.days <= $1::date
+               LIMIT 100 FOR UPDATE SKIP LOCKED)
+  AND e.id = b.event_id
+RETURNING b.id, b.organizer_id, b.event_id, b.refund_kobo, e.name AS event_name
+`
+
+type GiveBackUnshownBannersRow struct {
+	ID          string
+	OrganizerID string
+	EventID     string
+	RefundKobo  int64
+	EventName   string
+}
+
+// Paid banners whose run ended without them ever being approved.
+func (q *Queries) GiveBackUnshownBanners(ctx context.Context, today time.Time) ([]GiveBackUnshownBannersRow, error) {
+	rows, err := q.db.Query(ctx, giveBackUnshownBanners, today)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []GiveBackUnshownBannersRow
+	for rows.Next() {
+		var i GiveBackUnshownBannersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.OrganizerID,
+			&i.EventID,
+			&i.RefundKobo,
+			&i.EventName,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockBookingByReference = `-- name: LockBookingByReference :one
-SELECT id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at FROM featured_bookings WHERE payment_reference = $1 FOR UPDATE
+SELECT id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at, banner_kobo, refund_state, refund_kobo FROM featured_bookings WHERE payment_reference = $1 FOR UPDATE
 `
 
 func (q *Queries) LockBookingByReference(ctx context.Context, paymentReference string) (FeaturedBooking, error) {
@@ -452,6 +761,9 @@ func (q *Queries) LockBookingByReference(ctx context.Context, paymentReference s
 		&i.ReviewNote,
 		&i.ReviewedBy,
 		&i.ReviewedAt,
+		&i.BannerKobo,
+		&i.RefundState,
+		&i.RefundKobo,
 	)
 	return i, err
 }
@@ -512,7 +824,7 @@ func (q *Queries) MarkBookingRefundDue(ctx context.Context, arg MarkBookingRefun
 }
 
 const myAds = `-- name: MyAds :many
-SELECT b.id, b.event_id, b.organizer_id, b.first_day, b.days, b.amount_kobo, b.currency, b.status, b.payment_reference, b.authorization_url, b.processor_fee_kobo, b.expires_at, b.paid_at, b.refund_attempts, b.created_at, b.formats, b.banner_upload_id, b.banner_url, b.review, b.review_note, b.reviewed_by, b.reviewed_at, e.name AS event_name, e.image_url AS event_image_url
+SELECT b.id, b.event_id, b.organizer_id, b.first_day, b.days, b.amount_kobo, b.currency, b.status, b.payment_reference, b.authorization_url, b.processor_fee_kobo, b.expires_at, b.paid_at, b.refund_attempts, b.created_at, b.formats, b.banner_upload_id, b.banner_url, b.review, b.review_note, b.reviewed_by, b.reviewed_at, b.banner_kobo, b.refund_state, b.refund_kobo, e.name AS event_name, e.image_url AS event_image_url
 FROM featured_bookings b JOIN events e ON e.id = b.event_id
 WHERE b.organizer_id = $1::uuid AND b.status NOT IN ('expired', 'cancelled')
 ORDER BY b.created_at DESC LIMIT 100
@@ -558,6 +870,9 @@ func (q *Queries) MyAds(ctx context.Context, organizerID string) ([]MyAdsRow, er
 			&i.FeaturedBooking.ReviewNote,
 			&i.FeaturedBooking.ReviewedBy,
 			&i.FeaturedBooking.ReviewedAt,
+			&i.FeaturedBooking.BannerKobo,
+			&i.FeaturedBooking.RefundState,
+			&i.FeaturedBooking.RefundKobo,
 			&i.EventName,
 			&i.EventImageUrl,
 		); err != nil {
@@ -634,6 +949,18 @@ func (q *Queries) RefundsDue(ctx context.Context) ([]RefundsDueRow, error) {
 	return items, nil
 }
 
+const releaseBannerDays = `-- name: ReleaseBannerDays :exec
+WITH gone AS (
+    DELETE FROM featured_slots WHERE booking_id = $1::uuid AND format = 'banner' RETURNING day
+)
+UPDATE featured_days f SET taken = greatest(f.taken - 1, 0) FROM gone WHERE f.format = 'banner' AND f.day = gone.day
+`
+
+func (q *Queries) ReleaseBannerDays(ctx context.Context, bookingID string) error {
+	_, err := q.db.Exec(ctx, releaseBannerDays, bookingID)
+	return err
+}
+
 const releaseDays = `-- name: ReleaseDays :exec
 WITH gone AS (
     DELETE FROM featured_slots WHERE booking_id = $1::uuid RETURNING format, day
@@ -645,6 +972,63 @@ UPDATE featured_days f SET taken = greatest(f.taken - 1, 0) FROM gone WHERE f.fo
 func (q *Queries) ReleaseDays(ctx context.Context, bookingID string) error {
 	_, err := q.db.Exec(ctx, releaseDays, bookingID)
 	return err
+}
+
+const replaceBanner = `-- name: ReplaceBanner :one
+UPDATE featured_bookings SET banner_upload_id = $1::uuid, banner_url = $2::text,
+    review = 'waiting', reviewed_by = NULL, reviewed_at = NULL
+WHERE id = $3::uuid AND organizer_id = $4::uuid AND status = 'paid'
+  AND review IN ('waiting', 'refused') AND refund_state IS NULL AND first_day + days > $5::date
+RETURNING id, event_id, organizer_id, first_day, days, amount_kobo, currency, status, payment_reference, authorization_url, processor_fee_kobo, expires_at, paid_at, refund_attempts, created_at, formats, banner_upload_id, banner_url, review, review_note, reviewed_by, reviewed_at, banner_kobo, refund_state, refund_kobo
+`
+
+type ReplaceBannerParams struct {
+	UploadID    string
+	BannerUrl   string
+	BookingID   string
+	OrganizerID string
+	Today       time.Time
+}
+
+// A new picture from the organizer: back to waiting. Not for one that's
+// already approved, or whose run is over.
+func (q *Queries) ReplaceBanner(ctx context.Context, arg ReplaceBannerParams) (FeaturedBooking, error) {
+	row := q.db.QueryRow(ctx, replaceBanner,
+		arg.UploadID,
+		arg.BannerUrl,
+		arg.BookingID,
+		arg.OrganizerID,
+		arg.Today,
+	)
+	var i FeaturedBooking
+	err := row.Scan(
+		&i.ID,
+		&i.EventID,
+		&i.OrganizerID,
+		&i.FirstDay,
+		&i.Days,
+		&i.AmountKobo,
+		&i.Currency,
+		&i.Status,
+		&i.PaymentReference,
+		&i.AuthorizationUrl,
+		&i.ProcessorFeeKobo,
+		&i.ExpiresAt,
+		&i.PaidAt,
+		&i.RefundAttempts,
+		&i.CreatedAt,
+		&i.Formats,
+		&i.BannerUploadID,
+		&i.BannerUrl,
+		&i.Review,
+		&i.ReviewNote,
+		&i.ReviewedBy,
+		&i.ReviewedAt,
+		&i.BannerKobo,
+		&i.RefundState,
+		&i.RefundKobo,
+	)
+	return i, err
 }
 
 const reusableBanner = `-- name: ReusableBanner :one
@@ -666,6 +1050,80 @@ func (q *Queries) ReusableBanner(ctx context.Context, arg ReusableBannerParams) 
 	var banner_url string
 	err := row.Scan(&banner_url)
 	return banner_url, err
+}
+
+const reviewBanner = `-- name: ReviewBanner :one
+UPDATE featured_bookings b SET review = $1::text, review_note = $2::text,
+    reviewed_by = $3::uuid, reviewed_at = now()
+FROM events e
+WHERE b.id = $4::uuid AND b.status = 'paid' AND b.review IS NOT NULL AND b.refund_state IS NULL AND e.id = b.event_id
+RETURNING b.organizer_id, b.event_id, b.first_day, e.name AS event_name
+`
+
+type ReviewBannerParams struct {
+	Review     string
+	Note       string
+	ReviewerID string
+	BookingID  string
+}
+
+type ReviewBannerRow struct {
+	OrganizerID string
+	EventID     string
+	FirstDay    time.Time
+	EventName   string
+}
+
+// The team's answer. Not once the money is on its way back.
+func (q *Queries) ReviewBanner(ctx context.Context, arg ReviewBannerParams) (ReviewBannerRow, error) {
+	row := q.db.QueryRow(ctx, reviewBanner,
+		arg.Review,
+		arg.Note,
+		arg.ReviewerID,
+		arg.BookingID,
+	)
+	var i ReviewBannerRow
+	err := row.Scan(
+		&i.OrganizerID,
+		&i.EventID,
+		&i.FirstDay,
+		&i.EventName,
+	)
+	return i, err
+}
+
+const saveAdFormat = `-- name: SaveAdFormat :execrows
+UPDATE ad_formats SET places_per_day = $1, on_sale = $2, updated_at = now()
+WHERE format = $3
+`
+
+type SaveAdFormatParams struct {
+	PlacesPerDay int32
+	OnSale       bool
+	Format       string
+}
+
+func (q *Queries) SaveAdFormat(ctx context.Context, arg SaveAdFormatParams) (int64, error) {
+	result, err := q.db.Exec(ctx, saveAdFormat, arg.PlacesPerDay, arg.OnSale, arg.Format)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const saveAdPrices = `-- name: SaveAdPrices :exec
+INSERT INTO ad_prices (format, days, price_kobo)
+SELECT $1::text, p.days, p.price_kobo FROM jsonb_to_recordset($2::jsonb) AS p (days integer, price_kobo bigint)
+`
+
+type SaveAdPricesParams struct {
+	Format string
+	Prices []byte
+}
+
+func (q *Queries) SaveAdPrices(ctx context.Context, arg SaveAdPricesParams) error {
+	_, err := q.db.Exec(ctx, saveAdPrices, arg.Format, arg.Prices)
+	return err
 }
 
 const setBookingPayment = `-- name: SetBookingPayment :exec
@@ -713,6 +1171,30 @@ func (q *Queries) TakeDays(ctx context.Context, bookingID string) (TakeDaysRow, 
 	var i TakeDaysRow
 	err := row.Scan(&i.Wanted, &i.Taken)
 	return i, err
+}
+
+const teamEmails = `-- name: TeamEmails :many
+SELECT email::text FROM users WHERE is_admin AND deleted_at IS NULL
+`
+
+func (q *Queries) TeamEmails(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, teamEmails)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var email string
+		if err := rows.Scan(&email); err != nil {
+			return nil, err
+		}
+		items = append(items, email)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const unpaidOnSameDays = `-- name: UnpaidOnSameDays :many

@@ -27,6 +27,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"github.com/use-vera/backend/internal/admin"
 	"github.com/use-vera/backend/internal/assistant"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/config"
@@ -166,6 +167,7 @@ func New(t *testing.T) *App {
 	}
 	gateway := payments.NewGateway(paystackClient, pool, cipher, true)
 	featuredService := featured.NewService(pool, gateway, []string{"vera://checkout/done"})
+	featuredService.SetTeam(featured.Team{Notifier: notifyService, Emails: box, AdminURL: "https://admin.example.com"})
 	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: gateway, Notifier: notifyService, Emails: box, ReturnURLs: []string{"vera://checkout/done"}})
 	var togetherService *together.Service
 	ticketsService, err := tickets.NewService(tickets.Options{
@@ -207,6 +209,7 @@ func New(t *testing.T) *App {
 	ticketsHandlers := tickets.NewHandlers(ticketsService, tokens, revocations, limiter)
 	doorHandlers := door.NewHandlers(door.NewService(pool, ticketKey), tokens, revocations, limiter)
 	walletHandlers := wallet.NewHandlers(walletService, tokens, revocations, limiter)
+	guard := admin.NewGuard(pool, tokens, revocations)
 	featuredHandlers := featured.NewHandlers(featuredService, tokens, revocations, limiter)
 	vendorsHandlers := vendors.NewHandlers(vendorsService, tokens, revocations, limiter)
 	hubCtx, stopHub := context.WithCancel(context.Background())
@@ -240,7 +243,7 @@ func New(t *testing.T) *App {
 			// One proxy hop, so a test can say which network a request comes from
 			// with X-Forwarded-For; without the header it's the test client's address.
 			Config: &config.Config{Env: config.Test, MaxBodyBytes: 1 << 20, SlowRequest: time.Minute, MaxQueries: 3, MaxWriteQueries: 8, TrustedProxyHops: 1},
-			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes, paymentsHandlers.Routes},
+			Routes: []func(chi.Router){handlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, guard.Routes, featuredHandlers.TeamRoutes(guard), notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes, paymentsHandlers.Routes},
 		}),
 	}
 }

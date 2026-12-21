@@ -157,7 +157,7 @@ func (s *Service) Promote(ctx context.Context, organizer auth.Principal, eventID
 	if err != nil {
 		return Booking{}, err
 	}
-	var amount int64
+	var amount, bannerKobo int64
 	for _, name := range picked {
 		i := slices.IndexFunc(formats, func(f Format) bool { return f.Format == name })
 		if i < 0 {
@@ -171,6 +171,9 @@ func (s *Service) Promote(ctx context.Context, organizer auth.Principal, eventID
 			return Booking{}, invalid("days", "Pick one of the lengths on offer.")
 		}
 		amount += price
+		if name == FormatBanner {
+			bannerKobo = price
+		}
 	}
 	first := today(s.now())
 	if slices.Contains(picked, FormatBanner) {
@@ -188,7 +191,7 @@ func (s *Service) Promote(ctx context.Context, organizer auth.Principal, eventID
 		return Booking{}, invalid("bannerUploadId", "A banner needs a picture, and only a banner has one.")
 	}
 	return s.place(ctx, organizer, eventID, order{
-		formats: picked, first: first, days: in.Days, amountKobo: amount, bannerUploadID: in.BannerUploadID, returnURL: in.ReturnURL, payWith: in.PayWith,
+		formats: picked, first: first, days: in.Days, amountKobo: amount, bannerKobo: bannerKobo, bannerUploadID: in.BannerUploadID, returnURL: in.ReturnURL, payWith: in.PayWith,
 	})
 }
 
@@ -238,6 +241,7 @@ type order struct {
 	first          time.Time
 	days           int
 	amountKobo     int64
+	bannerKobo     int64
 	bannerUploadID string
 	returnURL      string
 	payWith        payments.Choice
@@ -295,7 +299,7 @@ func (s *Service) place(ctx context.Context, organizer auth.Principal, eventID s
 	queries := s.queries.WithTx(tx)
 	params := featureddb.CreateBookingParams{
 		EventID: eventID, OrganizerID: organizer.UserID, FirstDay: o.first, Days: int32(o.days), // #nosec G115 -- 1..30
-		AmountKobo: o.amountKobo, PaymentReference: reference, ExpiresAt: s.now().Add(holdFor), Formats: o.formats,
+		AmountKobo: o.amountKobo, PaymentReference: reference, ExpiresAt: s.now().Add(holdFor), Formats: o.formats, BannerKobo: o.bannerKobo,
 	}
 	if banner != nil {
 		params.BannerUploadID, params.BannerUrl = &o.bannerUploadID, &banner.url
@@ -450,7 +454,8 @@ type Ad struct {
 	LastDay       string `json:"lastDay"`
 	// State: paying, in_review or refused (a banner alone, waiting on the
 	// team or turned down), scheduled, live, ended, or refunding / refunded
-	// for one whose days were gone by the time it was paid for. When both
+	// for one whose days were gone by the time it was paid for, or a banner
+	// that never ran. When both
 	// formats were bought, this is the featured one's; review has the banner's.
 	State string `json:"state"`
 }
@@ -465,6 +470,12 @@ func adState(b featureddb.FeaturedBooking, now time.Time) string {
 		return "refunded"
 	}
 	day := today(now)
+	if b.RefundState != nil && !slices.Contains(b.Formats, FormatFeatured) {
+		if *b.RefundState == "sent" {
+			return "refunded"
+		}
+		return "refunding"
+	}
 	ended := day.After(b.FirstDay.AddDate(0, 0, int(b.Days)-1))
 	bannerOnly := b.Review != nil && !slices.Contains(b.Formats, FormatFeatured)
 	switch {
@@ -480,6 +491,11 @@ func adState(b featureddb.FeaturedBooking, now time.Time) string {
 	return "live"
 }
 
+func presentAd(b featureddb.FeaturedBooking, eventName, eventImage string, now time.Time) Ad {
+	return Ad{Booking: present(b), EventName: eventName, EventImageURL: eventImage,
+		LastDay: b.FirstDay.AddDate(0, 0, int(b.Days)-1).Format(time.DateOnly), State: adState(b, now)}
+}
+
 // Ads lists what an organizer has bought across their events, newest first.
 func (s *Service) Ads(ctx context.Context, organizer auth.Principal) ([]Ad, error) {
 	rows, err := s.queries.MyAds(ctx, organizer.UserID)
@@ -490,8 +506,7 @@ func (s *Service) Ads(ctx context.Context, organizer auth.Principal) ([]Ad, erro
 	out := make([]Ad, 0, len(rows))
 	for _, row := range rows {
 		b := row.FeaturedBooking
-		out = append(out, Ad{Booking: present(b), EventName: row.EventName, EventImageURL: row.EventImageUrl,
-			LastDay: b.FirstDay.AddDate(0, 0, int(b.Days)-1).Format(time.DateOnly), State: adState(b, now)})
+		out = append(out, presentAd(b, row.EventName, row.EventImageUrl, now))
 	}
 	return out, nil
 }

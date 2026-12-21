@@ -19,6 +19,7 @@ services:
     environment:
       API_DOMAIN: ${API_DOMAIN:?set API_DOMAIN in deploy/.env}
       WEB_DOMAIN: ${WEB_DOMAIN:?set WEB_DOMAIN in deploy/.env}
+      ADMIN_DOMAIN: ${ADMIN_DOMAIN:-admin.localhost}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
       - caddy_data:/data
@@ -73,6 +74,16 @@ services:
       CHECKOUT_RETURN_URL: https://${WEB_DOMAIN}/checkout/done
     depends_on:
       - api
+
+  # The team's admin, only started with COMPOSE_PROFILES=admin in deploy/.env.
+  admin:
+    build: ${ADMIN_SOURCE:-../../admin}
+    restart: unless-stopped
+    environment:
+      BACKEND_API_URL: http://api:8080/v2
+    depends_on:
+      - api
+    profiles: ["admin"]
 
 volumes:
   caddy_data:

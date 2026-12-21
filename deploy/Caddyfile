@@ -10,3 +10,9 @@
 	encode zstd gzip
 	reverse_proxy web:3000
 }
+
+# The team's admin. Without ADMIN_DOMAIN it answers to nobody outside.
+{$ADMIN_DOMAIN} {
+	encode zstd gzip
+	reverse_proxy admin:3000
+}

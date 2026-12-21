@@ -45,6 +45,8 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Get("/ads/options", h.options)
 		r.With(h.limiter.Middleware(limitBook, principalKey)).Post("/events/{eventID}/ads", h.promote)
 		r.Get("/me/ads", h.ads)
+		r.With(h.limiter.Middleware(limitBook, principalKey)).Put("/ads/{bookingID}/banner", h.replaceBanner)
+		r.Post("/ads/{bookingID}/refund", h.giveBack)
 		r.Get("/featured/availability", h.availability)
 		r.With(h.limiter.Middleware(limitBook, principalKey)).Post("/events/{eventID}/featured", h.book)
 		r.Get("/events/{eventID}/featured", h.bookings)

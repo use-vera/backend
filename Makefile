@@ -8,7 +8,7 @@ MIGRATIONS := db/migrations
 # one the app uses.
 TEST_DATABASE_URL ?= postgres://vera:vera@localhost:5544/vera_test?sslmode=disable
 
-.PHONY: up down keys migrate migrate-test migrate-down migrate-status sqlc run worker test test-integration check
+.PHONY: up down keys migrate migrate-test migrate-down migrate-status sqlc run worker admin test test-integration check
 
 up: ## Start local Postgres and Redis
 	docker compose up -d --wait
@@ -41,6 +41,9 @@ run: ## Run the API
 
 worker: ## Run the background worker
 	go run ./cmd/worker
+
+admin: ## Who may use the admin: make admin DO="grant ada@example.com" (or revoke, or list)
+	go run ./cmd/admin $(or $(DO),list)
 
 test: ## Unit tests
 	go test -race ./...

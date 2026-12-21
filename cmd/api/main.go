@@ -15,6 +15,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
+	"github.com/use-vera/backend/internal/admin"
 	"github.com/use-vera/backend/internal/assistant"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/config"
@@ -105,6 +106,7 @@ func run() error {
 	}
 	gateway := payments.NewGateway(paystackClient, pool, cipher, cfg.SavedCards)
 	featuredService := featured.NewService(pool, gateway, cfg.CheckoutReturnURLs)
+	featuredService.SetTeam(featured.Team{Notifier: notifyService, Emails: queue, AdminURL: cfg.AdminURL})
 	vendorsService := vendors.NewService(vendors.Options{Pool: pool, Paystack: gateway, Notifier: notifyService, Emails: queue, ReturnURLs: cfg.CheckoutReturnURLs})
 	// Built once tickets exists (it sends Together's tickets); the payment
 	// webhook reaches it through the closure below.
@@ -144,6 +146,7 @@ func run() error {
 	pagesHandlers := pages.NewHandlers(pages.NewService(pool, eventsService), tokens, revocations, limiter)
 	ticketsHandlers := tickets.NewHandlers(ticketsService, tokens, revocations, limiter)
 	walletHandlers := wallet.NewHandlers(walletService, tokens, revocations, limiter)
+	guard := admin.NewGuard(pool, tokens, revocations)
 	featuredHandlers := featured.NewHandlers(featuredService, tokens, revocations, limiter)
 	paymentsHandlers := payments.NewHandlers(gateway, tokens, revocations, limiter)
 	vendorsHandlers := vendors.NewHandlers(vendorsService, tokens, revocations, limiter)
@@ -179,7 +182,7 @@ func run() error {
 		Handler: server.NewRouter(server.Deps{
 			Config: cfg,
 			Checks: map[string]server.Pinger{"postgres": postgresCheck{pool}, "redis": redisCheck{cache}},
-			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, placesHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes, paymentsHandlers.Routes},
+			Routes: []func(chi.Router){identityHandlers.Routes, peopleHandlers.Routes, eventsHandlers.Routes, discoveryHandlers.Routes, pagesHandlers.Routes, ticketsHandlers.Routes, doorHandlers.Routes, walletHandlers.Routes, featuredHandlers.Routes, guard.Routes, featuredHandlers.TeamRoutes(guard), placesHandlers.Routes, notifyHandlers.Routes, realtimeHandlers.Routes, messagingHandlers.Routes, uploadsHandlers.Routes, feedHandlers.Routes, togetherHandlers.Routes, assistantHandlers.Routes, safetyHandlers.Routes, vendorsHandlers.Routes, paymentsHandlers.Routes},
 		}),
 		// Without these a slow or stalled client can hold a connection open forever.
 		ReadHeaderTimeout: 5 * time.Second,

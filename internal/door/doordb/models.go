@@ -410,6 +410,9 @@ type FeaturedBooking struct {
 	ReviewNote       string
 	ReviewedBy       *string
 	ReviewedAt       *time.Time
+	BannerKobo       int64
+	RefundState      *string
+	RefundKobo       int64
 }
 
 type FeaturedDay struct {

@@ -1931,6 +1931,109 @@ paths:
       responses:
         "201": { description: "booking (with authorizationUrl)" }
 
+  /v2/ads/{bookingId}/banner:
+    put:
+      summary: Send a new banner picture (organizer)
+      description: >
+        For one that's waiting or was refused; the team looks at it afresh. BANNER_FIXED once it's approved, over, or being refunded.
+      parameters:
+        - { name: bookingId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                bannerUploadId: { type: string, format: uuid }
+      responses:
+        "200": { description: "booking" }
+
+  /v2/ads/{bookingId}/refund:
+    post:
+      summary: Take the money back for a refused banner (organizer)
+      description: >
+        The banner's price only: a featured place bought with it keeps running. A banner whose days pass without being approved is refunded by itself.
+      parameters:
+        - { name: bookingId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "booking" }
+
+  /v2/admin/me:
+    get:
+      summary: Who I am on the Vera team
+      description: Team only (users.is_admin, set with cmd/admin). Everyone else gets NOT_ADMIN, here and on every /v2/admin route.
+      responses:
+        "200": { description: "user" }
+
+  /v2/admin/ads:
+    get:
+      summary: Promoted events, for the team
+      parameters:
+        - { name: show, in: query, schema: { type: string, enum: [waiting, live, scheduled, ended, all], default: waiting } }
+      responses:
+        "200": { description: "items, totals" }
+
+  /v2/admin/ads/{bookingId}:
+    get:
+      summary: One promoted event, for the team
+      parameters:
+        - { name: bookingId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "ad" }
+
+  /v2/admin/ads/{bookingId}/review:
+    post:
+      summary: Approve or refuse a banner
+      description: A refusal needs a note, which the organizer is sent. An answer can be changed until the money goes back.
+      parameters:
+        - { name: bookingId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                decision: { type: string, enum: [approve, refuse] }
+                note: { type: string, maxLength: 300 }
+      responses:
+        "200": { description: "ad" }
+
+  /v2/admin/ads/settings:
+    get:
+      summary: Places, prices and what's on sale
+      responses:
+        "200": { description: "formats, lengths" }
+
+  /v2/admin/ads/settings/{format}:
+    put:
+      summary: Change a format's places, prices or whether it's on sale
+      description: One price each for 1, 3, 7, 14 and 30 days, in whole naira. Runs already bought keep their price and place.
+      parameters:
+        - { name: format, in: path, required: true, schema: { type: string, enum: [featured, banner] } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                placesPerDay: { type: integer, minimum: 1, maximum: 50 }
+                onSale: { type: boolean }
+                prices:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      days: { type: integer }
+                      priceKobo: { type: integer }
+      responses:
+        "200": { description: "formats, lengths" }
+
   /v2/me/ads:
     get:
       summary: Everything I've bought to promote my events, newest first
