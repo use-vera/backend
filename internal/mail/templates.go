@@ -18,6 +18,10 @@ var layout = template.Must(template.New("layout").Parse(`<!doctype html>
 <p style="font-size:26px;font-weight:800;line-height:1.1;margin:0 0 16px">{{.Heading}}</p>
 <p style="font-size:16px;line-height:1.5;margin:0 0 24px;white-space:pre-line">{{.Body}}</p>
 {{if .Code}}<p style="font-size:36px;font-weight:800;letter-spacing:6px;background:#16150F;color:#F5F3EF;border-radius:16px;padding:20px;text-align:center;margin:0 0 24px">{{.Code}}</p>{{end}}
+{{if .Figures}}<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="margin:0 0 24px">{{range .Figures}}<tr>
+<td style="padding:12px 0;border-top:1px solid #E1DDD1;font-size:15px;color:#7A786C">{{.Label}}</td>
+<td align="right" style="padding:12px 0;border-top:1px solid #E1DDD1;font-size:18px;font-weight:800">{{.Value}}</td>
+</tr>{{end}}</table>{{end}}
 {{range .Tickets}}<div style="background:#FFFFFF;border-radius:24px;padding:24px;text-align:center;margin:0 0 16px">
 <img src="{{.Image}}" width="240" height="240" alt="Entry code {{.Code}}" style="display:block;margin:0 auto 12px">
 <p style="font-size:22px;font-weight:800;margin:0 0 4px;color:#16150F">{{.Code}}</p>
@@ -29,7 +33,10 @@ var layout = template.Must(template.New("layout").Parse(`<!doctype html>
 type layoutData struct {
 	Heading, Body, Code, Footnote string
 	Tickets                       []layoutTicket
+	Figures                       []layoutFigure
 }
+
+type layoutFigure struct{ Label, Value string }
 
 type layoutTicket struct {
 	// Image is a cid: address, which html/template would otherwise drop.
@@ -268,6 +275,37 @@ func BannerWaiting(to, eventName, organizer, firstDay, link string) Message {
 		layoutData{Heading: "a banner is waiting.", Body: body, Footnote: "You're getting this because you're on the Vera team."},
 		body)
 }
+
+// AdReport is how an ad did, for the email when its run ends.
+type AdReport struct {
+	Event, Ran, Spent, Sales                        string
+	Impressions, Clicks, Visits, Purchases, Tickets int64
+}
+
+// AdResults sends an organizer how their ad did.
+func AdResults(to string, r AdReport) Message {
+	rate := "0%"
+	if r.Impressions > 0 {
+		rate = fmt.Sprintf("%.1f%%", float64(r.Clicks)/float64(r.Impressions)*100)
+	}
+	figures := []layoutFigure{
+		{"Impressions", Count(r.Impressions)}, {"Clicks", Count(r.Clicks)}, {"Click-through rate", rate},
+		{"Event page visits", Count(r.Visits)}, {"Ticket purchases", Count(r.Purchases)}, {"Tickets sold", Count(r.Tickets)},
+		{"Sales from it", r.Sales}, {"You spent", r.Spent},
+	}
+	body := fmt.Sprintf("Your promotion for %s ran %s. Here's what it did.", r.Event, r.Ran)
+	footnote := "A purchase counts when someone came through your promotion in the 7 days before they bought. Open Promotions in Vera to see it day by day."
+	lines := make([]string, 0, len(figures))
+	for _, f := range figures {
+		lines = append(lines, f.Label+": "+f.Value)
+	}
+	return render(to, "How your promotion for "+r.Event+" did",
+		layoutData{Heading: "your promotion's results.", Body: body, Figures: figures, Footnote: footnote},
+		body+"\n\n"+strings.Join(lines, "\n")+"\n\n"+footnote)
+}
+
+// Count is a number with its thousands marked: 12,480.
+func Count(n int64) string { return strings.TrimPrefix(Naira(n*100), "₦") }
 
 // StallInvitation tells a vendor an organiser wants them at an event.
 func StallInvitation(to, eventName, stallName, cost, note, payBy string) Message {

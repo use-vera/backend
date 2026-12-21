@@ -91,6 +91,35 @@ func (s *Service) Count(ctx context.Context, viewer auth.Principal, seen []Seen)
 	if err != nil {
 		return err
 	}
-	_, err = s.queries.CountAds(ctx, featureddb.CountAdsParams{Seen: encoded, ViewerID: optionalID(viewer)})
-	return err
+	if _, err = s.queries.CountAds(ctx, featureddb.CountAdsParams{Seen: encoded, ViewerID: optionalID(viewer)}); err != nil {
+		return err
+	}
+	return nil
+}
+
+// Visit is someone reaching an event's page through its ad.
+type Visit struct {
+	AdID   string `json:"adId"`
+	Format string `json:"format"`
+	// VisitorID is made up by the phone or browser, and stays the same on it.
+	VisitorID string `json:"visitorId"`
+	// Arrived is false when they were already here and have just signed in:
+	// that isn't another visit, but it says whose the last one was.
+	Arrived bool `json:"arrived"`
+}
+
+// Visited counts it, once a person a day.
+func (s *Service) Visited(ctx context.Context, viewer auth.Principal, v Visit) error {
+	if !uuidLike.MatchString(v.AdID) || !uuidLike.MatchString(v.VisitorID) || (v.Format != FormatFeatured && v.Format != FormatBanner) {
+		return invalid("adId", "That isn't a visit from an ad.")
+	}
+	if v.Arrived {
+		if err := s.queries.AddVisit(ctx, featureddb.AddVisitParams{AdID: v.AdID, Format: v.Format, Visitor: v.VisitorID, ViewerID: optionalID(viewer)}); err != nil {
+			return err
+		}
+	}
+	if viewer.UserID == "" {
+		return nil
+	}
+	return s.queries.ClaimVisits(ctx, featureddb.ClaimVisitsParams{ViewerID: viewer.UserID, Visitor: v.VisitorID})
 }

@@ -321,7 +321,7 @@ func (s *Service) confirm(ctx context.Context, txn paystack.Transaction) (string
 			paidAt = s.now()
 		}
 		err = queries.MarkBookingPaid(ctx, featureddb.MarkBookingPaidParams{BookingID: booking.ID, PaidAt: paidAt, ProcessorFeeKobo: fee})
-		if err == nil && booking.Review != nil {
+		if err == nil && booking.Review != nil && *booking.Review == "waiting" {
 			err = s.askTeam(ctx, tx, booking.ID, booking.FirstDay)
 		}
 	} else {

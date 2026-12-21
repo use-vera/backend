@@ -1870,6 +1870,27 @@ paths:
       responses:
         "200": { description: "items, rotateSeconds" }
 
+  /v2/ads/visits:
+    post:
+      summary: Report reaching an event's page through its ad
+      description: >
+        Counts once a person a day. visitorId is a UUID the phone or browser makes up and keeps. Send arrived false after signing in on the same page, so what they buy is put down to the ad they came through. An organizer's own don't count.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [adId, format, visitorId, arrived]
+              properties:
+                adId: { type: string, format: uuid }
+                format: { type: string, enum: [featured, banner] }
+                visitorId: { type: string, format: uuid }
+                arrived: { type: boolean }
+      responses:
+        "200": { description: "counted" }
+
   /v2/ads/seen:
     post:
       summary: Report promoted events seen and opened
@@ -1926,6 +1947,8 @@ paths:
                 firstDay: { type: string, format: date }
                 days: { type: integer }
                 bannerUploadId: { type: string, format: uuid }
+                bannerPosition: { type: number, minimum: 0, maximum: 1, description: "Crops a picture that is not 2:1: where the frame sits along it, 0 for the left or top." }
+                renewsId: { type: string, format: uuid, description: An earlier ad of yours for this event; its approved banner runs again without another review. }
                 returnUrl: { type: string }
                 payWith: { $ref: "#/components/schemas/PayWith" }
       responses:
@@ -1947,6 +1970,7 @@ paths:
               additionalProperties: false
               properties:
                 bannerUploadId: { type: string, format: uuid }
+                bannerPosition: { type: number, minimum: 0, maximum: 1, description: "Crops a picture that is not 2:1: where the frame sits along it, 0 for the left or top." }
       responses:
         "200": { description: "booking" }
 
@@ -2038,9 +2062,18 @@ paths:
     get:
       summary: Everything I've bought to promote my events, newest first
       description: >
-        Bookings with eventName, lastDay, formats, review (waiting, approved, refused) and state (paying, in_review, refused, scheduled, live, ended, refunding, refunded).
+        Bookings with eventName, eventStartsAt, eventCity, lastDay, views, clicks, visits (people who reached the event page through it), purchases, ticketsSold and salesKobo (by people who came through it in the week before buying), canRenew, formats, review (waiting, approved, refused) and state (paying, in_review, refused, scheduled, live, ended, refunding, refunded).
       responses:
         "200": { description: "items" }
+
+  /v2/me/ads/{bookingId}:
+    get:
+      summary: One of my ads in full, by format and by day
+      parameters:
+        - { name: bookingId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: "ad, and insights: formats (spentKobo and results each) and days (views, clicks, visits, purchases)" }
+        "404": { description: "FEATURED_BOOKING_NOT_FOUND" }
 
   /v2/featured/availability:
     get:

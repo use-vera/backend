@@ -27,7 +27,7 @@ INSERT INTO featured_bookings (event_id, organizer_id, first_day, days, amount_k
     formats, banner_upload_id, banner_url, banner_kobo, review)
 VALUES (sqlc.arg('event_id'), sqlc.arg('organizer_id'), sqlc.arg('first_day'), sqlc.arg('days'), sqlc.arg('amount_kobo'),
     sqlc.arg('payment_reference'), sqlc.arg('expires_at'), sqlc.arg('formats')::text[], sqlc.narg('banner_upload_id'), sqlc.narg('banner_url'), sqlc.arg('banner_kobo'),
-    CASE WHEN sqlc.narg('banner_url')::text IS NOT NULL THEN 'waiting' END)
+    sqlc.narg('review'))
 RETURNING *;
 
 -- name: LockOrganizerAds :exec
@@ -85,9 +85,19 @@ ORDER BY created_at DESC LIMIT 1;
 -- name: MyAds :many
 -- An organizer's bookings across their events, newest first. Ones that were
 -- never paid for are left out.
-SELECT sqlc.embed(b), e.name AS event_name, e.image_url AS event_image_url
+SELECT sqlc.embed(b), e.name AS event_name, e.image_url AS event_image_url, e.status AS event_status,
+    COALESCE((SELECT max(d.ends_at) FROM event_occurrences d WHERE d.event_id = e.id AND d.status = 'scheduled'), e.ends_at)::timestamptz AS event_ends_at,
+    COALESCE((SELECT min(d.starts_at) FROM event_occurrences d WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()), e.starts_at)::timestamptz AS event_starts_at,
+    e.city AS event_city,
+    COALESCE(t.views, 0)::bigint AS views, COALESCE(t.clicks, 0)::bigint AS clicks,
+    COALESCE(came.visits, 0)::bigint AS visits, COALESCE(sold.purchases, 0)::bigint AS purchases,
+    COALESCE(sold.tickets, 0)::bigint AS tickets_sold, COALESCE(sold.kobo, 0)::bigint AS sales_kobo
 FROM featured_bookings b JOIN events e ON e.id = b.event_id
+LEFT JOIN LATERAL (SELECT sum(s.views) AS views, sum(s.clicks) AS clicks FROM ad_stats s WHERE s.booking_id = b.id) t ON true
+LEFT JOIN LATERAL (SELECT count(DISTINCT COALESCE(v.user_id, v.visitor)) AS visits FROM ad_visits v WHERE v.booking_id = b.id) came ON true
+LEFT JOIN LATERAL (SELECT count(*) AS purchases, sum(a.quantity) AS tickets, sum(a.total_kobo) AS kobo FROM ad_sales a WHERE a.booking_id = b.id) sold ON true
 WHERE b.organizer_id = sqlc.arg('organizer_id')::uuid AND b.status NOT IN ('expired', 'cancelled')
+  AND (sqlc.narg('booking_id')::uuid IS NULL OR b.id = sqlc.narg('booking_id')::uuid)
 ORDER BY b.created_at DESC LIMIT 100;
 
 -- name: ReleaseDays :exec
@@ -193,12 +203,16 @@ ON CONFLICT (day, booking_id, format) DO UPDATE SET views = ad_stats.views + exc
 -- and how it has done. Ones waiting for review come soonest first.
 SELECT sqlc.embed(b), e.name AS event_name, e.image_url AS event_image_url, e.status AS event_status, e.city AS event_city,
     u.full_name AS organizer_name, u.email AS organizer_email, r.full_name AS reviewer_name,
-    COALESCE(t.views, 0)::bigint AS views, COALESCE(t.clicks, 0)::bigint AS clicks
+    COALESCE(t.views, 0)::bigint AS views, COALESCE(t.clicks, 0)::bigint AS clicks,
+    COALESCE(came.visits, 0)::bigint AS visits, COALESCE(sold.purchases, 0)::bigint AS purchases,
+    COALESCE(sold.tickets, 0)::bigint AS tickets_sold, COALESCE(sold.kobo, 0)::bigint AS sales_kobo
 FROM featured_bookings b
 JOIN events e ON e.id = b.event_id
 JOIN users u ON u.id = b.organizer_id
 LEFT JOIN users r ON r.id = b.reviewed_by
 LEFT JOIN LATERAL (SELECT sum(s.views) AS views, sum(s.clicks) AS clicks FROM ad_stats s WHERE s.booking_id = b.id) t ON true
+LEFT JOIN LATERAL (SELECT count(DISTINCT COALESCE(v.user_id, v.visitor)) AS visits FROM ad_visits v WHERE v.booking_id = b.id) came ON true
+LEFT JOIN LATERAL (SELECT count(*) AS purchases, sum(a.quantity) AS tickets, sum(a.total_kobo) AS kobo FROM ad_sales a WHERE a.booking_id = b.id) sold ON true
 WHERE b.status IN ('paid', 'refund_due', 'refunded')
   AND (sqlc.narg('booking_id')::uuid IS NULL OR b.id = sqlc.narg('booking_id')::uuid)
   AND CASE sqlc.arg('showing')::text
@@ -292,3 +306,93 @@ DELETE FROM ad_prices WHERE format = $1;
 -- name: SaveAdPrices :exec
 INSERT INTO ad_prices (format, days, price_kobo)
 SELECT sqlc.arg('format')::text, p.days, p.price_kobo FROM jsonb_to_recordset(sqlc.arg('prices')::jsonb) AS p (days integer, price_kobo bigint);
+
+-- name: AddVisit :exec
+-- Someone reached the event's page through its ad. Only for a place showing
+-- today, never its own organizer, and once a person a day.
+INSERT INTO ad_visits (booking_id, format, visitor, day, user_id)
+SELECT s.booking_id, s.format, sqlc.arg('visitor')::uuid, s.day, sqlc.narg('viewer_id')::uuid
+FROM featured_slots s JOIN featured_bookings b ON b.id = s.booking_id AND b.status = 'paid' AND (s.format <> 'banner' OR b.review = 'approved')
+WHERE s.booking_id = sqlc.arg('ad_id')::uuid AND s.format = sqlc.arg('format')::text AND s.day = (now() AT TIME ZONE 'Africa/Lagos')::date
+  AND (sqlc.narg('viewer_id')::uuid IS NULL OR b.organizer_id <> sqlc.narg('viewer_id')::uuid)
+ON CONFLICT (booking_id, format, visitor, day) DO UPDATE SET user_id = COALESCE(ad_visits.user_id, excluded.user_id);
+
+-- name: ClaimVisits :exec
+-- They signed in after arriving, as people do to buy: the visits they made
+-- this week are theirs.
+UPDATE ad_visits v SET user_id = sqlc.arg('viewer_id')::uuid
+FROM featured_bookings b
+WHERE v.visitor = sqlc.arg('visitor')::uuid AND v.user_id IS NULL AND v.visited_at > now() - interval '7 days'
+  AND b.id = v.booking_id AND b.organizer_id <> sqlc.arg('viewer_id')::uuid;
+
+-- name: AdFormatResults :many
+-- How each format of one ad has done.
+SELECT f.format::text AS format,
+    COALESCE((SELECT sum(s.views) FROM ad_stats s WHERE s.booking_id = b.id AND s.format = f.format), 0)::bigint AS views,
+    COALESCE((SELECT sum(s.clicks) FROM ad_stats s WHERE s.booking_id = b.id AND s.format = f.format), 0)::bigint AS clicks,
+    (SELECT count(DISTINCT COALESCE(v.user_id, v.visitor)) FROM ad_visits v WHERE v.booking_id = b.id AND v.format = f.format)::bigint AS visits,
+    COALESCE(a.purchases, 0)::bigint AS purchases, COALESCE(a.tickets, 0)::bigint AS tickets_sold, COALESCE(a.kobo, 0)::bigint AS sales_kobo
+FROM featured_bookings b CROSS JOIN LATERAL unnest(b.formats) AS f (format)
+LEFT JOIN LATERAL (SELECT count(*) AS purchases, sum(x.quantity) AS tickets, sum(x.total_kobo) AS kobo
+                   FROM ad_sales x WHERE x.booking_id = b.id AND x.format = f.format) a ON true
+WHERE b.id = sqlc.arg('booking_id')::uuid
+ORDER BY f.format;
+
+-- name: AdDayResults :many
+-- One ad day by day, from its first to today, and on for the week after its
+-- last in which it can still bring a sale.
+SELECT d.day::date AS day,
+    COALESCE((SELECT sum(s.views) FROM ad_stats s WHERE s.booking_id = b.id AND s.day = d.day), 0)::bigint AS views,
+    COALESCE((SELECT sum(s.clicks) FROM ad_stats s WHERE s.booking_id = b.id AND s.day = d.day), 0)::bigint AS clicks,
+    (SELECT count(DISTINCT COALESCE(v.user_id, v.visitor)) FROM ad_visits v WHERE v.booking_id = b.id AND v.day = d.day)::bigint AS visits,
+    (SELECT count(*) FROM ad_sales a WHERE a.booking_id = b.id AND (a.created_at AT TIME ZONE 'Africa/Lagos')::date = d.day)::bigint AS purchases
+FROM featured_bookings b
+CROSS JOIN LATERAL generate_series(b.first_day, least(b.first_day + b.days + 6, sqlc.arg('today')::date), interval '1 day') AS d (day)
+WHERE b.id = sqlc.arg('booking_id')::uuid
+ORDER BY 1;
+
+-- name: BannerToRenew :one
+-- An approved banner of theirs for the same event: running it again needs no
+-- second look.
+SELECT banner_url::text AS banner_url, banner_upload_id FROM featured_bookings
+WHERE id = sqlc.arg('booking_id')::uuid AND organizer_id = sqlc.arg('organizer_id')::uuid AND event_id = sqlc.arg('event_id')::uuid
+  AND status = 'paid' AND review = 'approved' AND banner_url IS NOT NULL;
+
+-- name: AdsStarted :many
+-- Runs that are showing, so their organizer hears it once. booked_ahead is
+-- false when they paid the same day: they've just been told.
+UPDATE featured_bookings b SET started_told_at = now()
+FROM events e
+WHERE b.id IN (SELECT x.id FROM featured_bookings x
+               WHERE x.status = 'paid' AND x.started_told_at IS NULL AND x.first_day <= sqlc.arg('today')::date AND x.first_day + x.days > sqlc.arg('today')::date
+                 AND ('featured' = ANY (x.formats) OR x.review = 'approved')
+               LIMIT 200 FOR UPDATE SKIP LOCKED)
+  AND e.id = b.event_id
+RETURNING b.id, b.organizer_id, b.event_id, e.name AS event_name, (b.first_day + b.days - 1)::date AS last_day,
+    ((b.paid_at AT TIME ZONE 'Africa/Lagos')::date < b.first_day)::boolean AS booked_ahead;
+
+-- name: AdsEnding :many
+-- Runs about to end: the day before their last, or on it for one of a day or
+-- two. can_renew says whether the event goes on after.
+UPDATE featured_bookings b SET ending_told_at = now()
+FROM events e
+WHERE b.id IN (SELECT x.id FROM featured_bookings x
+               WHERE x.status = 'paid' AND x.ending_told_at IS NULL AND ('featured' = ANY (x.formats) OR x.review = 'approved')
+                 AND ((x.days >= 3 AND x.first_day + x.days - 1 = sqlc.arg('today')::date + 1)
+                      OR (sqlc.arg('last_days')::boolean AND x.days < 3 AND x.first_day + x.days - 1 = sqlc.arg('today')::date))
+               LIMIT 200 FOR UPDATE SKIP LOCKED)
+  AND e.id = b.event_id
+RETURNING b.id, b.organizer_id, b.event_id, e.name AS event_name, (b.days < 3)::boolean AS ends_today,
+    (e.status = 'published' AND (SELECT max(d.ends_at) FROM event_occurrences d WHERE d.event_id = e.id AND d.status = 'scheduled')
+        > (b.first_day + b.days)::timestamp AT TIME ZONE 'Africa/Lagos')::boolean AS can_renew;
+
+-- name: AdsOver :many
+-- Runs that have ended, to send their organizer how it went.
+UPDATE featured_bookings b SET results_sent_at = now()
+FROM users u
+WHERE b.id IN (SELECT x.id FROM featured_bookings x
+               WHERE x.status = 'paid' AND x.results_sent_at IS NULL AND x.first_day + x.days <= sqlc.arg('today')::date
+                 AND ('featured' = ANY (x.formats) OR x.review = 'approved')
+               LIMIT 50 FOR UPDATE SKIP LOCKED)
+  AND u.id = b.organizer_id
+RETURNING b.id, b.organizer_id, b.event_id, u.email::text AS email;

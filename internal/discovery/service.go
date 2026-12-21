@@ -4,6 +4,7 @@
 package discovery
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -22,7 +23,20 @@ import (
 	"github.com/use-vera/backend/internal/people"
 )
 
-const homeAhead = 21 * 24 * time.Hour
+const homeAhead = 60 * 24 * time.Hour
+
+// soon puts what's near first: the next 7 days, then up to 30, then later.
+// What someone likes, or what's popular, decides within each. Paid places
+// don't go by this: they keep theirs however far off the event is.
+func soon(startsAt, now time.Time) int {
+	switch {
+	case startsAt.Before(now.AddDate(0, 0, 7)):
+		return 0
+	case startsAt.Before(now.AddDate(0, 0, 30)):
+		return 1
+	}
+	return 2
+}
 
 type Service struct {
 	pool    *pgxpool.Pool
@@ -221,7 +235,9 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 			picks = append(picks, r)
 		}
 	}
-	slices.SortStableFunc(picks, func(a, b ranked) int { return b.match.Score - a.match.Score })
+	slices.SortStableFunc(picks, func(a, b ranked) int {
+		return cmp.Or(soon(a.row.StartsAt, now)-soon(b.row.StartsAt, now), b.match.Score-a.match.Score)
+	})
 	for _, r := range picks[:min(len(picks), 10)] {
 		home.ForYou = append(home.ForYou, homeCard(r.row, r.match))
 	}
@@ -251,7 +267,9 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 			social = append(social, ranked{row, score(row, preferred)})
 		}
 	}
-	slices.SortStableFunc(social, func(a, b ranked) int { return len(b.row.FriendsGoing) - len(a.row.FriendsGoing) })
+	slices.SortStableFunc(social, func(a, b ranked) int {
+		return cmp.Or(soon(a.row.StartsAt, now)-soon(b.row.StartsAt, now), len(b.row.FriendsGoing)-len(a.row.FriendsGoing))
+	})
 	for _, r := range social[:min(len(social), 8)] {
 		home.FriendsGoing = append(home.FriendsGoing, homeCard(r.row, r.match))
 	}
@@ -266,7 +284,9 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 
 	if len(home.ForYou) == 0 {
 		popular := slices.DeleteFunc(slices.Clone(next), func(r ranked) bool { return !near(r) })
-		slices.SortStableFunc(popular, func(a, b ranked) int { return int(b.row.SavesThisWeek - a.row.SavesThisWeek) })
+		slices.SortStableFunc(popular, func(a, b ranked) int {
+			return cmp.Or(soon(a.row.StartsAt, now)-soon(b.row.StartsAt, now), int(b.row.SavesThisWeek-a.row.SavesThisWeek))
+		})
 		for _, r := range popular[:min(len(popular), 5)] {
 			home.StartHere = append(home.StartHere, homeCard(r.row, nil))
 		}

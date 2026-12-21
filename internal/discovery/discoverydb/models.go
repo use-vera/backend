@@ -22,12 +22,30 @@ type AdPrice struct {
 	PriceKobo int64
 }
 
+type AdSale struct {
+	BookingID string
+	Format    string
+	OrderID   string
+	Quantity  int16
+	TotalKobo int64
+	CreatedAt time.Time
+}
+
 type AdStat struct {
 	Day       time.Time
 	BookingID string
 	Format    string
 	Views     int32
 	Clicks    int32
+}
+
+type AdVisit struct {
+	BookingID string
+	Format    string
+	Visitor   string
+	Day       time.Time
+	UserID    *string
+	VisitedAt time.Time
 }
 
 type AddOn struct {
@@ -413,6 +431,9 @@ type FeaturedBooking struct {
 	BannerKobo       int64
 	RefundState      *string
 	RefundKobo       int64
+	EndingToldAt     *time.Time
+	StartedToldAt    *time.Time
+	ResultsSentAt    *time.Time
 }
 
 type FeaturedDay struct {

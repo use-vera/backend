@@ -4,6 +4,7 @@ package featured_test
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -191,7 +192,7 @@ func TestAFeaturedEventShowsHoweverFarOffItIs(t *testing.T) {
 	viewer := a.SignUp("Viewer")
 	now := time.Now().In(lagos)
 	todayLagos := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	eventID := publish(t, a, host, todayLagos.AddDate(0, 0, 60))
+	eventID := publish(t, a, host, todayLagos.AddDate(0, 0, 90))
 	freeTestPlaces(t, a, todayLagos, "")
 	t.Cleanup(func() { freeTestPlaces(t, a, todayLagos, eventID) })
 	a.Call("POST", "/people/"+host.UserID+"/follow", viewer.Access, nil).Expect(t, 200, "")
@@ -211,7 +212,7 @@ func TestAFeaturedEventShowsHoweverFarOffItIs(t *testing.T) {
 
 	home := a.Call("GET", "/home", viewer.Access, nil).Expect(t, 200, "")
 	if !shownIn(home.Data["featured"]) || home.Queries > 3 {
-		t.Fatalf("a featured event two months off isn't on Home (%d queries)", home.Queries)
+		t.Fatalf("a featured event three months off isn't on Home (%d queries)", home.Queries)
 	}
 	// Paid places are only the featured ones: it isn't also passed off as a pick.
 	if shownIn(home.Data["forYou"]) || shownIn(home.Data["startHere"]) {
@@ -345,5 +346,32 @@ func TestBuyingLateInTheDayStartsTomorrow(t *testing.T) {
 	}).Expect(t, 201, "").Data["event"].(map[string]any)["id"].(string)
 	if first := bookingOf(promote(a, solo, last, day, 1, nil).Expect(t, 201, ""))["firstDay"]; first != day.Format(time.DateOnly) {
 		t.Fatalf("an event tonight, bought at 6pm, starts %v", first)
+	}
+}
+
+// A phone sends the whole picture and where the frame sits on it.
+func TestBannerCroppedOnTheServer(t *testing.T) {
+	a := testapp.New(t)
+	sellBanners(t, a)
+	host := a.SignUp("Host")
+	day := farDay(t, a)
+	eventID := publish(t, a, host, day.AddDate(0, 0, 9))
+	buy := func(width, height int, position any) testapp.Response {
+		return promote(a, host, eventID, day, 3, map[string]any{"formats": []string{"banner"}, "bannerUploadId": bannerPicture(t, a, host, width, height), "bannerPosition": position})
+	}
+	buy(1080, 1350, 1.5).Expect(t, 400, "VALIDATION_FAILED")
+	buy(900, 1350, 0.5).Expect(t, 400, "BANNER_SHAPE") // too small, wherever it's cut
+	for _, c := range []struct {
+		width, height int
+		position      float64
+		crop          string
+	}{{1080, 1350, 0.5, "/image/upload/c_crop,h_540,w_1080,x_0,y_405/c_limit,w_1600,f_auto,q_auto/"}, {2400, 1000, 1, "/image/upload/c_crop,h_1000,w_2000,x_400,y_0/c_limit,w_1600,f_auto,q_auto/"}} {
+		url := bookingOf(buy(c.width, c.height, c.position).Expect(t, 201, ""))["bannerUrl"].(string)
+		if !strings.Contains(url, c.crop) {
+			t.Fatalf("%dx%d at %v: %s", c.width, c.height, c.position, url)
+		}
+	}
+	if url := bookingOf(buy(1600, 800, 0.5).Expect(t, 201, ""))["bannerUrl"].(string); strings.Contains(url, "c_crop") || !strings.Contains(url, "/image/upload/c_limit,w_1600,f_auto,q_auto/") {
+		t.Fatalf("a banner that already fit: %s", url)
 	}
 }

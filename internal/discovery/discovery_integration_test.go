@@ -236,7 +236,7 @@ func TestHome(t *testing.T) {
 	host := w.a.SignUp("Host")
 	fan := w.a.SignUp("Fan")
 	fri := friday()
-	// Home looks three weeks ahead; keep everything inside that.
+	// Home looks two months ahead; keep everything inside that.
 	soon := time.Now().Add(48 * time.Hour)
 	w.event(host, spec{name: "Afro Night", start: soon, price: 500000, categories: []string{"music", "nightlife"}})
 	w.event(host, spec{name: "Tech Meetup", start: soon.Add(time.Hour), price: 0, categories: []string{"tech"}})
@@ -304,5 +304,29 @@ func TestSearchAndBlocks(t *testing.T) {
 	}
 	if got := w.discover(fan.Access, url.Values{}).Data["items"].([]any); len(got) != 0 {
 		t.Fatal("a blocker's events showed up in Discover")
+	}
+}
+
+// The next 7 days come before the next 30, and those before anything later,
+// however well the later ones suit someone.
+func TestNearerEventsComeFirst(t *testing.T) {
+	w := newWorld(t)
+	host, followed, fan := w.a.SignUp("Host"), w.a.SignUp("Followed Host"), w.a.SignUp("Fan")
+	in := func(days int) time.Time { return time.Now().Add(time.Duration(days)*24*time.Hour + time.Hour) }
+	w.event(followed, spec{name: "Nearest Later", start: in(40), price: 0, categories: []string{"music", "nightlife"}})
+	w.event(followed, spec{name: "Nearest Month", start: in(12), price: 0, categories: []string{"music", "nightlife"}})
+	w.event(host, spec{name: "Nearest Week", start: in(5), price: 0, categories: []string{"music"}})
+	w.a.Call("PATCH", "/me", fan.Access, map[string]any{"city": w.city}).Expect(t, 200, "")
+	const want = "Nearest Week, Nearest Month, Nearest Later"
+
+	home := w.a.Call("GET", "/home", fan.Access, nil).Expect(t, 200, "")
+	if got := names(home.Data["startHere"].([]any)); got != want {
+		t.Fatalf("start here: %s", got)
+	}
+	w.a.Call("PATCH", "/me/preferences", fan.Access, map[string]any{"preferredCategories": []string{"music", "nightlife"}}).Expect(t, 200, "")
+	w.a.Call("POST", "/people/"+followed.UserID+"/follow", fan.Access, nil).Expect(t, 200, "")
+	home = w.a.Call("GET", "/home", fan.Access, nil).Expect(t, 200, "")
+	if got := names(home.Data["forYou"].([]any)); got != want {
+		t.Fatalf("for you: %s", got)
 	}
 }

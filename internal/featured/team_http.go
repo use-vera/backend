@@ -43,7 +43,12 @@ func (h *Handlers) answerTeamAd(w http.ResponseWriter, r *http.Request, id strin
 		httpx.Error(w, r, err)
 		return
 	}
-	httpx.JSON(w, http.StatusOK, map[string]any{"ad": ad})
+	insights, err := h.service.insights(r.Context(), ad.Ad)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"ad": ad, "insights": insights, "guidelines": guidelines})
 }
 
 func (h *Handlers) teamAd(w http.ResponseWriter, r *http.Request) {
@@ -108,13 +113,16 @@ func (h *Handlers) replaceBanner(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		BannerUploadID string `json:"bannerUploadId"`
+		BannerUploadID string   `json:"bannerUploadId"`
+		BannerPosition *float64 `json:"bannerPosition"`
 	}
 	if err := httpx.DecodeJSON(r, &body); err != nil {
 		httpx.Error(w, r, err)
 		return
 	}
-	h.answerBooking(w, r, func() (Booking, error) { return h.service.ReplaceBanner(r.Context(), p, id, body.BannerUploadID) })
+	h.answerBooking(w, r, func() (Booking, error) {
+		return h.service.ReplaceBanner(r.Context(), p, id, body.BannerUploadID, body.BannerPosition)
+	})
 }
 
 func (h *Handlers) giveBack(w http.ResponseWriter, r *http.Request) {

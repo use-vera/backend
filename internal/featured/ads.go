@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -67,9 +69,21 @@ type BannerShape struct {
 	MinHeight int `json:"minHeight"`
 }
 
+// guidelines are the rules a banner is approved by, shown before anyone pays.
+var guidelines = []string{
+	"It's about this event, and the name, date, place and prices match it.",
+	"The words are big enough to read on a phone, and there aren't many of them.",
+	"The picture is sharp, not stretched or blurry.",
+	"You have the right to use every photo, logo and artist in it.",
+	"Nothing misleading: no guests who aren't confirmed, and no offers you can't honour.",
+	"No nudity, violence, hate, or anything illegal. Alcohol only for events that are 18 and over.",
+}
+
 type Options struct {
 	Formats []Format    `json:"formats"`
 	Banner  BannerShape `json:"banner"`
+	// Guidelines are what the team checks a banner against.
+	Guidelines []string `json:"guidelines"`
 }
 
 // firstDay is the soonest a format's run can start.
@@ -127,7 +141,7 @@ func (s *Service) Options(ctx context.Context, organizer auth.Principal, from st
 			}
 		}
 	}
-	return Options{Formats: formats, Banner: BannerShape{MinWidth: bannerMinWidth, MinHeight: bannerMinHeight}}, nil
+	return Options{Formats: formats, Banner: BannerShape{MinWidth: bannerMinWidth, MinHeight: bannerMinHeight}, Guidelines: guidelines}, nil
 }
 
 // ---- booking ----
@@ -139,9 +153,15 @@ type PromoteInput struct {
 	FirstDay string `json:"firstDay"`
 	Days     int    `json:"days"`
 	// BannerUploadID is the banner's picture, uploaded for ad_banner.
-	BannerUploadID string          `json:"bannerUploadId"`
-	ReturnURL      string          `json:"returnUrl"`
-	PayWith        payments.Choice `json:"payWith"`
+	BannerUploadID string `json:"bannerUploadId"`
+	// BannerPosition crops a picture that isn't 2:1 yet: how far along it the
+	// frame sits, from 0 (left, or top) to 1. Without it, the shape must fit.
+	BannerPosition *float64 `json:"bannerPosition"`
+	// RenewsID is an earlier ad of theirs for this event: its approved banner
+	// runs again without a new picture or another review.
+	RenewsID  string          `json:"renewsId"`
+	ReturnURL string          `json:"returnUrl"`
+	PayWith   payments.Choice `json:"payWith"`
 }
 
 // Promote books places for an event in one or both formats, for one of the
@@ -175,23 +195,40 @@ func (s *Service) Promote(ctx context.Context, organizer auth.Principal, eventID
 			bannerKobo = price
 		}
 	}
+	wantsBanner := slices.Contains(picked, FormatBanner)
+	var renewed *bannerImage
+	if in.RenewsID != "" && wantsBanner && in.BannerUploadID == "" {
+		if !uuidLike.MatchString(in.RenewsID) {
+			return Booking{}, errBookingNotFound
+		}
+		row, err := s.queries.BannerToRenew(ctx, featureddb.BannerToRenewParams{BookingID: in.RenewsID, OrganizerID: organizer.UserID, EventID: eventID})
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Booking{}, apierr.Conflict("BANNER_NOT_APPROVED", "That banner was never approved, so it needs a picture.")
+		}
+		if err != nil {
+			return Booking{}, err
+		}
+		renewed = &bannerImage{url: row.BannerUrl, uploadID: row.BannerUploadID, approved: true}
+	}
+	// A new picture needs a day to be looked at.
+	needsReview := wantsBanner && renewed == nil
 	first := today(s.now())
-	if slices.Contains(picked, FormatBanner) {
+	if needsReview {
 		first = firstDay(FormatBanner, s.now())
 	}
 	if in.FirstDay != "" {
 		if first, err = time.Parse(time.DateOnly, in.FirstDay); err != nil {
 			return Booking{}, invalid("firstDay", "Use a date like 2027-01-31.")
 		}
-		if first.Before(today(s.now()).AddDate(0, 0, 1)) && slices.Contains(picked, FormatBanner) {
+		if first.Before(today(s.now()).AddDate(0, 0, 1)) && needsReview {
 			return Booking{}, invalid("firstDay", "A banner can start from tomorrow, so there's time to check it.")
 		}
 	}
-	if slices.Contains(picked, FormatBanner) != (in.BannerUploadID != "") {
+	if needsReview != (in.BannerUploadID != "") {
 		return Booking{}, invalid("bannerUploadId", "A banner needs a picture, and only a banner has one.")
 	}
 	return s.place(ctx, organizer, eventID, order{
-		formats: picked, first: first, days: in.Days, amountKobo: amount, bannerKobo: bannerKobo, bannerUploadID: in.BannerUploadID, returnURL: in.ReturnURL, payWith: in.PayWith,
+		formats: picked, first: first, days: in.Days, amountKobo: amount, bannerKobo: bannerKobo, bannerUploadID: in.BannerUploadID, bannerPosition: in.BannerPosition, renewed: renewed, returnURL: in.ReturnURL, payWith: in.PayWith,
 	})
 }
 
@@ -243,6 +280,8 @@ type order struct {
 	amountKobo     int64
 	bannerKobo     int64
 	bannerUploadID string
+	bannerPosition *float64
+	renewed        *bannerImage
 	returnURL      string
 	payWith        payments.Choice
 }
@@ -279,9 +318,11 @@ func (s *Service) place(ctx context.Context, organizer auth.Principal, eventID s
 	if err := s.paystack.Check(ctx, organizer.UserID, o.payWith); err != nil {
 		return Booking{}, err
 	}
-	banner, err := s.banner(ctx, organizer, o.bannerUploadID)
-	if err != nil {
-		return Booking{}, err
+	banner := o.renewed
+	if banner == nil {
+		if banner, err = s.banner(ctx, organizer, o.bannerUploadID, o.bannerPosition); err != nil {
+			return Booking{}, err
+		}
 	}
 	if err := s.dropUnpaid(ctx, organizer, eventID, o, last); err != nil {
 		return Booking{}, err
@@ -302,9 +343,15 @@ func (s *Service) place(ctx context.Context, organizer auth.Principal, eventID s
 		AmountKobo: o.amountKobo, PaymentReference: reference, ExpiresAt: s.now().Add(holdFor), Formats: o.formats, BannerKobo: o.bannerKobo,
 	}
 	if banner != nil {
-		params.BannerUploadID, params.BannerUrl = &o.bannerUploadID, &banner.url
-		if err := s.uploads.Claim(ctx, tx, organizer, banner.unclaimed); err != nil {
-			return Booking{}, err
+		review := "waiting"
+		if banner.approved {
+			review = "approved"
+		}
+		params.BannerUploadID, params.BannerUrl, params.Review = banner.uploadID, &banner.url, &review
+		if len(banner.unclaimed) > 0 {
+			if err := s.uploads.Claim(ctx, tx, organizer, banner.unclaimed); err != nil {
+				return Booking{}, err
+			}
 		}
 	}
 	booking, err := queries.CreateBooking(ctx, params)
@@ -404,11 +451,14 @@ func (s *Service) dropUnpaid(ctx context.Context, organizer auth.Principal, even
 // bannerImage is a checked banner picture. unclaimed is empty for one
 // carried over from an earlier try.
 type bannerImage struct {
-	url       string
+	url      string
+	uploadID *string
+	// approved: the team has already said yes to this very picture.
+	approved  bool
 	unclaimed []uploads.Media
 }
 
-func (s *Service) banner(ctx context.Context, organizer auth.Principal, uploadID string) (*bannerImage, error) {
+func (s *Service) banner(ctx context.Context, organizer auth.Principal, uploadID string, position *float64) (*bannerImage, error) {
 	if uploadID == "" {
 		return nil, nil
 	}
@@ -418,9 +468,12 @@ func (s *Service) banner(ctx context.Context, organizer auth.Principal, uploadID
 	if !uuidLike.MatchString(uploadID) {
 		return nil, invalid("bannerUploadId", "That upload doesn't exist.")
 	}
+	if position != nil && (*position < 0 || *position > 1) {
+		return nil, invalid("bannerPosition", "The position goes from 0 to 1.")
+	}
 	url, err := s.queries.ReusableBanner(ctx, featureddb.ReusableBannerParams{UploadID: uploadID, OrganizerID: organizer.UserID})
 	if err == nil {
-		return &bannerImage{url: url}, nil
+		return &bannerImage{url: url, uploadID: &uploadID}, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return nil, err
@@ -429,11 +482,35 @@ func (s *Service) banner(ctx context.Context, organizer auth.Principal, uploadID
 	if err != nil {
 		return nil, err
 	}
+	url = deliverBanner(media[0].URL, "")
 	if !bannerFits(media[0].Width, media[0].Height) {
+		if cropped, ok := cropBanner(media[0], position); ok {
+			return &bannerImage{url: cropped, uploadID: &uploadID, unclaimed: media}, nil
+		}
 		return nil, apierr.BadRequest("BANNER_SHAPE", fmt.Sprintf("A banner is twice as wide as it's tall, at least %d by %d pixels.", bannerMinWidth, bannerMinHeight)).
 			WithDetails(map[string]string{"field": "bannerUploadId"})
 	}
-	return &bannerImage{url: media[0].URL, unclaimed: media}, nil
+	return &bannerImage{url: url, uploadID: &uploadID, unclaimed: media}, nil
+}
+
+// cropBanner cuts a big enough picture down to 2:1 where the organizer put
+// the frame. The original stays as uploaded: Cloudinary crops it on the way out.
+func cropBanner(m uploads.Media, position *float64) (string, bool) {
+	if position == nil || m.Width == nil || m.Height == nil || *m.Width < bannerMinWidth || *m.Height < bannerMinHeight {
+		return "", false
+	}
+	width := min(*m.Width, *m.Height*2)
+	height := width / 2
+	x, y := int32(math.Round(float64(*m.Width-width)**position)), int32(math.Round(float64(*m.Height-height)**position))
+	return deliverBanner(m.URL, fmt.Sprintf("c_crop,h_%d,w_%d,x_%d,y_%d/", height, width, x, y)), true
+}
+
+// deliverBanner is the address a banner is shown from: cropped if asked, no
+// bigger than any screen needs, and in a format the viewer can open. An
+// iPhone's HEIC photo shows in no browser but Safari as it was uploaded.
+func deliverBanner(url, crop string) string {
+	const delivery = "/image/upload/"
+	return strings.Replace(url, delivery, delivery+crop+"c_limit,w_1600,f_auto,q_auto/", 1)
 }
 
 func bannerFits(width, height *int32) bool {
@@ -458,6 +535,32 @@ type Ad struct {
 	// that never ran. When both
 	// formats were bought, this is the featured one's; review has the banner's.
 	State string `json:"state"`
+	// BannerKobo is the banner's part of what was paid.
+	BannerKobo int64 `json:"bannerKobo"`
+	Results
+}
+
+// Results is how an ad has done so far.
+type Results struct {
+	Views  int64 `json:"views"`
+	Clicks int64 `json:"clicks"`
+	// Visits is how many people reached the event's page through it.
+	Visits int64 `json:"visits"`
+	// Purchases, and the tickets and money in them, are by people who came
+	// through it in the week before they bought.
+	Purchases   int64 `json:"purchases"`
+	TicketsSold int64 `json:"ticketsSold"`
+	SalesKobo   int64 `json:"salesKobo"`
+}
+
+// MyAd is an ad as its organizer sees it.
+type MyAd struct {
+	Ad
+	// EventStartsAt is its next date, and EventCity where, as its banner says.
+	EventStartsAt time.Time `json:"eventStartsAt"`
+	EventCity     string    `json:"eventCity"`
+	// CanRenew: the event is still on after the run, so it can carry on.
+	CanRenew bool `json:"canRenew"`
 }
 
 func adState(b featureddb.FeaturedBooking, now time.Time) string {
@@ -492,21 +595,33 @@ func adState(b featureddb.FeaturedBooking, now time.Time) string {
 }
 
 func presentAd(b featureddb.FeaturedBooking, eventName, eventImage string, now time.Time) Ad {
-	return Ad{Booking: present(b), EventName: eventName, EventImageURL: eventImage,
+	return Ad{Booking: present(b), BannerKobo: b.BannerKobo, EventName: eventName, EventImageURL: eventImage,
 		LastDay: b.FirstDay.AddDate(0, 0, int(b.Days)-1).Format(time.DateOnly), State: adState(b, now)}
 }
 
 // Ads lists what an organizer has bought across their events, newest first.
-func (s *Service) Ads(ctx context.Context, organizer auth.Principal) ([]Ad, error) {
-	rows, err := s.queries.MyAds(ctx, organizer.UserID)
+func (s *Service) Ads(ctx context.Context, organizer auth.Principal) ([]MyAd, error) {
+	return s.myAds(ctx, organizer.UserID, nil)
+}
+
+func (s *Service) myAds(ctx context.Context, organizerID string, bookingID *string) ([]MyAd, error) {
+	rows, err := s.queries.MyAds(ctx, featureddb.MyAdsParams{OrganizerID: organizerID, BookingID: bookingID})
 	if err != nil {
 		return nil, err
 	}
 	now := s.now()
-	out := make([]Ad, 0, len(rows))
+	out := make([]MyAd, 0, len(rows))
 	for _, row := range rows {
 		b := row.FeaturedBooking
-		out = append(out, presentAd(b, row.EventName, row.EventImageUrl, now))
+		ad := MyAd{Ad: presentAd(b, row.EventName, row.EventImageUrl, now), EventStartsAt: row.EventStartsAt, EventCity: row.EventCity}
+		ad.Results = Results{Views: row.Views, Clicks: row.Clicks, Visits: row.Visits, Purchases: row.Purchases, TicketsSold: row.TicketsSold, SalesKobo: row.SalesKobo}
+		next := b.FirstDay.AddDate(0, 0, int(b.Days))
+		if next.Before(today(now)) {
+			next = today(now)
+		}
+		ad.CanRenew = row.EventStatus == "published" && !next.After(today(row.EventEndsAt)) &&
+			(ad.State == "live" || ad.State == "ended") && (b.Review == nil || *b.Review == "approved")
+		out = append(out, ad)
 	}
 	return out, nil
 }

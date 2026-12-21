@@ -39,12 +39,14 @@ func (h *Handlers) Routes(router chi.Router) {
 		r.Use(auth.Optional(h.tokens, h.sessions))
 		r.With(h.limiter.ByIP(limitRead)).Get("/ads/banners", h.banners)
 		r.With(h.limiter.ByIP(limitSeen)).Post("/ads/seen", h.seen)
+		r.With(h.limiter.ByIP(limitSeen)).Post("/ads/visits", h.visited)
 	})
 	router.Group(func(r chi.Router) {
 		r.Use(auth.Require(h.tokens, h.sessions))
 		r.Get("/ads/options", h.options)
 		r.With(h.limiter.Middleware(limitBook, principalKey)).Post("/events/{eventID}/ads", h.promote)
 		r.Get("/me/ads", h.ads)
+		r.Get("/me/ads/{bookingID}", h.insights)
 		r.With(h.limiter.Middleware(limitBook, principalKey)).Put("/ads/{bookingID}/banner", h.replaceBanner)
 		r.Post("/ads/{bookingID}/refund", h.giveBack)
 		r.Get("/featured/availability", h.availability)
@@ -111,6 +113,33 @@ func (h *Handlers) seen(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, map[string]any{"counted": true})
+}
+
+func (h *Handlers) visited(w http.ResponseWriter, r *http.Request) {
+	viewer, _ := auth.From(r.Context())
+	var body Visit
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	if err := h.service.Visited(r.Context(), viewer, body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"counted": true})
+}
+
+func (h *Handlers) insights(w http.ResponseWriter, r *http.Request) {
+	p, id, ok := caller(w, r, "bookingID", errBookingNotFound)
+	if !ok {
+		return
+	}
+	ad, insights, err := h.service.MyInsights(r.Context(), p, id)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"ad": ad, "insights": insights})
 }
 
 func (h *Handlers) options(w http.ResponseWriter, r *http.Request) {

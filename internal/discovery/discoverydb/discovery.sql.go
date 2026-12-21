@@ -423,7 +423,7 @@ type HomeCandidatesRow struct {
 	FriendPeople  []byte
 }
 
-// Dates in the next three weeks (in the person's city when they have one),
+// Dates in the next two months (in the person's city when they have one),
 // with what ranking needs: categories, whether they follow the host, and
 // how many people saved the event this week. An event paid to be featured
 // today (a Lagos day) comes back however far off it is, at its next date.
@@ -701,7 +701,9 @@ WHERE e.status = 'published' AND e.series_ends_at > now()
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)
          OR (b.blocker_id = $1::uuid AND b.blocked_id = e.organizer_id)))
-ORDER BY (e.name ILIKE $3::text) DESC, similarity(e.name, $4::text) DESC, nx.starts_at
+ORDER BY (e.name ILIKE $3::text) DESC,
+    CASE WHEN nx.starts_at < now() + interval '7 days' THEN 0 WHEN nx.starts_at < now() + interval '30 days' THEN 1 ELSE 2 END,
+    similarity(e.name, $4::text) DESC, nx.starts_at
 LIMIT $5
 `
 
@@ -733,6 +735,7 @@ type SearchEventsRow struct {
 }
 
 // Events still to come whose name matches, at their next date.
+// What's asked for by name, then the next 7 days, up to 30, and later.
 func (q *Queries) SearchEvents(ctx context.Context, arg SearchEventsParams) ([]SearchEventsRow, error) {
 	rows, err := q.db.Query(ctx, searchEvents,
 		arg.ViewerID,

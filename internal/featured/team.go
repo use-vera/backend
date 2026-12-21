@@ -89,8 +89,6 @@ type TeamAd struct {
 	OrganizerEmail string     `json:"organizerEmail"`
 	ReviewerName   *string    `json:"reviewerName"`
 	ReviewedAt     *time.Time `json:"reviewedAt"`
-	Views          int64      `json:"views"`
-	Clicks         int64      `json:"clicks"`
 }
 
 type Totals struct {
@@ -113,10 +111,11 @@ func (s *Service) teamAds(ctx context.Context, showing string, bookingID *string
 	out := make([]TeamAd, 0, len(rows))
 	for _, r := range rows {
 		b := r.FeaturedBooking
+		ad := presentAd(b, r.EventName, r.EventImageUrl, now)
+		ad.Results = Results{Views: r.Views, Clicks: r.Clicks, Visits: r.Visits, Purchases: r.Purchases, TicketsSold: r.TicketsSold, SalesKobo: r.SalesKobo}
 		out = append(out, TeamAd{
-			Ad: presentAd(b, r.EventName, r.EventImageUrl, now), EventStatus: r.EventStatus, EventCity: r.EventCity,
+			Ad: ad, EventStatus: r.EventStatus, EventCity: r.EventCity,
 			OrganizerName: r.OrganizerName, OrganizerEmail: r.OrganizerEmail, ReviewerName: r.ReviewerName, ReviewedAt: b.ReviewedAt,
-			Views: r.Views, Clicks: r.Clicks,
 		})
 	}
 	return out, nil
@@ -199,11 +198,11 @@ func (s *Service) Review(ctx context.Context, reviewerID, bookingID string, appr
 
 // ReplaceBanner swaps a banner's picture for a new one, which the team looks
 // at afresh.
-func (s *Service) ReplaceBanner(ctx context.Context, organizer auth.Principal, bookingID, uploadID string) (Booking, error) {
+func (s *Service) ReplaceBanner(ctx context.Context, organizer auth.Principal, bookingID, uploadID string, position *float64) (Booking, error) {
 	if uploadID == "" {
 		return Booking{}, invalid("bannerUploadId", "Add the new picture.")
 	}
-	banner, err := s.banner(ctx, organizer, uploadID)
+	banner, err := s.banner(ctx, organizer, uploadID, position)
 	if err != nil {
 		return Booking{}, err
 	}
