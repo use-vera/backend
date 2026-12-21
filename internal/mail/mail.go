@@ -18,9 +18,18 @@ type Message struct {
 	Subject string `json:"subject"`
 	HTML    string `json:"html"`
 	Text    string `json:"text"`
+	// Inline are pictures the HTML shows as <img src="cid:ID">. They travel
+	// with the email, so they show with no connection once it has arrived.
+	Inline []InlineImage `json:"inline,omitempty"`
 	// IdempotencyKey makes a retried send go once: the provider drops a
 	// second request with the same key. The worker sets it per job.
 	IdempotencyKey string `json:"-"`
+}
+
+// InlineImage is one PNG inside an email.
+type InlineImage struct {
+	ID  string `json:"id"`
+	PNG []byte `json:"png"`
 }
 
 type Mailer interface {
@@ -49,13 +58,23 @@ func NewResendMailer(apiKey, from string) *ResendMailer {
 }
 
 func (m *ResendMailer) Send(ctx context.Context, message Message) error {
-	body, err := json.Marshal(map[string]any{
+	fields := map[string]any{
 		"from":    m.From,
 		"to":      []string{message.To},
 		"subject": message.Subject,
 		"html":    message.HTML,
 		"text":    message.Text,
-	})
+	}
+	if len(message.Inline) > 0 {
+		attachments := make([]map[string]any, 0, len(message.Inline))
+		for _, image := range message.Inline {
+			attachments = append(attachments, map[string]any{
+				"filename": image.ID + ".png", "content": image.PNG, "content_id": image.ID, // []byte encodes as base64
+			})
+		}
+		fields["attachments"] = attachments
+	}
+	body, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}

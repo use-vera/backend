@@ -203,6 +203,53 @@ func (s *Service) NotifySavedResales(ctx context.Context) (int, error) {
 	return len(rows), tx.Commit(ctx)
 }
 
+// ---- entry codes ----
+
+// SendTicketCodes emails people their entry codes in the hour before a date
+// starts, for when they can't open the app at the door. One email per person
+// and date, with every ticket they hold for it.
+func (s *Service) SendTicketCodes(ctx context.Context) (int, error) {
+	if s.emails == nil {
+		return 0, nil
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback(ctx)
+	rows, err := s.queries.WithTx(tx).TicketCodesDue(ctx)
+	if err != nil {
+		return 0, err
+	}
+	var messages []mail.Message
+	for start := 0; start < len(rows); {
+		first := rows[start]
+		var codes []mail.TicketCode
+		end := start
+		for ; end < len(rows) && rows[end].DateID == first.DateID && rows[end].HolderID == first.HolderID; end++ {
+			row := rows[end]
+			barcode, err := s.Barcode(row.ID, row.DateID, row.BarcodeVersion)
+			if err != nil {
+				return 0, err
+			}
+			codes = append(codes, mail.TicketCode{Code: row.Code, Barcode: barcode, TierName: row.TierName, AttendeeName: row.AttendeeName})
+		}
+		message, err := mail.TicketCodes(first.Email, first.EventName, localTime(first.StartsAt, first.Timezone), first.Address, codes)
+		if err != nil {
+			return 0, err
+		}
+		messages = append(messages, message)
+		start = end
+	}
+	if len(messages) == 0 {
+		return 0, nil
+	}
+	if err := s.emails.EnqueueEmails(ctx, tx, messages); err != nil {
+		return 0, err
+	}
+	return len(messages), tx.Commit(ctx)
+}
+
 // ---- receipts ----
 
 // SendReceipts emails a receipt for every newly paid order. Checkout never

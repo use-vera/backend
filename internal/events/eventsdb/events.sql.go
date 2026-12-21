@@ -67,6 +67,47 @@ func (q *Queries) AddStaff(ctx context.Context, arg AddStaffParams) (AddStaffRow
 	return i, err
 }
 
+const claimEventToAnnounce = `-- name: ClaimEventToAnnounce :one
+UPDATE events e SET followers_told_at = now()
+FROM users h
+WHERE e.id = (SELECT x.id FROM events x
+              WHERE x.status = 'published' AND x.followers_told_at IS NULL
+                AND x.published_at > now() - interval '1 day' AND x.series_ends_at > now()
+              ORDER BY x.published_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+  AND h.id = e.organizer_id
+RETURNING e.id, e.name, e.organizer_id, h.full_name AS host_name, e.city, e.timezone,
+    COALESCE((SELECT min(d.starts_at) FROM event_occurrences d
+              WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()), e.starts_at)::timestamptz AS next_starts_at
+`
+
+type ClaimEventToAnnounceRow struct {
+	ID           string
+	Name         string
+	OrganizerID  string
+	HostName     string
+	City         string
+	Timezone     string
+	NextStartsAt time.Time
+}
+
+// One newly published event whose host's followers haven't been told, marked
+// as told in the same statement. Only recent ones: if the worker was down
+// for days, old news stays quiet.
+func (q *Queries) ClaimEventToAnnounce(ctx context.Context) (ClaimEventToAnnounceRow, error) {
+	row := q.db.QueryRow(ctx, claimEventToAnnounce)
+	var i ClaimEventToAnnounceRow
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.OrganizerID,
+		&i.HostName,
+		&i.City,
+		&i.Timezone,
+		&i.NextStartsAt,
+	)
+	return i, err
+}
+
 const createEvent = `-- name: CreateEvent :one
 INSERT INTO events (
     organizer_id, venue_id, status, name, description, image_url, address, city, country,
@@ -576,6 +617,31 @@ func (q *Queries) GetEventPage(ctx context.Context, arg GetEventPageParams) (Get
 		&i.FriendsGoing,
 	)
 	return i, err
+}
+
+const hostFollowers = `-- name: HostFollowers :many
+SELECT f.follower_id FROM follows f JOIN users u ON u.id = f.follower_id AND u.deleted_at IS NULL
+WHERE f.following_id = $1::uuid
+`
+
+func (q *Queries) HostFollowers(ctx context.Context, hostID string) ([]string, error) {
+	rows, err := q.db.Query(ctx, hostFollowers, hostID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []string
+	for rows.Next() {
+		var follower_id string
+		if err := rows.Scan(&follower_id); err != nil {
+			return nil, err
+		}
+		items = append(items, follower_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const hostingBlockers = `-- name: HostingBlockers :one

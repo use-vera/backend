@@ -38,7 +38,7 @@ func (q *Queries) ClearPushToken(ctx context.Context, arg ClearPushTokenParams) 
 const completeOnboarding = `-- name: CompleteOnboarding :one
 UPDATE users SET onboarding_completed_at = now(), updated_at = now()
 WHERE id = $1 AND deleted_at IS NULL AND handle IS NOT NULL AND onboarding_completed_at IS NULL
-RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count, push_hosts
 `
 
 // Finishing needs a handle; the app's say-so isn't enough. No row back means
@@ -77,6 +77,7 @@ func (q *Queries) CompleteOnboarding(ctx context.Context, id string) (User, erro
 		&i.PendingEmail,
 		&i.FollowersCount,
 		&i.FollowingCount,
+		&i.PushHosts,
 	)
 	return i, err
 }
@@ -84,7 +85,7 @@ func (q *Queries) CompleteOnboarding(ctx context.Context, id string) (User, erro
 const confirmEmailChange = `-- name: ConfirmEmailChange :one
 UPDATE users SET email = pending_email, pending_email = NULL, updated_at = now()
 WHERE id = $1 AND deleted_at IS NULL AND pending_email = $2
-RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count, push_hosts
 `
 
 type ConfirmEmailChangeParams struct {
@@ -128,6 +129,7 @@ func (q *Queries) ConfirmEmailChange(ctx context.Context, arg ConfirmEmailChange
 		&i.PendingEmail,
 		&i.FollowersCount,
 		&i.FollowingCount,
+		&i.PushHosts,
 	)
 	return i, err
 }
@@ -157,7 +159,7 @@ const createUser = `-- name: CreateUser :one
 INSERT INTO users (email, full_name, phone_encrypted, marketing_opt_in, terms_accepted_at, last_sign_in_at)
 VALUES ($1, $2, $3, $4, now(), now())
 ON CONFLICT (email) DO NOTHING
-RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count, push_hosts
 `
 
 type CreateUserParams struct {
@@ -208,6 +210,7 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		&i.PendingEmail,
 		&i.FollowersCount,
 		&i.FollowingCount,
+		&i.PushHosts,
 	)
 	return i, err
 }
@@ -336,7 +339,7 @@ func (q *Queries) DeleteEmailCode(ctx context.Context, arg DeleteEmailCodeParams
 }
 
 const findUserByEmail = `-- name: FindUserByEmail :one
-SELECT id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count FROM users WHERE email = $1
+SELECT id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count, push_hosts FROM users WHERE email = $1
 `
 
 // Includes accounts being deleted, so sign-in can say so instead of
@@ -375,6 +378,7 @@ func (q *Queries) FindUserByEmail(ctx context.Context, email string) (User, erro
 		&i.PendingEmail,
 		&i.FollowersCount,
 		&i.FollowingCount,
+		&i.PushHosts,
 	)
 	return i, err
 }
@@ -453,7 +457,7 @@ func (q *Queries) GetSessionForRefresh(ctx context.Context, refreshHash string) 
 }
 
 const getUser = `-- name: GetUser :one
-SELECT id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count FROM users WHERE id = $1 AND deleted_at IS NULL
+SELECT id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count, push_hosts FROM users WHERE id = $1 AND deleted_at IS NULL
 `
 
 func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
@@ -490,6 +494,7 @@ func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
 		&i.PendingEmail,
 		&i.FollowersCount,
 		&i.FollowingCount,
+		&i.PushHosts,
 	)
 	return i, err
 }
@@ -834,9 +839,10 @@ UPDATE users SET
     push_event_chat      = COALESCE($8, push_event_chat),
     push_social          = COALESCE($9, push_social),
     push_watches         = COALESCE($10, push_watches),
+    push_hosts           = COALESCE($11, push_hosts),
     updated_at           = now()
-WHERE id = $11 AND deleted_at IS NULL
-RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
+WHERE id = $12 AND deleted_at IS NULL
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count, push_hosts
 `
 
 type UpdatePreferencesParams struct {
@@ -850,6 +856,7 @@ type UpdatePreferencesParams struct {
 	PushEventChat       *bool
 	PushSocial          *bool
 	PushWatches         *bool
+	PushHosts           *bool
 	ID                  string
 }
 
@@ -865,6 +872,7 @@ func (q *Queries) UpdatePreferences(ctx context.Context, arg UpdatePreferencesPa
 		arg.PushEventChat,
 		arg.PushSocial,
 		arg.PushWatches,
+		arg.PushHosts,
 		arg.ID,
 	)
 	var i User
@@ -899,6 +907,7 @@ func (q *Queries) UpdatePreferences(ctx context.Context, arg UpdatePreferencesPa
 		&i.PendingEmail,
 		&i.FollowersCount,
 		&i.FollowingCount,
+		&i.PushHosts,
 	)
 	return i, err
 }
@@ -914,7 +923,7 @@ UPDATE users SET
     phone_encrypted = CASE WHEN $7::boolean THEN $8 ELSE phone_encrypted END,
     updated_at = now()
 WHERE id = $9 AND deleted_at IS NULL
-RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count
+RETURNING id, email, full_name, handle, avatar_url, bio, title, city, phone_encrypted, marketing_opt_in, terms_accepted_at, onboarding_completed_at, is_admin, last_sign_in_at, deleted_at, purge_after, created_at, updated_at, theme, weekly_digest, share_activity, preferred_categories, push_reminders, push_resale, push_event_chat, push_social, push_watches, pending_email, followers_count, following_count, push_hosts
 `
 
 type UpdateProfileParams struct {
@@ -975,6 +984,7 @@ func (q *Queries) UpdateProfile(ctx context.Context, arg UpdateProfileParams) (U
 		&i.PendingEmail,
 		&i.FollowersCount,
 		&i.FollowingCount,
+		&i.PushHosts,
 	)
 	return i, err
 }

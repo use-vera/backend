@@ -117,6 +117,8 @@ func run() error {
 		every("empty_cloudinary_trash", 10*time.Minute, uploadsService.EmptyTrash, "deleted files from Cloudinary"),
 		every("together_refunds", 5*time.Minute, togetherService.SendRefunds, "refunded Together paybacks"),
 		every("settle_paybacks", 5*time.Minute, togetherService.SettlePaybacks, "made Together paybacks available"),
+		every("tell_followers", time.Minute, eventsService.TellFollowers, "told followers about new events"),
+		every("send_ticket_codes", time.Minute, ticketsService.SendTicketCodes, "emailed entry codes before the doors"),
 		every("send_receipts", time.Minute, ticketsService.SendReceipts, "sent receipts"),
 		every("notify_waitlists", time.Minute, ticketsService.NotifyWaitlists, "told waitlists seats are back"),
 		every("notify_waitlist_resales", time.Minute, ticketsService.NotifyWaitlistResales, "told waitlists about resale tickets"),

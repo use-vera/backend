@@ -256,6 +256,7 @@ type Event struct {
 	EmergencyReports      bool
 	EmergencyAutoAlerts   bool
 	EmergencyThreshold    int16
+	FollowersToldAt       *time.Time
 }
 
 type EventCategory struct {
@@ -778,26 +779,27 @@ type StallType struct {
 }
 
 type Ticket struct {
-	ID               string
-	Code             string
-	OrderID          string
-	EventID          string
-	DateID           string
-	TierID           string
-	BuyerID          string
-	HolderID         string
-	Status           string
-	AttendeeName     string
-	UnitBaseKobo     int64
-	UnitFeeKobo      int64
-	UnitTotalKobo    int64
-	UsedAt           *time.Time
-	UsedBy           *string
-	CreatedAt        time.Time
-	UnitDiscountKobo int64
-	BarcodeVersion   int32
-	UpdatedAt        time.Time
-	UsedDeviceID     *string
+	ID                 string
+	Code               string
+	OrderID            string
+	EventID            string
+	DateID             string
+	TierID             string
+	BuyerID            string
+	HolderID           string
+	Status             string
+	AttendeeName       string
+	UnitBaseKobo       int64
+	UnitFeeKobo        int64
+	UnitTotalKobo      int64
+	UsedAt             *time.Time
+	UsedBy             *string
+	CreatedAt          time.Time
+	UnitDiscountKobo   int64
+	BarcodeVersion     int32
+	UpdatedAt          time.Time
+	UsedDeviceID       *string
+	CodeEmailedVersion *int32
 }
 
 type TicketLocation struct {
@@ -932,6 +934,7 @@ type User struct {
 	PendingEmail          *string
 	FollowersCount        int32
 	FollowingCount        int32
+	PushHosts             bool
 }
 
 type Vendor struct {

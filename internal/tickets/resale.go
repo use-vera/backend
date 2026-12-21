@@ -168,8 +168,10 @@ type MarketListing struct {
 }
 
 type MarketBid struct {
-	AmountKobo int64  `json:"amountKobo"`
-	Status     string `json:"status"`
+	AmountKobo int64 `json:"amountKobo"`
+	// BuyerPaysKobo is the offer plus Vera's fee: what's charged if accepted.
+	BuyerPaysKobo int64  `json:"buyerPaysKobo"`
+	Status        string `json:"status"`
 }
 
 // Market lists an event's tickets for sale, cheapest first. One query.
@@ -194,12 +196,49 @@ func (s *Service) Market(ctx context.Context, viewer *auth.Principal, eventID, d
 			AllowsBids: row.ResaleAllowBids, Mine: row.Mine, ListedAt: row.CreatedAt,
 		}
 		if row.MyBidStatus != "" {
-			listing.MyBid = &MarketBid{AmountKobo: row.MyBidKobo, Status: row.MyBidStatus}
+			listing.MyBid = &MarketBid{AmountKobo: row.MyBidKobo, Status: row.MyBidStatus,
+				BuyerPaysKobo: row.MyBidKobo + resaleFee(row.MyBidKobo, row.PlatformFeeBps, row.PlatformFeeFlatKobo)}
 			if row.MyBidStatus == "accepted" {
 				listing.ReservedUntil = row.ReservedUntil
 			}
 		}
 		out = append(out, listing)
+	}
+	return out, nil
+}
+
+// AcceptedOffer is a resale ticket set aside for the viewer: the seller took
+// their offer, and it's theirs once they pay before ReservedUntil.
+type AcceptedOffer struct {
+	ListingID     string    `json:"listingId"`
+	EventID       string    `json:"eventId"`
+	EventName     string    `json:"eventName"`
+	ImageURL      string    `json:"imageUrl"`
+	StartsAt      time.Time `json:"startsAt"`
+	Timezone      string    `json:"timezone"`
+	TierName      string    `json:"tierName"`
+	AmountKobo    int64     `json:"amountKobo"`
+	BuyerPaysKobo int64     `json:"buyerPaysKobo"`
+	Currency      string    `json:"currency"`
+	ReservedUntil time.Time `json:"reservedUntil"`
+	// Paying: they've started a payment that isn't confirmed yet.
+	Paying bool `json:"paying"`
+}
+
+// AcceptedOffers lists what the viewer can pay for now, soonest to run out first.
+func (s *Service) AcceptedOffers(ctx context.Context, viewer auth.Principal) ([]AcceptedOffer, error) {
+	rows, err := s.queries.MyAcceptedOffers(ctx, viewer.UserID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]AcceptedOffer, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, AcceptedOffer{
+			ListingID: row.ListingID, EventID: row.EventID, EventName: row.EventName, ImageURL: row.ImageUrl,
+			StartsAt: row.StartsAt, Timezone: row.Timezone, TierName: row.TierName, AmountKobo: row.AmountKobo,
+			BuyerPaysKobo: row.AmountKobo + resaleFee(row.AmountKobo, row.PlatformFeeBps, row.PlatformFeeFlatKobo),
+			Currency:      row.Currency, ReservedUntil: *row.ReservedUntil, Paying: row.Paying,
+		})
 	}
 	return out, nil
 }

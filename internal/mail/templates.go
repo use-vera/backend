@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"html/template"
 	"strings"
+
+	"rsc.io/qr"
 )
 
 // A plain, readable layout. The full Vera email design from the first
@@ -16,11 +18,23 @@ var layout = template.Must(template.New("layout").Parse(`<!doctype html>
 <p style="font-size:26px;font-weight:800;line-height:1.1;margin:0 0 16px">{{.Heading}}</p>
 <p style="font-size:16px;line-height:1.5;margin:0 0 24px;white-space:pre-line">{{.Body}}</p>
 {{if .Code}}<p style="font-size:36px;font-weight:800;letter-spacing:6px;background:#16150F;color:#F5F3EF;border-radius:16px;padding:20px;text-align:center;margin:0 0 24px">{{.Code}}</p>{{end}}
+{{range .Tickets}}<div style="background:#FFFFFF;border-radius:24px;padding:24px;text-align:center;margin:0 0 16px">
+<img src="{{.Image}}" width="240" height="240" alt="Entry code {{.Code}}" style="display:block;margin:0 auto 12px">
+<p style="font-size:22px;font-weight:800;margin:0 0 4px;color:#16150F">{{.Code}}</p>
+<p style="font-size:14px;line-height:1.5;margin:0;color:#7A786C">{{.Label}}</p>
+</div>{{end}}
 <p style="font-size:13px;line-height:1.5;color:#7A786C;margin:0">{{.Footnote}}</p>
 </div></body></html>`))
 
 type layoutData struct {
 	Heading, Body, Code, Footnote string
+	Tickets                       []layoutTicket
+}
+
+type layoutTicket struct {
+	// Image is a cid: address, which html/template would otherwise drop.
+	Image       template.URL
+	Code, Label string
 }
 
 func render(to, subject string, data layoutData, text string) Message {
@@ -152,6 +166,48 @@ func Receipt(to, eventName, when, where string, lines []ReceiptLine, totalKobo i
 	return render(to, "Your tickets for "+eventName,
 		layoutData{Heading: "you're going.", Body: body + "\n\n" + text.String(), Footnote: "Your tickets are in the Vera app, under Tickets. Keep this email as your receipt."},
 		"You're going to "+body+"\n\n"+text.String()+"\nYour tickets are in the Vera app, under Tickets.")
+}
+
+// TicketCode is one ticket in the email sent before a date starts.
+type TicketCode struct {
+	// Code is what the holder reads out; Barcode is what the QR holds.
+	Code, Barcode, TierName, AttendeeName string
+}
+
+// TicketCodes carries someone's entry codes shortly before the doors, for
+// when they can't open the app. The door scans these like the ones in it.
+func TicketCodes(to, eventName, when, where string, tickets []TicketCode) (Message, error) {
+	heading, subject, stops := "your way in.", "Your ticket for "+eventName, "it stops working"
+	intro := "Show this code at the door if you can't open the Vera app."
+	if len(tickets) > 1 {
+		subject = "Your tickets for " + eventName
+		intro = "Show these codes at the door if you can't open the Vera app. Each one lets one person in."
+		stops = "its code stops working"
+	}
+	body := fmt.Sprintf("%s, %s. %s\n\n%s", eventName, when, where, intro)
+	footnote := "Anyone with a code can use it to get in, so don't share this email. If you send or resell a ticket, " + stops + "."
+
+	data := layoutData{Heading: heading, Body: body, Footnote: footnote}
+	images := make([]InlineImage, 0, len(tickets))
+	text := body + "\n"
+	for i, ticket := range tickets {
+		code, err := qr.Encode(ticket.Barcode, qr.M)
+		if err != nil {
+			return Message{}, fmt.Errorf("mail: drawing an entry code: %w", err)
+		}
+		code.Scale = 8
+		label := ticket.TierName
+		if ticket.AttendeeName != "" {
+			label += " · " + ticket.AttendeeName
+		}
+		id := fmt.Sprintf("ticket-%d", i+1)
+		images = append(images, InlineImage{ID: id, PNG: code.PNG()})
+		data.Tickets = append(data.Tickets, layoutTicket{Image: template.URL("cid:" + id), Code: ticket.Code, Label: label}) // #nosec G203 -- our own id
+		text += fmt.Sprintf("\n%s: %s", label, ticket.Code)
+	}
+	message := render(to, subject, data, text+"\n\n"+footnote)
+	message.Inline = images
+	return message, nil
 }
 
 // BidAccepted tells a bidder the seller took their offer and how long

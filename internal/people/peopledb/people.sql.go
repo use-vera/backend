@@ -115,7 +115,7 @@ func (q *Queries) FollowState(ctx context.Context, arg FollowStateParams) (Follo
 
 const getProfile = `-- name: GetProfile :one
 WITH person AS (
-    SELECT u.id, u.email, u.full_name, u.handle, u.avatar_url, u.bio, u.title, u.city, u.phone_encrypted, u.marketing_opt_in, u.terms_accepted_at, u.onboarding_completed_at, u.is_admin, u.last_sign_in_at, u.deleted_at, u.purge_after, u.created_at, u.updated_at, u.theme, u.weekly_digest, u.share_activity, u.preferred_categories, u.push_reminders, u.push_resale, u.push_event_chat, u.push_social, u.push_watches, u.pending_email, u.followers_count, u.following_count,
+    SELECT u.id, u.email, u.full_name, u.handle, u.avatar_url, u.bio, u.title, u.city, u.phone_encrypted, u.marketing_opt_in, u.terms_accepted_at, u.onboarding_completed_at, u.is_admin, u.last_sign_in_at, u.deleted_at, u.purge_after, u.created_at, u.updated_at, u.theme, u.weekly_digest, u.share_activity, u.preferred_categories, u.push_reminders, u.push_resale, u.push_event_chat, u.push_social, u.push_watches, u.pending_email, u.followers_count, u.following_count, u.push_hosts,
         EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1 AND f.following_id = u.id) AS is_following,
         EXISTS (SELECT 1 FROM blocks b WHERE b.blocker_id = $1 AND b.blocked_id = u.id) AS blocked_by_you
     FROM users u

@@ -477,3 +477,22 @@ ORDER BY v.verified DESC,
          ELSE ST_Distance(v.location, ST_SetSRID(ST_MakePoint(sqlc.narg('lng')::float8, sqlc.narg('lat')::float8), 4326)::geography) END,
     similarity(v.normalized_name, sqlc.arg('term')::text) DESC
 LIMIT 8;
+
+-- name: ClaimEventToAnnounce :one
+-- One newly published event whose host's followers haven't been told, marked
+-- as told in the same statement. Only recent ones: if the worker was down
+-- for days, old news stays quiet.
+UPDATE events e SET followers_told_at = now()
+FROM users h
+WHERE e.id = (SELECT x.id FROM events x
+              WHERE x.status = 'published' AND x.followers_told_at IS NULL
+                AND x.published_at > now() - interval '1 day' AND x.series_ends_at > now()
+              ORDER BY x.published_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+  AND h.id = e.organizer_id
+RETURNING e.id, e.name, e.organizer_id, h.full_name AS host_name, e.city, e.timezone,
+    COALESCE((SELECT min(d.starts_at) FROM event_occurrences d
+              WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()), e.starts_at)::timestamptz AS next_starts_at;
+
+-- name: HostFollowers :many
+SELECT f.follower_id FROM follows f JOIN users u ON u.id = f.follower_id AND u.deleted_at IS NULL
+WHERE f.following_id = sqlc.arg('host_id')::uuid;

@@ -1025,7 +1025,7 @@ WITH o AS (
     SELECT id, buyer_id, event_id, date_id, tier_id, quantity, status, unit_base_kobo, unit_fee_kobo, unit_total_kobo, total_kobo, fee_mode, platform_fee_bps, currency, attendee_name, payment_reference, authorization_url, access_code, idempotency_key, expires_at, paid_at, created_at, updated_at, kind, upgrade_ticket_id, promo_code_id, unit_discount_kobo, add_ons_kobo, receipt_sent_at, vera_fee_kobo, processor_fee_kobo, settled_at, listing_id FROM orders WHERE event_id = $1::uuid AND status IN ('paid', 'refunded')
       AND ($2::uuid IS NULL OR date_id = $2::uuid)
 ), k AS (
-    SELECT id, code, order_id, event_id, date_id, tier_id, buyer_id, holder_id, status, attendee_name, unit_base_kobo, unit_fee_kobo, unit_total_kobo, used_at, used_by, created_at, unit_discount_kobo, barcode_version, updated_at, used_device_id FROM tickets WHERE event_id = $1::uuid AND status IN ('valid', 'used')
+    SELECT id, code, order_id, event_id, date_id, tier_id, buyer_id, holder_id, status, attendee_name, unit_base_kobo, unit_fee_kobo, unit_total_kobo, used_at, used_by, created_at, unit_discount_kobo, barcode_version, updated_at, used_device_id, code_emailed_version FROM tickets WHERE event_id = $1::uuid AND status IN ('valid', 'used')
       AND ($2::uuid IS NULL OR date_id = $2::uuid)
 )
 SELECT
@@ -1734,6 +1734,71 @@ type MarkRefundDueParams struct {
 func (q *Queries) MarkRefundDue(ctx context.Context, arg MarkRefundDueParams) error {
 	_, err := q.db.Exec(ctx, markRefundDue, arg.ProcessorFeeKobo, arg.OrderID)
 	return err
+}
+
+const myAcceptedOffers = `-- name: MyAcceptedOffers :many
+SELECT l.id AS listing_id, e.id AS event_id, e.name AS event_name, e.image_url, d.starts_at, e.timezone, t.name AS tier_name,
+    b.amount_kobo, e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency, l.reserved_until,
+    COALESCE(l.held_until > now(), false)::boolean AS paying
+FROM resale_bids b
+JOIN resale_listings l ON l.id = b.listing_id AND l.reserved_bid_id = b.id AND l.status = 'listed' AND l.reserved_until > now()
+JOIN events e ON e.id = l.event_id AND e.status = 'published' AND e.resale_enabled
+JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+JOIN ticket_tiers t ON t.id = l.tier_id
+WHERE b.bidder_id = $1::uuid AND b.status = 'accepted'
+ORDER BY l.reserved_until
+`
+
+type MyAcceptedOffersRow struct {
+	ListingID           string
+	EventID             string
+	EventName           string
+	ImageUrl            string
+	StartsAt            time.Time
+	Timezone            string
+	TierName            string
+	AmountKobo          int64
+	PlatformFeeBps      int32
+	PlatformFeeFlatKobo int64
+	Currency            string
+	ReservedUntil       *time.Time
+	Paying              bool
+}
+
+// Resale tickets set aside for someone whose offer the seller accepted, until
+// their time to pay runs out. paying: they've started, and it isn't confirmed.
+func (q *Queries) MyAcceptedOffers(ctx context.Context, bidderID string) ([]MyAcceptedOffersRow, error) {
+	rows, err := q.db.Query(ctx, myAcceptedOffers, bidderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MyAcceptedOffersRow
+	for rows.Next() {
+		var i MyAcceptedOffersRow
+		if err := rows.Scan(
+			&i.ListingID,
+			&i.EventID,
+			&i.EventName,
+			&i.ImageUrl,
+			&i.StartsAt,
+			&i.Timezone,
+			&i.TierName,
+			&i.AmountKobo,
+			&i.PlatformFeeBps,
+			&i.PlatformFeeFlatKobo,
+			&i.Currency,
+			&i.ReservedUntil,
+			&i.Paying,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const myOrders = `-- name: MyOrders :many
@@ -3353,6 +3418,80 @@ func (q *Queries) TicketBlockers(ctx context.Context, holderID string) (TicketBl
 		&i.WithdrawalsOpen,
 	)
 	return i, err
+}
+
+const ticketCodesDue = `-- name: TicketCodesDue :many
+WITH due AS (
+    SELECT k.id FROM tickets k
+    JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
+        AND d.starts_at > now() AND d.starts_at <= now() + interval '1 hour'
+    JOIN events e ON e.id = k.event_id AND e.status = 'published'
+    WHERE k.status = 'valid' AND k.code_emailed_version IS DISTINCT FROM k.barcode_version
+    ORDER BY d.starts_at, k.date_id, k.holder_id
+    LIMIT 500 FOR UPDATE OF k SKIP LOCKED
+), sent AS (
+    UPDATE tickets k SET code_emailed_version = k.barcode_version FROM due WHERE k.id = due.id
+    RETURNING k.id, k.code, k.barcode_version, k.date_id, k.event_id, k.tier_id, k.holder_id, k.attendee_name
+)
+SELECT s.id, s.code, s.barcode_version, s.date_id, s.holder_id, s.attendee_name, t.name AS tier_name,
+    u.email, e.name AS event_name, e.address, e.timezone, d.starts_at
+FROM sent s
+JOIN users u ON u.id = s.holder_id AND u.deleted_at IS NULL
+JOIN events e ON e.id = s.event_id
+JOIN event_occurrences d ON d.id = s.date_id
+JOIN ticket_tiers t ON t.id = s.tier_id
+ORDER BY s.date_id, s.holder_id, s.code
+`
+
+type TicketCodesDueRow struct {
+	ID             string
+	Code           string
+	BarcodeVersion int32
+	DateID         string
+	HolderID       string
+	AttendeeName   string
+	TierName       string
+	Email          string
+	EventName      string
+	Address        string
+	Timezone       string
+	StartsAt       time.Time
+}
+
+// Tickets for dates starting within the hour whose current code hasn't been
+// emailed to whoever holds them, marked as sent in the same statement. A
+// ticket bought or received inside that hour is picked up on the next run.
+func (q *Queries) TicketCodesDue(ctx context.Context) ([]TicketCodesDueRow, error) {
+	rows, err := q.db.Query(ctx, ticketCodesDue)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []TicketCodesDueRow
+	for rows.Next() {
+		var i TicketCodesDueRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Code,
+			&i.BarcodeVersion,
+			&i.DateID,
+			&i.HolderID,
+			&i.AttendeeName,
+			&i.TierName,
+			&i.Email,
+			&i.EventName,
+			&i.Address,
+			&i.Timezone,
+			&i.StartsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const transfers = `-- name: Transfers :many

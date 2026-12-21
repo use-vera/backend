@@ -22,6 +22,7 @@ func (h *Handlers) resaleRoutes(router chi.Router) {
 	router.With(auth.Optional(h.tokens, h.sessions)).Get("/events/{eventID}/resale", h.market)
 	router.Group(func(r chi.Router) {
 		r.Use(auth.Require(h.tokens, h.sessions))
+		r.Get("/me/resale-offers", h.acceptedOffers)
 		r.Get("/tickets/{ticketID}/resale", h.resaleOptions)
 		r.Put("/tickets/{ticketID}/resale", h.listForResale)
 		r.Delete("/tickets/{ticketID}/resale", h.takeDown)
@@ -48,6 +49,19 @@ func (h *Handlers) market(w http.ResponseWriter, r *http.Request) {
 		viewer = &p
 	}
 	items, err := h.service.Market(r.Context(), viewer, id, dateID)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handlers) acceptedOffers(w http.ResponseWriter, r *http.Request) {
+	p, ok := caller(w, r)
+	if !ok {
+		return
+	}
+	items, err := h.service.AcceptedOffers(r.Context(), p)
 	if err != nil {
 		httpx.Error(w, r, err)
 		return

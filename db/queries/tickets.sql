@@ -1353,3 +1353,42 @@ FROM due, users u, events e
 WHERE s.user_id = due.user_id AND s.event_id = due.event_id
   AND u.id = s.user_id AND u.deleted_at IS NULL AND e.id = s.event_id
 RETURNING u.id AS user_id, e.id AS event_id, e.name AS event_name, due.date_id, due.starts_at, e.timezone, due.fresh;
+
+-- name: TicketCodesDue :many
+-- Tickets for dates starting within the hour whose current code hasn't been
+-- emailed to whoever holds them, marked as sent in the same statement. A
+-- ticket bought or received inside that hour is picked up on the next run.
+WITH due AS (
+    SELECT k.id FROM tickets k
+    JOIN event_occurrences d ON d.id = k.date_id AND d.status = 'scheduled'
+        AND d.starts_at > now() AND d.starts_at <= now() + interval '1 hour'
+    JOIN events e ON e.id = k.event_id AND e.status = 'published'
+    WHERE k.status = 'valid' AND k.code_emailed_version IS DISTINCT FROM k.barcode_version
+    ORDER BY d.starts_at, k.date_id, k.holder_id
+    LIMIT 500 FOR UPDATE OF k SKIP LOCKED
+), sent AS (
+    UPDATE tickets k SET code_emailed_version = k.barcode_version FROM due WHERE k.id = due.id
+    RETURNING k.id, k.code, k.barcode_version, k.date_id, k.event_id, k.tier_id, k.holder_id, k.attendee_name
+)
+SELECT s.id, s.code, s.barcode_version, s.date_id, s.holder_id, s.attendee_name, t.name AS tier_name,
+    u.email, e.name AS event_name, e.address, e.timezone, d.starts_at
+FROM sent s
+JOIN users u ON u.id = s.holder_id AND u.deleted_at IS NULL
+JOIN events e ON e.id = s.event_id
+JOIN event_occurrences d ON d.id = s.date_id
+JOIN ticket_tiers t ON t.id = s.tier_id
+ORDER BY s.date_id, s.holder_id, s.code;
+
+-- name: MyAcceptedOffers :many
+-- Resale tickets set aside for someone whose offer the seller accepted, until
+-- their time to pay runs out. paying: they've started, and it isn't confirmed.
+SELECT l.id AS listing_id, e.id AS event_id, e.name AS event_name, e.image_url, d.starts_at, e.timezone, t.name AS tier_name,
+    b.amount_kobo, e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency, l.reserved_until,
+    COALESCE(l.held_until > now(), false)::boolean AS paying
+FROM resale_bids b
+JOIN resale_listings l ON l.id = b.listing_id AND l.reserved_bid_id = b.id AND l.status = 'listed' AND l.reserved_until > now()
+JOIN events e ON e.id = l.event_id AND e.status = 'published' AND e.resale_enabled
+JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
+JOIN ticket_tiers t ON t.id = l.tier_id
+WHERE b.bidder_id = sqlc.arg('bidder_id')::uuid AND b.status = 'accepted'
+ORDER BY l.reserved_until;

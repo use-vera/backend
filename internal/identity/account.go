@@ -34,6 +34,7 @@ type PreferencesPatch struct {
 	PushEventChat       *bool
 	PushSocial          *bool
 	PushWatches         *bool
+	PushHosts           *bool
 }
 
 func (s *Service) UpdatePreferences(ctx context.Context, principal auth.Principal, patch PreferencesPatch) (Profile, error) {
@@ -42,7 +43,7 @@ func (s *Service) UpdatePreferences(ctx context.Context, principal auth.Principa
 		ShareActivity: patch.ShareActivity, MarketingOptIn: patch.MarketingOptIn,
 		PreferredCategories: patch.PreferredCategories,
 		PushReminders:       patch.PushReminders, PushResale: patch.PushResale, PushEventChat: patch.PushEventChat,
-		PushSocial: patch.PushSocial, PushWatches: patch.PushWatches,
+		PushSocial: patch.PushSocial, PushWatches: patch.PushWatches, PushHosts: patch.PushHosts,
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Profile{}, errSession

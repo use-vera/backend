@@ -34,6 +34,7 @@ const (
 	TopicEventChat Topic = "event_chat"
 	TopicSocial    Topic = "social"
 	TopicWatches   Topic = "watches"
+	TopicHosts     Topic = "hosts"
 )
 
 // Kind names what happened. The app picks the icon and the screen from it.
@@ -41,6 +42,7 @@ type Kind string
 
 const (
 	KindFollowed          Kind = "followed"
+	KindHostPublished     Kind = "host_published"
 	KindDoorStaffAdded    Kind = "door_staff_added"
 	KindEventReminder     Kind = "event_reminder"
 	KindEventUpdate       Kind = "event_update"
@@ -71,6 +73,7 @@ const (
 
 var topics = map[Kind]Topic{
 	KindFollowed:          TopicSocial,
+	KindHostPublished:     TopicHosts,
 	KindDoorStaffAdded:    TopicNone,
 	KindEventReminder:     TopicReminders,
 	KindEventUpdate:       TopicNone,

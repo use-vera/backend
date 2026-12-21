@@ -290,6 +290,7 @@ WHERE n.id = ANY ($1::uuid[])
         WHEN 'event_chat' THEN u.push_event_chat
         WHEN 'social'     THEN u.push_social
         WHEN 'watches'    THEN u.push_watches
+        WHEN 'hosts'      THEN u.push_hosts
         ELSE true
       END
 ORDER BY n.created_at, s.id

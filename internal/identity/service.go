@@ -148,6 +148,7 @@ type PushPreferences struct {
 	EventChat bool `json:"eventChat"`
 	Social    bool `json:"social"`
 	Watches   bool `json:"watches"`
+	Hosts     bool `json:"hosts"`
 }
 
 func phoneContext(userID string) string { return "users.phone:" + userID }
@@ -177,7 +178,7 @@ func (s *Service) profileOf(user identitydb.User) (Profile, error) {
 			MarketingOptIn: user.MarketingOptIn, PreferredCategories: categories,
 			Push: PushPreferences{
 				Reminders: user.PushReminders, Resale: user.PushResale, EventChat: user.PushEventChat,
-				Social: user.PushSocial, Watches: user.PushWatches,
+				Social: user.PushSocial, Watches: user.PushWatches, Hosts: user.PushHosts,
 			},
 		},
 	}, nil

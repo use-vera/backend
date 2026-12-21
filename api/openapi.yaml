@@ -285,6 +285,7 @@ paths:
                     eventChat: { type: boolean }
                     social: { type: boolean }
                     watches: { type: boolean }
+                    hosts: { type: boolean }
       responses:
         "200":
           description: The updated profile, settings included
@@ -1696,7 +1697,7 @@ paths:
       summary: Tickets for sale for an event, cheapest first
       description: >
         Public. buyerPaysKobo is the price plus Vera's 5% + ₦100. Signed in,
-        each listing carries myBid (your latest offer: amountKobo, status), and
+        each listing carries myBid (your latest offer: amountKobo, buyerPaysKobo with the fee, status), and
         a listing set aside for your accepted offer is shown to you alone, with
         reservedUntil, so you can pay for it.
       parameters:
@@ -1735,6 +1736,14 @@ paths:
         - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "200": { description: "Done" }
+
+  /v2/me/resale-offers:
+    get:
+      summary: Resale tickets set aside for me
+      description: >
+        Offers of yours that sellers accepted and you haven't paid for yet, soonest to run out first: listingId, eventId, eventName, imageUrl, startsAt, timezone, tierName, amountKobo (your offer), buyerPaysKobo (with the fee), currency, reservedUntil, and paying (you've started a payment that isn't confirmed). Pay with /v2/resale/{listingId}/checkout.
+      responses:
+        "200": { description: "items" }
 
   /v2/resale/{listingId}/bids:
     post:
@@ -1894,7 +1903,7 @@ paths:
     get:
       summary: My notifications, newest first
       description: >
-        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid_accepted, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid, emergency_alert, emergency_update. Two queries at most.
+        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, host_published (someone you follow put an event live), door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid_accepted, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid, emergency_alert, emergency_update. Two queries at most.
       parameters:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
@@ -3283,6 +3292,7 @@ components:
             eventChat: { type: boolean }
             social: { type: boolean }
             watches: { type: boolean }
+            hosts: { type: boolean }
 
     PersonCard:
       type: object

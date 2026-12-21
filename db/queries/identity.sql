@@ -39,6 +39,7 @@ UPDATE users SET
     push_event_chat      = COALESCE(sqlc.narg('push_event_chat'), push_event_chat),
     push_social          = COALESCE(sqlc.narg('push_social'), push_social),
     push_watches         = COALESCE(sqlc.narg('push_watches'), push_watches),
+    push_hosts           = COALESCE(sqlc.narg('push_hosts'), push_hosts),
     updated_at           = now()
 WHERE id = sqlc.arg('id') AND deleted_at IS NULL
 RETURNING *;

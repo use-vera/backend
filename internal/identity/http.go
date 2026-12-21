@@ -466,6 +466,7 @@ func (h *Handlers) updatePreferences(w http.ResponseWriter, r *http.Request) {
 			EventChat *bool `json:"eventChat"`
 			Social    *bool `json:"social"`
 			Watches   *bool `json:"watches"`
+			Hosts     *bool `json:"hosts"`
 		} `json:"push"`
 	}
 	if err := httpx.DecodeJSON(r, &body); err != nil {
@@ -505,7 +506,7 @@ func (h *Handlers) updatePreferences(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Push != nil {
 		patch.PushReminders, patch.PushResale, patch.PushEventChat = body.Push.Reminders, body.Push.Resale, body.Push.EventChat
-		patch.PushSocial, patch.PushWatches = body.Push.Social, body.Push.Watches
+		patch.PushSocial, patch.PushWatches, patch.PushHosts = body.Push.Social, body.Push.Watches, body.Push.Hosts
 	}
 
 	profile, err := h.service.UpdatePreferences(r.Context(), p, patch)

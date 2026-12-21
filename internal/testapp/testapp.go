@@ -105,6 +105,7 @@ type App struct {
 	// Paystack is a fake Paystack the tickets service talks to.
 	Paystack *FakePaystack
 	Tickets  *tickets.Service
+	Events   *events.Service
 	Wallet   *wallet.Service
 	Featured *featured.Service
 	Vendors  *vendors.Service
@@ -231,7 +232,7 @@ func New(t *testing.T) *App {
 	discoveryHandlers := discovery.NewHandlers(discovery.NewService(pool, peopleService), tokens, revocations, limiter)
 
 	return &App{
-		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Wallet: walletService, Featured: featuredService, Vendors: vendorsService,
+		t: t, Pool: pool, Outbox: box, Tokens: tokens, attended: attended, Paystack: fake, Tickets: ticketsService, Events: eventsService, Wallet: walletService, Featured: featuredService, Vendors: vendorsService,
 		Notify: notifyService, Expo: expo, Hub: hub, Cloudinary: cloudinary, Feed: feedService, Together: togetherService, Model: model, Safety: safetyService, Uploads: uploadsService,
 		TicketPublicKey: ticketKey.Public().(ed25519.PublicKey),
 		handler: server.NewRouter(server.Deps{
