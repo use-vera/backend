@@ -244,7 +244,104 @@ func (q *Queries) DiscoverCities(ctx context.Context) ([]DiscoverCitiesRow, erro
 	return items, nil
 }
 
+const featuredToday = `-- name: FeaturedToday :many
+SELECT nx.id AS date_id, nx.starts_at, nx.ends_at,
+    e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
+    e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
+    EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = $1::uuid AND s.event_id = e.id) AS saved
+FROM featured_slots fs
+JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
+JOIN events e ON e.id = fs.event_id AND e.status = 'published'
+CROSS JOIN LATERAL (SELECT d.id, d.starts_at, d.ends_at FROM event_occurrences d
+                    WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
+                    ORDER BY d.starts_at LIMIT 1) nx
+LEFT JOIN venues v ON v.id = e.venue_id
+WHERE fs.format = 'featured' AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date
+  AND ($2::text IS NULL OR lower(e.city) = lower($2::text))
+  AND ($1::uuid IS NULL OR NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)
+         OR (b.blocker_id = $1::uuid AND b.blocked_id = e.organizer_id)))
+ORDER BY nx.starts_at, nx.id
+`
+
+type FeaturedTodayParams struct {
+	ViewerID *string
+	City     *string
+}
+
+type FeaturedTodayRow struct {
+	DateID        string
+	StartsAt      time.Time
+	EndsAt        time.Time
+	ID            string
+	Status        string
+	Name          string
+	ImageUrl      string
+	Recurrence    string
+	Timezone      string
+	Address       string
+	City          string
+	IsPaid        bool
+	PriceFromKobo int64
+	Currency      string
+	VenueName     *string
+	Saved         bool
+}
+
+// Events paid to be featured today, each at its next date, for people
+// without a Home of their own: the web, signed out. A city narrows it.
+func (q *Queries) FeaturedToday(ctx context.Context, arg FeaturedTodayParams) ([]FeaturedTodayRow, error) {
+	rows, err := q.db.Query(ctx, featuredToday, arg.ViewerID, arg.City)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []FeaturedTodayRow
+	for rows.Next() {
+		var i FeaturedTodayRow
+		if err := rows.Scan(
+			&i.DateID,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.ID,
+			&i.Status,
+			&i.Name,
+			&i.ImageUrl,
+			&i.Recurrence,
+			&i.Timezone,
+			&i.Address,
+			&i.City,
+			&i.IsPaid,
+			&i.PriceFromKobo,
+			&i.Currency,
+			&i.VenueName,
+			&i.Saved,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const homeCandidates = `-- name: HomeCandidates :many
+WITH featured AS MATERIALIZED (
+    SELECT fs.event_id FROM featured_slots fs JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
+    WHERE fs.format = 'featured' AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date
+), dates AS (
+    SELECT d.id, d.event_id, d.starts_at, d.ends_at FROM event_occurrences d
+    WHERE d.status = 'scheduled' AND d.ends_at > now() AND d.starts_at < $3::timestamptz
+    UNION ALL
+    SELECT nx.id, f.event_id, nx.starts_at, nx.ends_at FROM featured f
+    CROSS JOIN LATERAL (SELECT d.id, d.starts_at, d.ends_at FROM event_occurrences d
+                        WHERE d.event_id = f.event_id AND d.status = 'scheduled' AND d.ends_at > now()
+                        ORDER BY d.starts_at LIMIT 1) nx
+    WHERE nx.starts_at >= $3::timestamptz
+)
 SELECT o.id AS date_id, o.starts_at, o.ends_at,
     e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
     e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
@@ -252,9 +349,7 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
     EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $1::uuid AND f.following_id = e.organizer_id) AS host_followed,
     EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = $1::uuid AND s.event_id = e.id) AS saved,
     (SELECT count(*) FROM saved_events s WHERE s.event_id = e.id AND s.created_at > now() - interval '7 days')::integer AS saves_this_week,
-    -- Paid to be featured today (a Lagos day).
-    EXISTS (SELECT 1 FROM featured_slots fs JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
-            WHERE fs.event_id = e.id AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date) AS featured,
+    (e.id IN (SELECT event_id FROM featured))::boolean AS featured,
     -- People the viewer follows who hold a ticket for this date and share
     -- where they go with followers.
     ARRAY(SELECT DISTINCT fu.full_name FROM tickets k
@@ -269,12 +364,11 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
                     JOIN users fu ON fu.id = k.holder_id AND fu.share_activity AND fu.deleted_at IS NULL
                     WHERE k.date_id = o.id AND k.status IN ('valid', 'used')
                     ORDER BY fu.full_name LIMIT 5) p), '[]')::jsonb AS friend_people
-FROM event_occurrences o
+FROM dates o
 JOIN events e ON e.id = o.event_id
 LEFT JOIN venues v ON v.id = e.venue_id
-WHERE o.status = 'scheduled' AND e.status = 'published'
-  AND o.ends_at > now() AND o.starts_at < $2::timestamptz
-  AND ($3::text IS NULL OR lower(e.city) = lower($3::text))
+WHERE e.status = 'published'
+  AND ($2::text IS NULL OR lower(e.city) = lower($2::text))
   AND NOT EXISTS (
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)
@@ -290,8 +384,8 @@ LIMIT 300
 
 type HomeCandidatesParams struct {
 	ViewerID string
-	Until    time.Time
 	City     *string
+	Until    time.Time
 }
 
 type HomeCandidatesRow struct {
@@ -321,12 +415,13 @@ type HomeCandidatesRow struct {
 
 // Dates in the next three weeks (in the person's city when they have one),
 // with what ranking needs: categories, whether they follow the host, and
-// how many people saved the event this week.
+// how many people saved the event this week. An event paid to be featured
+// today (a Lagos day) comes back however far off it is, at its next date.
 // Featured dates first, then dates friends are going to, so a busy few
 // weeks can't push a paid place or a friend out of the 300 that ranking
 // looks at.
 func (q *Queries) HomeCandidates(ctx context.Context, arg HomeCandidatesParams) ([]HomeCandidatesRow, error) {
-	rows, err := q.db.Query(ctx, homeCandidates, arg.ViewerID, arg.Until, arg.City)
+	rows, err := q.db.Query(ctx, homeCandidates, arg.ViewerID, arg.City, arg.Until)
 	if err != nil {
 		return nil, err
 	}

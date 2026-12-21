@@ -1,36 +1,36 @@
-// Package featured sells days on Home: an organizer pays to have an event
-// featured, a fixed number of events a day (Lagos days), paid through
-// Paystack like tickets. The money is Vera's revenue.
+// Package featured sells days on Home: an organizer pays to promote an event
+// as a featured event, a banner, or both. Each format has a fixed number of
+// places a day (Lagos days), paid through Paystack like tickets. The money
+// is Vera's revenue.
 package featured
 
 import (
 	"context"
 	"crypto/rand"
 	"errors"
-	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/use-vera/backend/internal/apierr"
 	"github.com/use-vera/backend/internal/auth"
 	"github.com/use-vera/backend/internal/featured/featureddb"
 	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
+	"github.com/use-vera/backend/internal/uploads"
 )
 
 const (
-	// PricePerDayKobo is what one day on Home costs (₦2,000).
-	PricePerDayKobo int64 = 200_000
-	// PlacesPerDay is how many events can be featured on one day. The
-	// database enforces it too (featured_days' check).
-	PlacesPerDay = 10
-	MaxDays      = 30
-	holdFor      = 30 * time.Minute
+	FormatFeatured = "featured"
+	FormatBanner   = "banner"
+	// MaxPlacesEach is how many places of a format one organizer can have on
+	// the same day, so nobody can buy the whole of Home.
+	MaxPlacesEach = 2
+	MaxDays       = 30
+	holdFor       = 30 * time.Minute
 	// ReferencePrefix marks a featured booking's Paystack reference, so the
 	// shared webhook knows where to send it.
 	ReferencePrefix = "VRF-"
@@ -55,8 +55,18 @@ type Service struct {
 	queries    *featureddb.Queries
 	paystack   *payments.Gateway
 	returnURLs []string
+	uploads    Uploads
 	now        func() time.Time
 }
+
+// Uploads checks a banner's picture and marks it used.
+type Uploads interface {
+	Check(ctx context.Context, owner auth.Principal, purpose uploads.Purpose, ids []string) ([]uploads.Media, error)
+	Claim(ctx context.Context, tx pgx.Tx, owner auth.Principal, media []uploads.Media) error
+}
+
+// SetUploads plugs in where banner pictures come from. Without it, banners can't be booked.
+func (s *Service) SetUploads(uploads Uploads) { s.uploads = uploads }
 
 func NewService(pool *pgxpool.Pool, client *payments.Gateway, returnURLs []string) *Service {
 	return &Service{pool: pool, queries: featureddb.New(pool), paystack: client, returnURLs: returnURLs, now: time.Now}
@@ -81,26 +91,26 @@ type Availability struct {
 	Days            []Day `json:"days"`
 }
 
-// Availability is how many places are left on each day from a date.
-func (s *Service) Availability(ctx context.Context, from string, days int) (Availability, error) {
-	first := today(s.now())
-	if from != "" {
-		parsed, err := time.Parse(time.DateOnly, from)
-		if err != nil {
-			return Availability{}, invalid("from", "Use a date like 2027-01-31.")
-		}
-		first = parsed
-	}
-	days = min(max(days, 1), 60)
-	rows, err := s.queries.Availability(ctx, featureddb.AvailabilityParams{PerDay: PlacesPerDay, FirstDay: first, Days: int32(days)}) // #nosec G115 -- 1..60
+// Availability is how many featured places are left on each day from a date.
+// Options says the same for every format; this one is for apps from before
+// there was more than one.
+func (s *Service) Availability(ctx context.Context, organizer auth.Principal, from string, days int) (Availability, error) {
+	options, err := s.Options(ctx, organizer, from, days)
 	if err != nil {
 		return Availability{}, err
 	}
-	out := Availability{PricePerDayKobo: PricePerDayKobo, Days: make([]Day, 0, len(rows))}
-	for _, row := range rows {
-		out.Days = append(out.Days, Day{Day: row.Day.Format(time.DateOnly), Left: max(row.PlacesLeft, 0)})
+	for _, f := range options.Formats {
+		if f.Format != FormatFeatured {
+			continue
+		}
+		perDay, _ := f.price(1)
+		out := Availability{PricePerDayKobo: perDay, Days: make([]Day, 0, len(f.Days))}
+		for _, d := range f.Days {
+			out.Days = append(out.Days, Day{Day: d.Day, Left: d.PlacesLeft})
+		}
+		return out, nil
 	}
-	return out, nil
+	return Availability{}, errors.New("featured: the featured format is missing its settings")
 }
 
 type Booking struct {
@@ -116,6 +126,13 @@ type Booking struct {
 	HoldExpiresAt    time.Time  `json:"holdExpiresAt"`
 	PaidAt           *time.Time `json:"paidAt"`
 	CreatedAt        time.Time  `json:"createdAt"`
+	// Formats is what was bought: featured, banner or both.
+	Formats   []string `json:"formats"`
+	BannerURL *string  `json:"bannerUrl"`
+	// Review is where a banner's picture stands with the team: waiting,
+	// approved or refused (ReviewNote says why). Null without a banner.
+	Review     *string `json:"review"`
+	ReviewNote string  `json:"reviewNote"`
 }
 
 func present(b featureddb.FeaturedBooking) Booking {
@@ -123,6 +140,7 @@ func present(b featureddb.FeaturedBooking) Booking {
 		ID: b.ID, EventID: b.EventID, FirstDay: b.FirstDay.Format(time.DateOnly), Days: b.Days, AmountKobo: b.AmountKobo,
 		Currency: b.Currency, Status: b.Status, Reference: b.PaymentReference, AuthorizationURL: b.AuthorizationUrl,
 		HoldExpiresAt: b.ExpiresAt, PaidAt: b.PaidAt, CreatedAt: b.CreatedAt,
+		Formats: b.Formats, BannerURL: b.BannerUrl, Review: b.Review, ReviewNote: b.ReviewNote,
 	}
 }
 
@@ -148,104 +166,6 @@ func (s *Service) event(ctx context.Context, organizer auth.Principal, eventID s
 		return event, errNotHost
 	}
 	return event, nil
-}
-
-// Book holds places for an event on a run of days and starts the payment.
-// Places are taken in the same transaction as the booking, so two
-// organizers can never both get a day's last place.
-func (s *Service) Book(ctx context.Context, organizer auth.Principal, eventID string, in BookInput) (Booking, error) {
-	event, err := s.event(ctx, organizer, eventID)
-	if err != nil {
-		return Booking{}, err
-	}
-	if event.Status != "published" {
-		return Booking{}, apierr.Conflict("EVENT_NOT_LIVE", "Publish the event before featuring it.")
-	}
-	first, err := time.Parse(time.DateOnly, in.FirstDay)
-	if err != nil {
-		return Booking{}, invalid("firstDay", "Use a date like 2027-01-31.")
-	}
-	if in.Days < 1 || in.Days > MaxDays {
-		return Booking{}, invalid("days", fmt.Sprintf("Book 1 to %d days at a time.", MaxDays))
-	}
-	if first.Before(today(s.now())) {
-		return Booking{}, invalid("firstDay", "Pick today or a day after.")
-	}
-	last := first.AddDate(0, 0, in.Days-1)
-	if last.After(today(event.LastEndsAt)) {
-		return Booking{}, invalid("days", "Feature the event only on days before it's over.")
-	}
-	if !s.paystack.Configured() {
-		return Booking{}, errNoPayments
-	}
-	callback, err := s.returnURL(in.ReturnURL)
-	if err != nil {
-		return Booking{}, err
-	}
-	if err := s.paystack.Check(ctx, organizer.UserID, in.PayWith); err != nil {
-		return Booking{}, err
-	}
-	reference, err := newReference()
-	if err != nil {
-		return Booking{}, err
-	}
-
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return Booking{}, err
-	}
-	defer tx.Rollback(ctx)
-	queries := s.queries.WithTx(tx)
-	booking, err := queries.CreateBooking(ctx, featureddb.CreateBookingParams{
-		EventID: eventID, OrganizerID: organizer.UserID, FirstDay: first, Days: int32(in.Days), // #nosec G115 -- 1..30
-		AmountKobo: PricePerDayKobo * int64(in.Days), PaymentReference: reference, ExpiresAt: s.now().Add(holdFor),
-	})
-	if err != nil {
-		return Booking{}, err
-	}
-	if _, err := queries.TakeDays(ctx, booking.ID); err != nil {
-		return Booking{}, explainTaken(err)
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return Booking{}, err
-	}
-
-	started, err := s.paystack.Start(ctx, payments.Request{UserID: organizer.UserID, Choice: in.PayWith, InitializeRequest: paystack.InitializeRequest{
-		Email: event.OrganizerEmail, AmountKobo: booking.AmountKobo, Currency: booking.Currency, Reference: reference,
-		CallbackURL: callback, Metadata: map[string]any{"featuredBookingId": booking.ID, "eventId": eventID},
-	}})
-	if err != nil {
-		s.cancel(ctx, booking.ID)
-		return Booking{}, err
-	}
-	if started.Settled != nil {
-		if status, err := s.confirm(ctx, *started.Settled); err != nil {
-			// The money has moved; the webhook or a check finishes it.
-			slog.ErrorContext(ctx, "confirming a featured payment by saved card", "booking", booking.ID, "error", err)
-		} else if status != "" {
-			booking.Status = status
-		}
-		return present(booking), nil
-	}
-	if err := s.queries.SetBookingPayment(ctx, featureddb.SetBookingPaymentParams{ID: booking.ID, AuthorizationUrl: started.AuthorizationURL}); err != nil {
-		return Booking{}, err
-	}
-	booking.AuthorizationUrl = started.AuthorizationURL
-	return present(booking), nil
-}
-
-// explainTaken turns a refused place into something the organizer can act on.
-func explainTaken(err error) error {
-	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) {
-		switch pgErr.Code {
-		case "23514": // featured_days' check: the day is full
-			return apierr.Conflict("FEATURED_FULL", "One of those days is fully booked. Check which days have places.")
-		case "23505": // featured_slots' key: the event already has the day
-			return apierr.Conflict("ALREADY_FEATURED", "The event is already featured on one of those days.")
-		}
-	}
-	return err
 }
 
 // cancel drops a booking that never got paid for and gives its places back.
@@ -377,7 +297,7 @@ func (s *Service) confirm(ctx context.Context, txn paystack.Transaction) (string
 		if err != nil {
 			return "", err
 		}
-		if _, takeErr := s.queries.WithTx(savepoint).TakeDays(ctx, booking.ID); takeErr != nil {
+		if takeErr := s.takePlaces(ctx, s.queries.WithTx(savepoint), booking.OrganizerID, booking.ID); takeErr != nil {
 			if err := savepoint.Rollback(ctx); err != nil {
 				return "", err
 			}

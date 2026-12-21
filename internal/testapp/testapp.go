@@ -219,6 +219,7 @@ func New(t *testing.T) *App {
 	hub.Authorize("event", messagingService.MayFollowEvent)
 	cloudinary := newFakeCloudinary(t)
 	uploadsService := uploads.NewService(pool, uploads.NewCloudinary("vera-test", "test-key", fakeCloudinarySecret, cloudinary.server.URL))
+	featuredService.SetUploads(uploadsService)
 	uploadsHandlers := uploads.NewHandlers(uploadsService, tokens, revocations, limiter)
 	feedService := feed.NewService(pool, uploadsService, notifyService, realtime.NewPublisher())
 	feedHandlers := feed.NewHandlers(feedService, tokens, revocations, limiter)

@@ -1852,11 +1852,64 @@ paths:
       responses:
         "200": { description: "text/csv" }
 
+  /v2/featured:
+    get:
+      summary: Events paid to be featured today
+      description: >
+        Public. Event cards at their next date, soonest first; city narrows it. Home already includes these for someone signed in.
+      parameters:
+        - { name: city, in: query, schema: { type: string } }
+      responses:
+        "200": { description: "items" }
+
+  /v2/ads/options:
+    get:
+      summary: What an event can be promoted with
+      description: >
+        Every format (featured, banner): placesPerDay, onSale, firstDay (the soonest a run can start), prices by length, and per day placesLeft and yoursLeft. An organizer has at most 2 places of a format on one day. banner has the smallest picture accepted (twice as wide as tall).
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date } }
+        - { name: days, in: query, schema: { type: integer, maximum: 60 } }
+      responses:
+        "200": { description: "formats, banner" }
+
+  /v2/events/{eventId}/ads:
+    post:
+      summary: Promote an event as featured, a banner, or both (organizer)
+      description: >
+        One of the lengths in /v2/ads/options, one payment. A banner needs bannerUploadId (an upload for ad_banner), starts tomorrow at the soonest, and waits for the team's review. Refusals: AD_NOT_ON_SALE, FEATURED_FULL, AD_LIMIT, ALREADY_FEATURED, BANNER_SHAPE, PAYMENT_PENDING. Confirmed by /v2/featured/{bookingId}/verify or the webhook.
+      parameters:
+        - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                formats: { type: array, items: { type: string, enum: [featured, banner] } }
+                firstDay: { type: string, format: date }
+                days: { type: integer }
+                bannerUploadId: { type: string, format: uuid }
+                returnUrl: { type: string }
+                payWith: { $ref: "#/components/schemas/PayWith" }
+      responses:
+        "201": { description: "booking (with authorizationUrl)" }
+
+  /v2/me/ads:
+    get:
+      summary: Everything I've bought to promote my events, newest first
+      description: >
+        Bookings with eventName, lastDay, formats, review (waiting, approved, refused) and state (paying, in_review, refused, scheduled, live, ended, refunding, refunded).
+      responses:
+        "200": { description: "items" }
+
   /v2/featured/availability:
     get:
       summary: Places left to be featured, day by day
       description: >
-        ₦2,000 a day; 10 events a day (Lagos days).
+        The featured format alone, with its one-day price. /v2/ads/options covers every format.
       parameters:
         - { name: from, in: query, schema: { type: string } }
         - { name: days, in: query, schema: { type: integer } }
@@ -1867,7 +1920,7 @@ paths:
     post:
       summary: Feature an event on Home (organizer)
       description: >
-        1 to 30 days, before the event is over. Places are held for 30 minutes while paying.
+        1 to 30 days at the one-day price each, before the event is over. Places are held for 30 minutes while paying; booking the same days again replaces an unpaid try. /v2/events/{eventId}/ads also sells banners.
       parameters:
         - { name: eventId, in: path, required: true, schema: { type: string, format: uuid } }
       requestBody:

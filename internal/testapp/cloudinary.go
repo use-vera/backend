@@ -74,13 +74,18 @@ func (f *FakeCloudinary) serve(w http.ResponseWriter, r *http.Request) {
 // Upload acts as if the app sent a file under a permission: it lands in
 // Cloudinary with the given format and size.
 func (f *FakeCloudinary) Upload(permission map[string]any, resourceType, format string, bytes int64) {
+	f.UploadSized(permission, resourceType, format, bytes, 1080, 1350)
+}
+
+// UploadSized is Upload with the picture's size.
+func (f *FakeCloudinary) UploadSized(permission map[string]any, resourceType, format string, bytes int64, width, height int) {
 	fields := permission["fields"].(map[string]any)
 	publicID := fields["public_id"].(string)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.files[resourceType+"/"+publicID] = map[string]any{
 		"public_id": publicID, "resource_type": resourceType, "format": format, "bytes": bytes,
-		"width": 1080, "height": 1350, "duration": 12.5,
+		"width": width, "height": height, "duration": 12.5,
 		"secure_url": "https://res.cloudinary.com/vera-test/" + resourceType + "/upload/" + publicID + "." + format,
 	}
 }

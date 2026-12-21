@@ -4,39 +4,98 @@ SELECT e.id, e.organizer_id, e.status, e.name, u.email AS organizer_email,
 FROM events e JOIN users u ON u.id = e.organizer_id
 WHERE e.id = $1;
 
+-- name: AdFormats :many
+-- What's on offer: each format's places a day and what each run costs.
+SELECT f.format, f.places_per_day, f.on_sale,
+    (SELECT jsonb_agg(jsonb_build_object('days', p.days, 'priceKobo', p.price_kobo) ORDER BY p.days)
+     FROM ad_prices p WHERE p.format = f.format)::jsonb AS prices
+FROM ad_formats f ORDER BY f.format DESC;
+
 -- name: Availability :many
--- Places left on each day of a range.
-SELECT g.d::date AS day, (sqlc.arg('per_day')::integer - COALESCE(f.taken, 0))::integer AS places_left
-FROM generate_series(sqlc.arg('first_day')::date, sqlc.arg('first_day')::date + (sqlc.arg('days')::integer - 1), interval '1 day') AS g(d)
-LEFT JOIN featured_days f ON f.day = g.d::date
-ORDER BY g.d;
+-- Places left on each day of a range, for each format, and how many of the
+-- organizer's own places are already on that day.
+SELECT f.format, g.d::date AS day, GREATEST(f.places_per_day - COALESCE(t.taken, 0), 0)::integer AS places_left,
+    (SELECT count(*) FROM featured_slots s JOIN featured_bookings b ON b.id = s.booking_id
+     WHERE s.format = f.format AND s.day = g.d::date AND b.organizer_id = sqlc.arg('organizer_id')::uuid)::integer AS mine
+FROM ad_formats f
+CROSS JOIN generate_series(sqlc.arg('first_day')::date, sqlc.arg('first_day')::date + (sqlc.arg('days')::integer - 1), interval '1 day') AS g(d)
+LEFT JOIN featured_days t ON t.format = f.format AND t.day = g.d::date
+ORDER BY f.format DESC, g.d;
 
 -- name: CreateBooking :one
-INSERT INTO featured_bookings (event_id, organizer_id, first_day, days, amount_kobo, payment_reference, expires_at)
+INSERT INTO featured_bookings (event_id, organizer_id, first_day, days, amount_kobo, payment_reference, expires_at,
+    formats, banner_upload_id, banner_url, review)
 VALUES (sqlc.arg('event_id'), sqlc.arg('organizer_id'), sqlc.arg('first_day'), sqlc.arg('days'), sqlc.arg('amount_kobo'),
-    sqlc.arg('payment_reference'), sqlc.arg('expires_at'))
+    sqlc.arg('payment_reference'), sqlc.arg('expires_at'), sqlc.arg('formats')::text[], sqlc.narg('banner_upload_id'), sqlc.narg('banner_url'),
+    CASE WHEN sqlc.narg('banner_url')::text IS NOT NULL THEN 'waiting' END)
 RETURNING *;
 
--- name: TakeDays :execrows
--- Takes one place on each day of a booking. Over the limit, the day's check
--- fails and the whole booking is undone; a day the event already has fails
--- on the slot's key.
-WITH days AS (
-    SELECT (b.first_day + n)::date AS day, b.event_id, b.id AS booking_id
-    FROM featured_bookings b, generate_series(0, b.days - 1) AS n
+-- name: LockOrganizerAds :exec
+-- One booking at a time per organizer, so two at once can't both slip under
+-- the limit on places. Held until the transaction ends.
+SELECT pg_advisory_xact_lock(hashtextextended('ads:' || sqlc.arg('organizer_id')::text, 0));
+
+-- name: OverOrganizerLimit :one
+-- Whether a booking would give its organizer more than their share of a
+-- format's places on any of its days.
+SELECT EXISTS (
+    SELECT 1 FROM featured_bookings b
+    CROSS JOIN unnest(b.formats) AS f (format)
+    CROSS JOIN generate_series(0, b.days - 1) AS n
+    WHERE b.id = sqlc.arg('booking_id')::uuid
+      AND (SELECT count(*) FROM featured_slots s JOIN featured_bookings o ON o.id = s.booking_id
+           WHERE s.format = f.format AND s.day = (b.first_day + n)::date AND o.organizer_id = b.organizer_id) >= sqlc.arg('max_places')::integer
+)::boolean;
+
+-- name: TakeDays :one
+-- Takes one place for each format on each day of a booking. A full day
+-- isn't taken, so taken comes back short of wanted and the caller undoes
+-- the lot; a day the event already has fails on the slot's key.
+WITH wanted AS (
+    SELECT f.format, (b.first_day + n)::date AS day, b.event_id, b.id AS booking_id
+    FROM featured_bookings b
+    CROSS JOIN unnest(b.formats) AS f (format)
+    CROSS JOIN generate_series(0, b.days - 1) AS n
     WHERE b.id = sqlc.arg('booking_id')::uuid
 ), counted AS (
-    INSERT INTO featured_days (day, taken) SELECT day, 1 FROM days
-    ON CONFLICT (day) DO UPDATE SET taken = featured_days.taken + 1
+    INSERT INTO featured_days (format, day, taken) SELECT format, day, 1 FROM wanted ORDER BY format, day
+    ON CONFLICT (format, day) DO UPDATE SET taken = featured_days.taken + 1
+    WHERE featured_days.taken < (SELECT places_per_day FROM ad_formats a WHERE a.format = featured_days.format)
+    RETURNING 1
+), placed AS (
+    INSERT INTO featured_slots (format, day, event_id, booking_id) SELECT format, day, event_id, booking_id FROM wanted
 )
-INSERT INTO featured_slots (day, event_id, booking_id) SELECT day, event_id, booking_id FROM days;
+SELECT (SELECT count(*) FROM wanted)::integer AS wanted, (SELECT count(*) FROM counted)::integer AS taken;
+
+-- name: UnpaidOnSameDays :many
+-- The organizer's own unpaid bookings holding places this one wants.
+SELECT b.id, b.payment_reference, b.authorization_url FROM featured_bookings b
+WHERE b.event_id = sqlc.arg('event_id')::uuid AND b.organizer_id = sqlc.arg('organizer_id')::uuid AND b.status = 'pending'
+  AND b.formats && sqlc.arg('formats')::text[]
+  AND b.first_day <= sqlc.arg('last_day')::date AND b.first_day + b.days > sqlc.arg('first_day')::date;
+
+-- name: ReusableBanner :one
+-- A picture from an earlier booking of theirs that was never paid for, so
+-- trying again doesn't mean uploading again.
+SELECT banner_url::text FROM featured_bookings
+WHERE banner_upload_id = sqlc.arg('upload_id')::uuid AND organizer_id = sqlc.arg('organizer_id')::uuid
+  AND banner_url IS NOT NULL AND status IN ('cancelled', 'expired', 'pending')
+ORDER BY created_at DESC LIMIT 1;
+
+-- name: MyAds :many
+-- An organizer's bookings across their events, newest first. Ones that were
+-- never paid for are left out.
+SELECT sqlc.embed(b), e.name AS event_name, e.image_url AS event_image_url
+FROM featured_bookings b JOIN events e ON e.id = b.event_id
+WHERE b.organizer_id = sqlc.arg('organizer_id')::uuid AND b.status NOT IN ('expired', 'cancelled')
+ORDER BY b.created_at DESC LIMIT 100;
 
 -- name: ReleaseDays :exec
 -- Gives a booking's places back.
 WITH gone AS (
-    DELETE FROM featured_slots WHERE booking_id = sqlc.arg('booking_id')::uuid RETURNING day
+    DELETE FROM featured_slots WHERE booking_id = sqlc.arg('booking_id')::uuid RETURNING format, day
 )
-UPDATE featured_days f SET taken = greatest(f.taken - 1, 0) FROM gone WHERE f.day = gone.day;
+UPDATE featured_days f SET taken = greatest(f.taken - 1, 0) FROM gone WHERE f.format = gone.format AND f.day = gone.day;
 
 -- name: SetBookingPayment :exec
 UPDATE featured_bookings SET authorization_url = $2 WHERE id = $1;

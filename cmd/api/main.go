@@ -159,6 +159,7 @@ func run() error {
 	hub.Authorize("conversation", messagingService.MayFollow)
 	hub.Authorize("event", messagingService.MayFollowEvent)
 	uploadsService := uploads.NewService(pool, uploads.NewCloudinary(cfg.CloudinaryCloudName, cfg.CloudinaryAPIKey, cfg.CloudinaryAPISecret, cfg.CloudinaryBaseURL))
+	featuredService.SetUploads(uploadsService)
 	uploadsHandlers := uploads.NewHandlers(uploadsService, tokens, revocations, limiter)
 	feedHandlers := feed.NewHandlers(feed.NewService(pool, uploadsService, notifyService, publisher), tokens, revocations, limiter)
 	var model assistant.Model = assistant.NewOllama(cfg.OllamaBaseURL, cfg.AssistantModel, cfg.AssistantTimeout)

@@ -9,6 +9,19 @@ import (
 	"time"
 )
 
+type AdFormat struct {
+	Format       string
+	PlacesPerDay int32
+	OnSale       bool
+	UpdatedAt    time.Time
+}
+
+type AdPrice struct {
+	Format    string
+	Days      int32
+	PriceKobo int64
+}
+
 type AddOn struct {
 	ID                string
 	EventID           string
@@ -382,17 +395,26 @@ type FeaturedBooking struct {
 	PaidAt           *time.Time
 	RefundAttempts   int32
 	CreatedAt        time.Time
+	Formats          []string
+	BannerUploadID   *string
+	BannerUrl        *string
+	Review           *string
+	ReviewNote       string
+	ReviewedBy       *string
+	ReviewedAt       *time.Time
 }
 
 type FeaturedDay struct {
-	Day   time.Time
-	Taken int32
+	Day    time.Time
+	Taken  int32
+	Format string
 }
 
 type FeaturedSlot struct {
 	Day       time.Time
 	EventID   string
 	BookingID string
+	Format    string
 }
 
 type Follow struct {

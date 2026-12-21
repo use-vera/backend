@@ -209,9 +209,13 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 		}
 	}
 
+	// A featured event further off than Home looks is here because its place
+	// was paid for; it's only shown as featured.
+	near := func(r ranked) bool { return r.row.StartsAt.Before(params.Until) }
+
 	var picks []ranked
 	for _, r := range next {
-		if r.match != nil {
+		if r.match != nil && near(r) {
 			picks = append(picks, r)
 		}
 	}
@@ -221,7 +225,7 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	}
 
 	for _, r := range next {
-		if r.row.Featured && len(home.Featured) < 10 {
+		if r.row.Featured { // as many as there are places: every one was paid for
 			home.Featured = append(home.Featured, homeCard(r.row, r.match))
 		}
 	}
@@ -231,7 +235,7 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	var social []ranked
 	withFriends := map[string]bool{}
 	for _, row := range rows {
-		if len(row.FriendsGoing) > 0 && !withFriends[row.ID] {
+		if len(row.FriendsGoing) > 0 && !withFriends[row.ID] && row.StartsAt.Before(params.Until) {
 			withFriends[row.ID] = true
 			social = append(social, ranked{row, score(row, preferred)})
 		}
@@ -250,7 +254,7 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	}
 
 	if len(home.ForYou) == 0 {
-		popular := slices.Clone(next)
+		popular := slices.DeleteFunc(slices.Clone(next), func(r ranked) bool { return !near(r) })
 		slices.SortStableFunc(popular, func(a, b ranked) int { return int(b.row.SavesThisWeek - a.row.SavesThisWeek) })
 		for _, r := range popular[:min(len(popular), 5)] {
 			home.StartHere = append(home.StartHere, homeCard(r.row, nil))
@@ -279,6 +283,21 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 		home.Weekend = append(home.Weekend, out)
 	}
 	return home, nil
+}
+
+// Featured is the events paid to be featured today, for people without a
+// Home: anyone, signed in or not.
+func (s *Service) Featured(ctx context.Context, viewer auth.Principal, city string) ([]Card, error) {
+	rows, err := s.queries.FeaturedToday(ctx, discoverydb.FeaturedTodayParams{ViewerID: viewerID(viewer), City: optional(city)})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]Card, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, card(r.DateID, r.StartsAt, r.EndsAt, r.ID, r.Status, r.Name, r.ImageUrl, r.Recurrence, r.Timezone,
+			r.Address, r.City, r.IsPaid, r.PriceFromKobo, r.Currency, r.VenueName, r.Saved))
+	}
+	return out, nil
 }
 
 func scoreOf(m *Match) int {

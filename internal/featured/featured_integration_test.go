@@ -65,7 +65,6 @@ func TestBookingFeaturedDays(t *testing.T) {
 	if booking["amountKobo"] != float64(400000) || booking["status"] != "pending" || booking["authorizationUrl"] == nil {
 		t.Fatalf("booking: %v", booking)
 	}
-	book(a, host, eventID, day.AddDate(0, 0, 1), 1).Expect(t, 409, "ALREADY_FEATURED")
 	if left := a.Call("GET", "/featured/availability?from="+day.Format(time.DateOnly)+"&days=1", host.Access, nil).Expect(t, 200, "").
 		Data["days"].([]any)[0].(map[string]any)["placesLeft"]; left != float64(9) {
 		t.Fatalf("places left while paying: %v", left)
@@ -76,6 +75,7 @@ func TestBookingFeaturedDays(t *testing.T) {
 	if paid["status"] != "paid" {
 		t.Fatalf("after paying: %v", paid)
 	}
+	book(a, host, eventID, day.AddDate(0, 0, 1), 1).Expect(t, 409, "ALREADY_FEATURED")
 	// Vera keeps ₦4,000 less Paystack's 1.5% + ₦100 (₦160).
 	var kept int64
 	a.Pool.QueryRow(context.Background(), `SELECT sum(CASE WHEN to_account = 'vera' THEN amount_kobo ELSE -amount_kobo END)

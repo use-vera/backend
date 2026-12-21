@@ -18,7 +18,21 @@ FROM users u WHERE u.id = $1 AND u.deleted_at IS NULL;
 -- name: HomeCandidates :many
 -- Dates in the next three weeks (in the person's city when they have one),
 -- with what ranking needs: categories, whether they follow the host, and
--- how many people saved the event this week.
+-- how many people saved the event this week. An event paid to be featured
+-- today (a Lagos day) comes back however far off it is, at its next date.
+WITH featured AS MATERIALIZED (
+    SELECT fs.event_id FROM featured_slots fs JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
+    WHERE fs.format = 'featured' AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date
+), dates AS (
+    SELECT d.id, d.event_id, d.starts_at, d.ends_at FROM event_occurrences d
+    WHERE d.status = 'scheduled' AND d.ends_at > now() AND d.starts_at < sqlc.arg('until')::timestamptz
+    UNION ALL
+    SELECT nx.id, f.event_id, nx.starts_at, nx.ends_at FROM featured f
+    CROSS JOIN LATERAL (SELECT d.id, d.starts_at, d.ends_at FROM event_occurrences d
+                        WHERE d.event_id = f.event_id AND d.status = 'scheduled' AND d.ends_at > now()
+                        ORDER BY d.starts_at LIMIT 1) nx
+    WHERE nx.starts_at >= sqlc.arg('until')::timestamptz
+)
 SELECT o.id AS date_id, o.starts_at, o.ends_at,
     e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
     e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
@@ -26,9 +40,7 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
     EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = sqlc.arg('viewer_id')::uuid AND f.following_id = e.organizer_id) AS host_followed,
     EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.arg('viewer_id')::uuid AND s.event_id = e.id) AS saved,
     (SELECT count(*) FROM saved_events s WHERE s.event_id = e.id AND s.created_at > now() - interval '7 days')::integer AS saves_this_week,
-    -- Paid to be featured today (a Lagos day).
-    EXISTS (SELECT 1 FROM featured_slots fs JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
-            WHERE fs.event_id = e.id AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date) AS featured,
+    (e.id IN (SELECT event_id FROM featured))::boolean AS featured,
     -- People the viewer follows who hold a ticket for this date and share
     -- where they go with followers.
     ARRAY(SELECT DISTINCT fu.full_name FROM tickets k
@@ -43,11 +55,10 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
                     JOIN users fu ON fu.id = k.holder_id AND fu.share_activity AND fu.deleted_at IS NULL
                     WHERE k.date_id = o.id AND k.status IN ('valid', 'used')
                     ORDER BY fu.full_name LIMIT 5) p), '[]')::jsonb AS friend_people
-FROM event_occurrences o
+FROM dates o
 JOIN events e ON e.id = o.event_id
 LEFT JOIN venues v ON v.id = e.venue_id
-WHERE o.status = 'scheduled' AND e.status = 'published'
-  AND o.ends_at > now() AND o.starts_at < sqlc.arg('until')::timestamptz
+WHERE e.status = 'published'
   AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
   AND NOT EXISTS (
       SELECT 1 FROM blocks b
@@ -63,6 +74,28 @@ ORDER BY featured DESC,
               WHERE f.follower_id = sqlc.arg('viewer_id')::uuid)) DESC,
     o.starts_at
 LIMIT 300;
+
+-- name: FeaturedToday :many
+-- Events paid to be featured today, each at its next date, for people
+-- without a Home of their own: the web, signed out. A city narrows it.
+SELECT nx.id AS date_id, nx.starts_at, nx.ends_at,
+    e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
+    e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
+    EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.narg('viewer_id')::uuid AND s.event_id = e.id) AS saved
+FROM featured_slots fs
+JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
+JOIN events e ON e.id = fs.event_id AND e.status = 'published'
+CROSS JOIN LATERAL (SELECT d.id, d.starts_at, d.ends_at FROM event_occurrences d
+                    WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
+                    ORDER BY d.starts_at LIMIT 1) nx
+LEFT JOIN venues v ON v.id = e.venue_id
+WHERE fs.format = 'featured' AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date
+  AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
+  AND (sqlc.narg('viewer_id')::uuid IS NULL OR NOT EXISTS (
+      SELECT 1 FROM blocks b
+      WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
+         OR (b.blocker_id = sqlc.narg('viewer_id')::uuid AND b.blocked_id = e.organizer_id)))
+ORDER BY nx.starts_at, nx.id;
 
 -- name: Discover :many
 -- The Discover list. Each event once, at its first date in the window,

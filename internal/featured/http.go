@@ -33,6 +33,9 @@ func NewHandlers(service *Service, tokens *auth.Tokens, sessions auth.SessionChe
 func (h *Handlers) Routes(router chi.Router) {
 	router.Group(func(r chi.Router) {
 		r.Use(auth.Require(h.tokens, h.sessions))
+		r.Get("/ads/options", h.options)
+		r.With(h.limiter.Middleware(limitBook, principalKey)).Post("/events/{eventID}/ads", h.promote)
+		r.Get("/me/ads", h.ads)
 		r.Get("/featured/availability", h.availability)
 		r.With(h.limiter.Middleware(limitBook, principalKey)).Post("/events/{eventID}/featured", h.book)
 		r.Get("/events/{eventID}/featured", h.bookings)
@@ -64,12 +67,55 @@ func (h *Handlers) availability(w http.ResponseWriter, r *http.Request) {
 	if days == 0 {
 		days = 30
 	}
-	out, err := h.service.Availability(r.Context(), r.URL.Query().Get("from"), days)
+	p, _ := auth.From(r.Context())
+	out, err := h.service.Availability(r.Context(), p, r.URL.Query().Get("from"), days)
 	if err != nil {
 		httpx.Error(w, r, err)
 		return
 	}
 	httpx.JSON(w, http.StatusOK, out)
+}
+
+func (h *Handlers) options(w http.ResponseWriter, r *http.Request) {
+	days, _ := strconv.Atoi(r.URL.Query().Get("days"))
+	if days == 0 {
+		days = MaxDays
+	}
+	p, _ := auth.From(r.Context())
+	out, err := h.service.Options(r.Context(), p, r.URL.Query().Get("from"), days)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, out)
+}
+
+func (h *Handlers) promote(w http.ResponseWriter, r *http.Request) {
+	p, id, ok := caller(w, r, "eventID", errEventNotFound)
+	if !ok {
+		return
+	}
+	var body PromoteInput
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	booking, err := h.service.Promote(r.Context(), p, id, body)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusCreated, map[string]any{"booking": booking})
+}
+
+func (h *Handlers) ads(w http.ResponseWriter, r *http.Request) {
+	p, _ := auth.From(r.Context())
+	items, err := h.service.Ads(r.Context(), p)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 func (h *Handlers) book(w http.ResponseWriter, r *http.Request) {
