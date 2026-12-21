@@ -13,10 +13,14 @@ FROM ad_formats f ORDER BY f.format DESC;
 
 -- name: Availability :many
 -- Places left on each day of a range, for each format, and how many of the
--- organizer's own places are already on that day.
+-- organizer's own places are already on that day. booked: the event asked
+-- about has the day, paid for; one still being paid for can be tried again.
 SELECT f.format, g.d::date AS day, GREATEST(f.places_per_day - COALESCE(t.taken, 0), 0)::integer AS places_left,
     (SELECT count(*) FROM featured_slots s JOIN featured_bookings b ON b.id = s.booking_id
-     WHERE s.format = f.format AND s.day = g.d::date AND b.organizer_id = sqlc.arg('organizer_id')::uuid)::integer AS mine
+     WHERE s.format = f.format AND s.day = g.d::date AND b.organizer_id = sqlc.arg('organizer_id')::uuid)::integer AS mine,
+    EXISTS (SELECT 1 FROM featured_slots s JOIN featured_bookings b ON b.id = s.booking_id AND b.status = 'paid'
+            WHERE s.format = f.format AND s.day = g.d::date AND s.event_id = sqlc.narg('event_id')::uuid
+              AND b.organizer_id = sqlc.arg('organizer_id')::uuid)::boolean AS booked
 FROM ad_formats f
 CROSS JOIN generate_series(sqlc.arg('first_day')::date, sqlc.arg('first_day')::date + (sqlc.arg('days')::integer - 1), interval '1 day') AS g(d)
 LEFT JOIN featured_days t ON t.format = f.format AND t.day = g.d::date

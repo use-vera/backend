@@ -99,7 +99,7 @@ type Availability struct {
 // Options says the same for every format; this one is for apps from before
 // there was more than one.
 func (s *Service) Availability(ctx context.Context, organizer auth.Principal, from string, days int) (Availability, error) {
-	options, err := s.Options(ctx, organizer, from, days)
+	options, err := s.Options(ctx, organizer, from, days, "")
 	if err != nil {
 		return Availability{}, err
 	}

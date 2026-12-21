@@ -42,6 +42,8 @@ type FormatDay struct {
 	PlacesLeft int32  `json:"placesLeft"`
 	// YoursLeft is how many more the organizer themselves can take that day.
 	YoursLeft int32 `json:"yoursLeft"`
+	// Booked: the event asked about already has this day.
+	Booked bool `json:"booked"`
 }
 
 type Format struct {
@@ -114,7 +116,7 @@ func (s *Service) formats(ctx context.Context) ([]Format, error) {
 
 // Options is every format with its prices and the places left on each day
 // from a date. Two queries.
-func (s *Service) Options(ctx context.Context, organizer auth.Principal, from string, days int) (Options, error) {
+func (s *Service) Options(ctx context.Context, organizer auth.Principal, from string, days int, eventID string) (Options, error) {
 	first := today(s.now())
 	if from != "" {
 		parsed, err := time.Parse(time.DateOnly, from)
@@ -124,11 +126,18 @@ func (s *Service) Options(ctx context.Context, organizer auth.Principal, from st
 		first = parsed
 	}
 	days = min(max(days, 1), 60)
+	var event *string
+	if eventID != "" {
+		if !uuidLike.MatchString(eventID) {
+			return Options{}, errEventNotFound
+		}
+		event = &eventID
+	}
 	formats, err := s.formats(ctx)
 	if err != nil {
 		return Options{}, err
 	}
-	rows, err := s.queries.Availability(ctx, featureddb.AvailabilityParams{OrganizerID: organizer.UserID, FirstDay: first, Days: int32(days)}) // #nosec G115 -- 1..60
+	rows, err := s.queries.Availability(ctx, featureddb.AvailabilityParams{OrganizerID: organizer.UserID, FirstDay: first, Days: int32(days), EventID: event}) // #nosec G115 -- 1..60
 	if err != nil {
 		return Options{}, err
 	}
@@ -136,7 +145,7 @@ func (s *Service) Options(ctx context.Context, organizer auth.Principal, from st
 		for _, row := range rows {
 			if row.Format == formats[i].Format {
 				formats[i].Days = append(formats[i].Days, FormatDay{
-					Day: row.Day.Format(time.DateOnly), PlacesLeft: row.PlacesLeft, YoursLeft: max(MaxPlacesEach-row.Mine, 0),
+					Day: row.Day.Format(time.DateOnly), PlacesLeft: row.PlacesLeft, YoursLeft: max(MaxPlacesEach-row.Mine, 0), Booked: row.Booked,
 				})
 			}
 		}

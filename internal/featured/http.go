@@ -148,7 +148,7 @@ func (h *Handlers) options(w http.ResponseWriter, r *http.Request) {
 		days = MaxDays
 	}
 	p, _ := auth.From(r.Context())
-	out, err := h.service.Options(r.Context(), p, r.URL.Query().Get("from"), days)
+	out, err := h.service.Options(r.Context(), p, r.URL.Query().Get("from"), days, strings.ToLower(r.URL.Query().Get("eventId")))
 	if err != nil {
 		httpx.Error(w, r, err)
 		return

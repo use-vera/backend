@@ -478,15 +478,19 @@ func (q *Queries) AdsStarted(ctx context.Context, today time.Time) ([]AdsStarted
 const availability = `-- name: Availability :many
 SELECT f.format, g.d::date AS day, GREATEST(f.places_per_day - COALESCE(t.taken, 0), 0)::integer AS places_left,
     (SELECT count(*) FROM featured_slots s JOIN featured_bookings b ON b.id = s.booking_id
-     WHERE s.format = f.format AND s.day = g.d::date AND b.organizer_id = $1::uuid)::integer AS mine
+     WHERE s.format = f.format AND s.day = g.d::date AND b.organizer_id = $1::uuid)::integer AS mine,
+    EXISTS (SELECT 1 FROM featured_slots s JOIN featured_bookings b ON b.id = s.booking_id AND b.status = 'paid'
+            WHERE s.format = f.format AND s.day = g.d::date AND s.event_id = $2::uuid
+              AND b.organizer_id = $1::uuid)::boolean AS booked
 FROM ad_formats f
-CROSS JOIN generate_series($2::date, $2::date + ($3::integer - 1), interval '1 day') AS g(d)
+CROSS JOIN generate_series($3::date, $3::date + ($4::integer - 1), interval '1 day') AS g(d)
 LEFT JOIN featured_days t ON t.format = f.format AND t.day = g.d::date
 ORDER BY f.format DESC, g.d
 `
 
 type AvailabilityParams struct {
 	OrganizerID string
+	EventID     *string
 	FirstDay    time.Time
 	Days        int32
 }
@@ -496,12 +500,19 @@ type AvailabilityRow struct {
 	Day        time.Time
 	PlacesLeft int32
 	Mine       int32
+	Booked     bool
 }
 
 // Places left on each day of a range, for each format, and how many of the
-// organizer's own places are already on that day.
+// organizer's own places are already on that day. booked: the event asked
+// about has the day, paid for; one still being paid for can be tried again.
 func (q *Queries) Availability(ctx context.Context, arg AvailabilityParams) ([]AvailabilityRow, error) {
-	rows, err := q.db.Query(ctx, availability, arg.OrganizerID, arg.FirstDay, arg.Days)
+	rows, err := q.db.Query(ctx, availability,
+		arg.OrganizerID,
+		arg.EventID,
+		arg.FirstDay,
+		arg.Days,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -514,6 +525,7 @@ func (q *Queries) Availability(ctx context.Context, arg AvailabilityParams) ([]A
 			&i.Day,
 			&i.PlacesLeft,
 			&i.Mine,
+			&i.Booked,
 		); err != nil {
 			return nil, err
 		}

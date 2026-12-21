@@ -4,6 +4,7 @@ package featured_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -374,4 +375,38 @@ func TestBannerCroppedOnTheServer(t *testing.T) {
 	if url := bookingOf(buy(1600, 800, 0.5).Expect(t, 201, ""))["bannerUrl"].(string); strings.Contains(url, "c_crop") || !strings.Contains(url, "/image/upload/c_limit,w_1600,f_auto,q_auto/") {
 		t.Fatalf("a banner that already fit: %s", url)
 	}
+}
+
+// The calendar shows the days an event already has, so nobody tries them again.
+func TestOptionsShowTheDaysAnEventHas(t *testing.T) {
+	a := testapp.New(t)
+	sellBanners(t, a)
+	host := a.SignUp("Host")
+	day := farDay(t, a)
+	banner := paidBanner(t, a, host, day)
+	eventID, other := banner["eventId"].(string), publish(t, a, host, day.AddDate(0, 0, 5))
+	booked := func(who testapp.SignedIn, event string) (out string) {
+		options := a.Call("GET", "/ads/options?from="+day.Format(time.DateOnly)+"&days=5&eventId="+event, who.Access, nil).Expect(t, 200, "").Data
+		for _, f := range options["formats"].([]any) {
+			f := f.(map[string]any)
+			for i, d := range f["days"].([]any) {
+				if d.(map[string]any)["booked"] == true {
+					out += fmt.Sprintf("%v%d ", f["format"], i)
+				}
+			}
+		}
+		return strings.TrimSpace(out)
+	}
+	if got := booked(host, eventID); got != "banner0 banner1 banner2" {
+		t.Fatalf("the event's days: %q", got)
+	}
+	if got := booked(host, other) + booked(a.SignUp("Nosy"), eventID); got != "" {
+		t.Fatalf("shown for another event, or to someone else: %q", got)
+	}
+	// Being paid for isn't booked: closing the payment page and trying again works.
+	promote(a, host, other, day, 1, nil).Expect(t, 201, "")
+	if got := booked(host, other); got != "" {
+		t.Fatalf("unpaid: %q", got)
+	}
+	a.Call("GET", "/ads/options?eventId=mine", host.Access, nil).Expect(t, 404, "NOT_FOUND")
 }

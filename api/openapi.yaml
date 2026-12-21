@@ -1921,10 +1921,11 @@ paths:
     get:
       summary: What an event can be promoted with
       description: >
-        Every format (featured, banner): placesPerDay, onSale, firstDay (the soonest a run can start), prices by length, and per day placesLeft and yoursLeft. An organizer has at most 2 places of a format on one day. banner has the smallest picture accepted (twice as wide as tall).
+        Every format (featured, banner): placesPerDay, onSale, firstDay (the soonest a run can start), prices by length, and per day placesLeft, yoursLeft and booked (eventId already has that day). An organizer has at most 2 places of a format on one day. banner has the smallest picture accepted (twice as wide as tall).
       parameters:
         - { name: from, in: query, schema: { type: string, format: date } }
         - { name: days, in: query, schema: { type: integer, maximum: 60 } }
+        - { name: eventId, in: query, schema: { type: string, format: uuid } }
       responses:
         "200": { description: "formats, banner" }
 
