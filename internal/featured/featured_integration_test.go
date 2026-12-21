@@ -165,8 +165,16 @@ func TestUnpaidBookingsGiveTheirDaysBack(t *testing.T) {
 	}
 }
 
+// atNoon keeps a test that starts a run today from depending on the hour:
+// from 6pm, today's runs start tomorrow.
+func atNoon(a *testapp.App) {
+	now := time.Now().In(lagos)
+	a.Featured.SetClock(func() time.Time { return time.Date(now.Year(), now.Month(), now.Day(), 12, 0, 0, 0, lagos) })
+}
+
 func TestFeaturedEventsShowOnHome(t *testing.T) {
 	a := testapp.New(t)
+	atNoon(a)
 	host := a.SignUp("Host")
 	viewer := a.SignUp("Viewer")
 	now := time.Now().In(lagos)

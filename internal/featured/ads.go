@@ -74,7 +74,7 @@ type Options struct {
 
 // firstDay is the soonest a format's run can start.
 func firstDay(format string, now time.Time) time.Time {
-	if format == FormatBanner {
+	if format == FormatBanner || now.In(lagos).Hour() >= lateHour {
 		return today(now).AddDate(0, 0, 1)
 	}
 	return today(now)
@@ -158,7 +158,6 @@ func (s *Service) Promote(ctx context.Context, organizer auth.Principal, eventID
 		return Booking{}, err
 	}
 	var amount int64
-	soonest := today(s.now())
 	for _, name := range picked {
 		i := slices.IndexFunc(formats, func(f Format) bool { return f.Format == name })
 		if i < 0 {
@@ -172,16 +171,16 @@ func (s *Service) Promote(ctx context.Context, organizer auth.Principal, eventID
 			return Booking{}, invalid("days", "Pick one of the lengths on offer.")
 		}
 		amount += price
-		if day := firstDay(name, s.now()); day.After(soonest) {
-			soonest = day
-		}
 	}
-	first := soonest
+	first := today(s.now())
+	if slices.Contains(picked, FormatBanner) {
+		first = firstDay(FormatBanner, s.now())
+	}
 	if in.FirstDay != "" {
 		if first, err = time.Parse(time.DateOnly, in.FirstDay); err != nil {
 			return Booking{}, invalid("firstDay", "Use a date like 2027-01-31.")
 		}
-		if first.Before(soonest) && slices.Contains(picked, FormatBanner) {
+		if first.Before(today(s.now()).AddDate(0, 0, 1)) && slices.Contains(picked, FormatBanner) {
 			return Booking{}, invalid("firstDay", "A banner can start from tomorrow, so there's time to check it.")
 		}
 	}
@@ -217,6 +216,22 @@ func (s *Service) Book(ctx context.Context, organizer auth.Principal, eventID st
 	})
 }
 
+// Bought from this hour (in Lagos), a run meant to start today starts
+// tomorrow: what's left of the evening isn't a day.
+const lateHour = 18
+
+// fairStart moves a run that would start late today to tomorrow. Not if the
+// event would be over before the run was: then tonight is all there is.
+func fairStart(first time.Time, days int, eventEnds, now time.Time) time.Time {
+	if !first.Equal(today(now)) || now.In(lagos).Hour() < lateHour {
+		return first
+	}
+	if tomorrow := first.AddDate(0, 0, 1); !tomorrow.AddDate(0, 0, days-1).After(eventEnds) {
+		return tomorrow
+	}
+	return first
+}
+
 // order is a checked choice, priced.
 type order struct {
 	formats        []string
@@ -245,6 +260,7 @@ func (s *Service) place(ctx context.Context, organizer auth.Principal, eventID s
 	if o.first.Before(today(s.now())) {
 		return Booking{}, invalid("firstDay", "Pick today or a day after.")
 	}
+	o.first = fairStart(o.first, o.days, today(event.LastEndsAt), s.now())
 	last := o.first.AddDate(0, 0, o.days-1)
 	if last.After(today(event.LastEndsAt)) {
 		return Booking{}, invalid("days", "Feature the event only on days before it's over.")

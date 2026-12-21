@@ -21,7 +21,9 @@ FROM users u WHERE u.id = $1 AND u.deleted_at IS NULL;
 -- how many people saved the event this week. An event paid to be featured
 -- today (a Lagos day) comes back however far off it is, at its next date.
 WITH featured AS MATERIALIZED (
-    SELECT fs.event_id FROM featured_slots fs JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
+    SELECT fs.event_id, fs.booking_id, COALESCE(st.views, 0) AS views
+    FROM featured_slots fs JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
+    LEFT JOIN ad_stats st ON st.day = fs.day AND st.booking_id = fs.booking_id AND st.format = 'featured'
     WHERE fs.format = 'featured' AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date
 ), dates AS (
     SELECT d.id, d.event_id, d.starts_at, d.ends_at FROM event_occurrences d
@@ -40,7 +42,8 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
     EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = sqlc.arg('viewer_id')::uuid AND f.following_id = e.organizer_id) AS host_followed,
     EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.arg('viewer_id')::uuid AND s.event_id = e.id) AS saved,
     (SELECT count(*) FROM saved_events s WHERE s.event_id = e.id AND s.created_at > now() - interval '7 days')::integer AS saves_this_week,
-    (e.id IN (SELECT event_id FROM featured))::boolean AS featured,
+    (ft.event_id IS NOT NULL)::boolean AS featured,
+    COALESCE(ft.booking_id::text, '')::text AS ad_id, COALESCE(ft.views, 0)::integer AS ad_views,
     -- People the viewer follows who hold a ticket for this date and share
     -- where they go with followers.
     ARRAY(SELECT DISTINCT fu.full_name FROM tickets k
@@ -57,6 +60,7 @@ SELECT o.id AS date_id, o.starts_at, o.ends_at,
                     ORDER BY fu.full_name LIMIT 5) p), '[]')::jsonb AS friend_people
 FROM dates o
 JOIN events e ON e.id = o.event_id
+LEFT JOIN featured ft ON ft.event_id = e.id
 LEFT JOIN venues v ON v.id = e.venue_id
 WHERE e.status = 'published'
   AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
@@ -77,11 +81,12 @@ LIMIT 300;
 
 -- name: FeaturedToday :many
 -- Events paid to be featured today, each at its next date, for people
--- without a Home of their own: the web, signed out. A city narrows it.
+-- without a Home of their own: the web, signed out. A city narrows it. The
+-- least seen today come first.
 SELECT nx.id AS date_id, nx.starts_at, nx.ends_at,
     e.id, e.status, e.name, e.image_url, e.recurrence, e.timezone, e.address, e.city,
     e.is_paid, e.price_from_kobo, e.currency, v.name AS venue_name,
-    EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.narg('viewer_id')::uuid AND s.event_id = e.id) AS saved
+    EXISTS (SELECT 1 FROM saved_events s WHERE s.user_id = sqlc.narg('viewer_id')::uuid AND s.event_id = e.id) AS saved, fs.booking_id AS ad_id
 FROM featured_slots fs
 JOIN featured_bookings fb ON fb.id = fs.booking_id AND fb.status = 'paid'
 JOIN events e ON e.id = fs.event_id AND e.status = 'published'
@@ -89,13 +94,14 @@ CROSS JOIN LATERAL (SELECT d.id, d.starts_at, d.ends_at FROM event_occurrences d
                     WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
                     ORDER BY d.starts_at LIMIT 1) nx
 LEFT JOIN venues v ON v.id = e.venue_id
+LEFT JOIN ad_stats st ON st.day = fs.day AND st.booking_id = fs.booking_id AND st.format = 'featured'
 WHERE fs.format = 'featured' AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date
   AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
   AND (sqlc.narg('viewer_id')::uuid IS NULL OR NOT EXISTS (
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
          OR (b.blocker_id = sqlc.narg('viewer_id')::uuid AND b.blocked_id = e.organizer_id)))
-ORDER BY nx.starts_at, nx.id;
+ORDER BY COALESCE(st.views, 0), random();
 
 -- name: Discover :many
 -- The Discover list. Each event once, at its first date in the window,

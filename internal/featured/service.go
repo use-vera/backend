@@ -65,6 +65,9 @@ type Uploads interface {
 	Claim(ctx context.Context, tx pgx.Tx, owner auth.Principal, media []uploads.Media) error
 }
 
+// SetClock changes what the service thinks the time is, for tests.
+func (s *Service) SetClock(now func() time.Time) { s.now = now }
+
 // SetUploads plugs in where banner pictures come from. Without it, banners can't be booked.
 func (s *Service) SetUploads(uploads Uploads) { s.uploads = uploads }
 

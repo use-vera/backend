@@ -153,3 +153,37 @@ WITH done AS (
 INSERT INTO ledger_entries (txn_id, from_account, to_account, amount_kobo, currency, kind, event_id, featured_booking_id)
 SELECT gen_random_uuid(), 'vera', 'paystack_fees', d.processor_fee_kobo, d.currency, 'processor_fee', d.event_id, d.id
 FROM done d WHERE d.processor_fee_kobo > 0;
+
+-- name: BannersToday :many
+-- Today's banners the team approved, for people everywhere, each with its
+-- event's next date. The least seen today come first, so every banner gets
+-- its share; ties are shuffled.
+SELECT b.id AS booking_id, b.banner_url::text AS banner_url, e.id AS event_id, e.name, e.city, e.timezone, v.name AS venue_name, nx.starts_at
+FROM featured_slots s
+JOIN featured_bookings b ON b.id = s.booking_id AND b.status = 'paid' AND b.review = 'approved'
+JOIN events e ON e.id = s.event_id AND e.status = 'published'
+CROSS JOIN LATERAL (SELECT d.starts_at FROM event_occurrences d
+                    WHERE d.event_id = e.id AND d.status = 'scheduled' AND d.ends_at > now()
+                    ORDER BY d.starts_at LIMIT 1) nx
+LEFT JOIN venues v ON v.id = e.venue_id
+LEFT JOIN ad_stats t ON t.day = s.day AND t.booking_id = b.id AND t.format = 'banner'
+WHERE s.format = 'banner' AND s.day = (now() AT TIME ZONE 'Africa/Lagos')::date
+  AND (sqlc.narg('viewer_id')::uuid IS NULL OR NOT EXISTS (
+      SELECT 1 FROM blocks x
+      WHERE (x.blocker_id = e.organizer_id AND x.blocked_id = sqlc.narg('viewer_id')::uuid)
+         OR (x.blocker_id = sqlc.narg('viewer_id')::uuid AND x.blocked_id = e.organizer_id)))
+ORDER BY COALESCE(t.views, 0), random();
+
+-- name: CountAds :execrows
+-- Adds what one phone or page saw and opened. Only for places showing today,
+-- and never an organizer looking at their own.
+INSERT INTO ad_stats (day, booking_id, format, views, clicks)
+SELECT s.day, s.booking_id, s.format, i.views, i.clicks
+FROM (SELECT r.ad_id, r.format, sum(r.views)::integer AS views, sum(r.clicks)::integer AS clicks
+      FROM jsonb_to_recordset(sqlc.arg('seen')::jsonb) AS r (ad_id uuid, format text, views integer, clicks integer)
+      GROUP BY r.ad_id, r.format) i
+JOIN featured_slots s ON s.booking_id = i.ad_id AND s.format = i.format AND s.day = (now() AT TIME ZONE 'Africa/Lagos')::date
+JOIN featured_bookings b ON b.id = s.booking_id AND b.status = 'paid' AND (s.format <> 'banner' OR b.review = 'approved')
+WHERE sqlc.narg('viewer_id')::uuid IS NULL OR b.organizer_id <> sqlc.narg('viewer_id')::uuid
+ORDER BY s.booking_id, s.format
+ON CONFLICT (day, booking_id, format) DO UPDATE SET views = ad_stats.views + excluded.views, clicks = ad_stats.clicks + excluded.clicks;

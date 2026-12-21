@@ -22,6 +22,14 @@ type AdPrice struct {
 	PriceKobo int64
 }
 
+type AdStat struct {
+	Day       time.Time
+	BookingID string
+	Format    string
+	Views     int32
+	Clicks    int32
+}
+
 type AddOn struct {
 	ID                string
 	EventID           string

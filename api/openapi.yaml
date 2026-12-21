@@ -1862,6 +1862,40 @@ paths:
       responses:
         "200": { description: "items" }
 
+  /v2/ads/banners:
+    get:
+      summary: Today's banners, for the top of Home
+      description: >
+        Public, everywhere. Approved ones only, the least seen today first. Each has adId (to report views and taps against), eventId, imageUrl (twice as wide as tall), eventName, startsAt, timezone, venueName and city. Show each for rotateSeconds.
+      responses:
+        "200": { description: "items, rotateSeconds" }
+
+  /v2/ads/seen:
+    post:
+      summary: Report promoted events seen and opened
+      description: >
+        Up to 20 at a time, at most 5 views and taps each. A view is half of it on screen for a second. An organizer's own don't count. Featured cards on Home and /v2/featured carry adId too.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                seen:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    properties:
+                      adId: { type: string, format: uuid }
+                      format: { type: string, enum: [featured, banner] }
+                      views: { type: integer, minimum: 0, maximum: 5 }
+                      clicks: { type: integer, minimum: 0, maximum: 5 }
+      responses:
+        "200": { description: "counted" }
+
   /v2/ads/options:
     get:
       summary: What an event can be promoted with

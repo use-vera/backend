@@ -186,6 +186,7 @@ func TestTryingAgainAfterClosingThePaymentPage(t *testing.T) {
 
 func TestAFeaturedEventShowsHoweverFarOffItIs(t *testing.T) {
 	a := testapp.New(t)
+	atNoon(a)
 	host := a.SignUp("Host")
 	viewer := a.SignUp("Viewer")
 	now := time.Now().In(lagos)
@@ -222,5 +223,127 @@ func TestAFeaturedEventShowsHoweverFarOffItIs(t *testing.T) {
 	}
 	if shownIn(a.Call("GET", "/featured?city=Abuja", "", nil).Expect(t, 200, "").Data["items"]) {
 		t.Fatal("shown in another city")
+	}
+}
+
+func approve(t *testing.T, a *testapp.App, bookingID any) {
+	t.Helper()
+	if _, err := a.Pool.Exec(context.Background(), "UPDATE featured_bookings SET review = 'approved' WHERE id = $1", bookingID); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// startsToday moves a paid banner's one day to today: a banner can only be
+// bought from tomorrow.
+func startsToday(t *testing.T, a *testapp.App, bookingID any) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := a.Pool.Exec(ctx, "UPDATE featured_slots SET day = (now() AT TIME ZONE 'Africa/Lagos')::date WHERE booking_id = $1", bookingID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { a.Pool.Exec(ctx, "DELETE FROM featured_slots WHERE booking_id = $1", bookingID) })
+}
+
+func TestBannersTakeTurnsAndAreCounted(t *testing.T) {
+	a := testapp.New(t)
+	sellBanners(t, a)
+	ctx := context.Background()
+	viewer := a.SignUp("Viewer")
+	day := farDay(t, a)
+	var hosts []testapp.SignedIn
+	var ads []string
+	for range 3 {
+		host := a.SignUp("Host")
+		eventID := publish(t, a, host, day)
+		booking := bookingOf(promote(a, host, eventID, day, 1, map[string]any{"formats": []string{"banner"}, "bannerUploadId": bannerPicture(t, a, host, 1600, 800)}).Expect(t, 201, ""))
+		pay(t, a, host, booking)
+		startsToday(t, a, booking["id"])
+		hosts, ads = append(hosts, host), append(ads, booking["id"].(string))
+	}
+	order := func(token string) (mine []string) {
+		out := a.Call("GET", "/ads/banners", token, nil).Expect(t, 200, "")
+		if out.Queries > 1 || out.Data["rotateSeconds"] != float64(10) {
+			t.Fatalf("banners: %d queries, %v", out.Queries, out.Data)
+		}
+		for _, item := range out.Data["items"].([]any) {
+			for _, ad := range ads {
+				if item.(map[string]any)["adId"] == ad {
+					mine = append(mine, ad)
+				}
+			}
+		}
+		return mine
+	}
+	if shown := order(""); len(shown) != 0 {
+		t.Fatalf("shown before the team approved them: %v", shown)
+	}
+	for _, ad := range ads {
+		approve(t, a, ad)
+	}
+	see := func(token string, items ...map[string]any) testapp.Response {
+		return a.Call("POST", "/ads/seen", token, map[string]any{"seen": items})
+	}
+	see("", map[string]any{"adId": ads[0], "format": "banner", "views": 5}, map[string]any{"adId": ads[1], "format": "banner", "views": 2, "clicks": 1}).Expect(t, 200, "")
+	see(viewer.Access, map[string]any{"adId": ads[0], "format": "banner", "views": 1}).Expect(t, 200, "")
+	// The least seen goes first.
+	if shown := order(viewer.Access); len(shown) != 3 || shown[0] != ads[2] || shown[1] != ads[1] || shown[2] != ads[0] {
+		t.Fatalf("turns: %v of %v", shown, ads)
+	}
+
+	// None of these count: an organizer looking at their own, an ad that
+	// wasn't sold in that format, and more than anyone could have seen.
+	see(hosts[2].Access, map[string]any{"adId": ads[2], "format": "banner", "views": 5}).Expect(t, 200, "")
+	see("", map[string]any{"adId": ads[2], "format": "featured", "views": 5}).Expect(t, 200, "")
+	see("", map[string]any{"adId": ads[2], "format": "banner", "views": 5000}).Expect(t, 400, "VALIDATION_FAILED")
+	see("", map[string]any{"adId": "nope", "format": "banner", "views": 1}).Expect(t, 400, "VALIDATION_FAILED")
+	counted := func(ad string) (views, clicks int) {
+		a.Pool.QueryRow(ctx, "SELECT COALESCE(sum(views), 0), COALESCE(sum(clicks), 0) FROM ad_stats WHERE booking_id = $1", ad).Scan(&views, &clicks)
+		return views, clicks
+	}
+	for i, want := range [][2]int{{6, 0}, {2, 1}, {0, 0}} {
+		if views, clicks := counted(ads[i]); views != want[0] || clicks != want[1] {
+			t.Fatalf("ad %d: %d views and %d taps, want %v", i, views, clicks, want)
+		}
+	}
+
+	// Someone who blocked the organizer doesn't see their banner.
+	a.Call("POST", "/people/"+hosts[2].UserID+"/block", viewer.Access, nil).Expect(t, 200, "")
+	if shown := order(viewer.Access); len(shown) != 2 {
+		t.Fatalf("after blocking one host: %v", shown)
+	}
+}
+
+func TestBuyingLateInTheDayStartsTomorrow(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	day := farDay(t, a)
+	at := func(hour int) {
+		a.Featured.SetClock(func() time.Time { return time.Date(day.Year(), day.Month(), day.Day(), hour, 0, 0, 0, lagos) })
+	}
+	longer := publish(t, a, host, day.AddDate(0, 0, 10))
+	at(17)
+	if first := bookingOf(promote(a, host, longer, day, 1, nil).Expect(t, 201, ""))["firstDay"]; first != day.Format(time.DateOnly) {
+		t.Fatalf("bought at 5pm, starts %v", first)
+	}
+	at(18)
+	tomorrow := day.AddDate(0, 0, 1).Format(time.DateOnly)
+	if first := bookingOf(promote(a, host, longer, day, 3, nil).Expect(t, 201, ""))["firstDay"]; first != tomorrow {
+		t.Fatalf("bought at 6pm, starts %v", first)
+	}
+	// Apps from before get the same.
+	other := publish(t, a, host, day.AddDate(0, 0, 10))
+	if first := book(a, host, other, day, 2).Expect(t, 201, "").Data["booking"].(map[string]any)["firstDay"]; first != tomorrow {
+		t.Fatalf("the old way, bought at 6pm, starts %v", first)
+	}
+	// An event that's over tonight can only be promoted tonight.
+	solo := a.SignUp("Tonight Host")
+	last := a.Call("POST", "/events", solo.Access, map[string]any{
+		"name": "Tonight Only", "address": "1 Test Street", "city": "Lagos", "latitude": 6.45, "longitude": 3.39, "publish": true,
+		"startsAt": time.Date(day.Year(), day.Month(), day.Day(), 19, 0, 0, 0, lagos).UTC().Format(time.RFC3339),
+		"endsAt":   time.Date(day.Year(), day.Month(), day.Day(), 23, 0, 0, 0, lagos).UTC().Format(time.RFC3339),
+		"tiers":    []map[string]any{{"name": "Free", "priceKobo": 0, "quantity": 10}},
+	}).Expect(t, 201, "").Data["event"].(map[string]any)["id"].(string)
+	if first := bookingOf(promote(a, solo, last, day, 1, nil).Expect(t, 201, ""))["firstDay"]; first != day.Format(time.DateOnly) {
+		t.Fatalf("an event tonight, bought at 6pm, starts %v", first)
 	}
 }

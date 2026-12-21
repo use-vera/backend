@@ -67,6 +67,8 @@ type HomeCard struct {
 	FriendsGoingCount int      `json:"friendsGoingCount"`
 	// Friends is the same people as cards, up to 5, for their faces.
 	Friends []Friend `json:"friends"`
+	// AdID is set on a featured card: what a view or a tap counts against.
+	AdID string `json:"adId,omitempty"`
 }
 
 type Friend struct {
@@ -224,10 +226,19 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 		home.ForYou = append(home.ForYou, homeCard(r.row, r.match))
 	}
 
+	// As many as there are places, since every one was paid for, and the least
+	// seen today first, so the end of the row gets its turn at the front.
+	var paid []ranked
 	for _, r := range next {
-		if r.row.Featured { // as many as there are places: every one was paid for
-			home.Featured = append(home.Featured, homeCard(r.row, r.match))
+		if r.row.Featured {
+			paid = append(paid, r)
 		}
+	}
+	slices.SortStableFunc(paid, func(a, b ranked) int { return int(a.row.AdViews - b.row.AdViews) })
+	for _, r := range paid {
+		featured := homeCard(r.row, r.match)
+		featured.AdID = r.row.AdID
+		home.Featured = append(home.Featured, featured)
 	}
 
 	// Each event once, at the first date a friend is going to: for a repeating
@@ -285,17 +296,23 @@ func (s *Service) Home(ctx context.Context, viewer auth.Principal, zone *time.Lo
 	return home, nil
 }
 
+// FeaturedCard is a card with what its views and taps count against.
+type FeaturedCard struct {
+	Card
+	AdID string `json:"adId"`
+}
+
 // Featured is the events paid to be featured today, for people without a
 // Home: anyone, signed in or not.
-func (s *Service) Featured(ctx context.Context, viewer auth.Principal, city string) ([]Card, error) {
+func (s *Service) Featured(ctx context.Context, viewer auth.Principal, city string) ([]FeaturedCard, error) {
 	rows, err := s.queries.FeaturedToday(ctx, discoverydb.FeaturedTodayParams{ViewerID: viewerID(viewer), City: optional(city)})
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Card, 0, len(rows))
+	out := make([]FeaturedCard, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, card(r.DateID, r.StartsAt, r.EndsAt, r.ID, r.Status, r.Name, r.ImageUrl, r.Recurrence, r.Timezone,
-			r.Address, r.City, r.IsPaid, r.PriceFromKobo, r.Currency, r.VenueName, r.Saved))
+		out = append(out, FeaturedCard{AdID: r.AdID, Card: card(r.DateID, r.StartsAt, r.EndsAt, r.ID, r.Status, r.Name, r.ImageUrl, r.Recurrence, r.Timezone,
+			r.Address, r.City, r.IsPaid, r.PriceFromKobo, r.Currency, r.VenueName, r.Saved)})
 	}
 	return out, nil
 }

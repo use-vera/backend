@@ -16,6 +16,9 @@ import (
 
 var (
 	limitBook = ratelimit.Rule{Name: "featured_book", Max: 30, Per: time.Hour}
+	limitRead = ratelimit.Rule{Name: "ads_read", Max: 6000, Per: time.Minute}
+	// High because the web reports for all its visitors from one address.
+	limitSeen = ratelimit.Rule{Name: "ads_seen", Max: 6000, Per: time.Minute}
 	uuidLike  = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 )
 
@@ -31,6 +34,12 @@ func NewHandlers(service *Service, tokens *auth.Tokens, sessions auth.SessionChe
 }
 
 func (h *Handlers) Routes(router chi.Router) {
+	// Anyone can see what's promoted, signed in or not.
+	router.Group(func(r chi.Router) {
+		r.Use(auth.Optional(h.tokens, h.sessions))
+		r.With(h.limiter.ByIP(limitRead)).Get("/ads/banners", h.banners)
+		r.With(h.limiter.ByIP(limitSeen)).Post("/ads/seen", h.seen)
+	})
 	router.Group(func(r chi.Router) {
 		r.Use(auth.Require(h.tokens, h.sessions))
 		r.Get("/ads/options", h.options)
@@ -74,6 +83,32 @@ func (h *Handlers) availability(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	httpx.JSON(w, http.StatusOK, out)
+}
+
+func (h *Handlers) banners(w http.ResponseWriter, r *http.Request) {
+	viewer, _ := auth.From(r.Context())
+	out, err := h.service.Banners(r.Context(), viewer)
+	if err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, out)
+}
+
+func (h *Handlers) seen(w http.ResponseWriter, r *http.Request) {
+	viewer, _ := auth.From(r.Context())
+	var body struct {
+		Seen []Seen `json:"seen"`
+	}
+	if err := httpx.DecodeJSON(r, &body); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	if err := h.service.Count(r.Context(), viewer, body.Seen); err != nil {
+		httpx.Error(w, r, err)
+		return
+	}
+	httpx.JSON(w, http.StatusOK, map[string]any{"counted": true})
 }
 
 func (h *Handlers) options(w http.ResponseWriter, r *http.Request) {
