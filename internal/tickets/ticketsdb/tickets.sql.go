@@ -2102,29 +2102,34 @@ func (q *Queries) MyWaitlists(ctx context.Context, userID string) ([]MyWaitlists
 
 const placeBid = `-- name: PlaceBid :one
 WITH listing AS (
-    SELECT l.id, ((k.unit_base_kobo - k.unit_discount_kobo) * (100 + e.resale_max_markup_pct) / 100)::bigint AS max_price_kobo
+    SELECT l.id, l.ticket_id, l.seller_id, l.event_id, e.name AS event_name, ((k.unit_base_kobo - k.unit_discount_kobo) * (100 + e.resale_max_markup_pct) / 100)::bigint AS max_price_kobo
     FROM resale_listings l
     JOIN tickets k ON k.id = l.ticket_id
     JOIN events e ON e.id = l.event_id AND e.resale_enabled AND e.resale_allow_bids
     JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
-    WHERE l.id = $1::uuid AND l.status = 'listed' AND l.seller_id <> $2::uuid
-      AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = l.seller_id AND b.blocked_id = $2::uuid)
-                                              OR (b.blocker_id = $2::uuid AND b.blocked_id = l.seller_id))
+    WHERE l.id = $2::uuid AND l.status = 'listed' AND l.seller_id <> $1::uuid
+      AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = l.seller_id AND b.blocked_id = $1::uuid)
+                                              OR (b.blocker_id = $1::uuid AND b.blocked_id = l.seller_id))
 ), bid AS (
     INSERT INTO resale_bids (listing_id, bidder_id, amount_kobo)
-    SELECT l.id, $2::uuid, $3::bigint FROM listing l
+    SELECT l.id, $1::uuid, $3::bigint FROM listing l
     WHERE $3::bigint <= l.max_price_kobo
     ON CONFLICT (listing_id, bidder_id) WHERE status IN ('open', 'accepted')
     DO UPDATE SET amount_kobo = excluded.amount_kobo, updated_at = now() WHERE resale_bids.status = 'open'
     RETURNING id
 )
 SELECT EXISTS (SELECT 1 FROM listing) AS listing_ok, COALESCE((SELECT max_price_kobo FROM listing), 0)::bigint AS max_price_kobo,
-    COALESCE((SELECT id::text FROM bid), '')::text AS bid_id
+    COALESCE((SELECT id::text FROM bid), '')::text AS bid_id,
+    COALESCE((SELECT ticket_id::text FROM listing), '')::text AS ticket_id,
+    COALESCE((SELECT seller_id::text FROM listing), '')::text AS seller_id,
+    COALESCE((SELECT event_id::text FROM listing), '')::text AS event_id,
+    COALESCE((SELECT event_name FROM listing), '')::text AS event_name,
+    COALESCE((SELECT full_name FROM users WHERE id = $1::uuid), '')::text AS bidder_name
 `
 
 type PlaceBidParams struct {
-	ListingID  string
 	BidderID   string
+	ListingID  string
 	AmountKobo int64
 }
 
@@ -2132,15 +2137,30 @@ type PlaceBidRow struct {
 	ListingOk    bool
 	MaxPriceKobo int64
 	BidID        string
+	TicketID     string
+	SellerID     string
+	EventID      string
+	EventName    string
+	BidderName   string
 }
 
 // Makes an offer on a listed ticket: below or above the asking price, up to
 // the most the organizer lets it be resold for. A second bid on the same
-// listing replaces the first while it's still open.
+// listing replaces the first while it's still open. Also what the seller is
+// told about it.
 func (q *Queries) PlaceBid(ctx context.Context, arg PlaceBidParams) (PlaceBidRow, error) {
-	row := q.db.QueryRow(ctx, placeBid, arg.ListingID, arg.BidderID, arg.AmountKobo)
+	row := q.db.QueryRow(ctx, placeBid, arg.BidderID, arg.ListingID, arg.AmountKobo)
 	var i PlaceBidRow
-	err := row.Scan(&i.ListingOk, &i.MaxPriceKobo, &i.BidID)
+	err := row.Scan(
+		&i.ListingOk,
+		&i.MaxPriceKobo,
+		&i.BidID,
+		&i.TicketID,
+		&i.SellerID,
+		&i.EventID,
+		&i.EventName,
+		&i.BidderName,
+	)
 	return i, err
 }
 

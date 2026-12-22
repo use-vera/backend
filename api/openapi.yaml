@@ -2128,7 +2128,7 @@ paths:
     get:
       summary: My notifications, newest first
       description: >
-        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, host_published (someone you follow put an event live), door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid_accepted, resale_sold, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid, emergency_alert, emergency_update. Two queries at most.
+        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, host_published (someone you follow put an event live), door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid (an offer on a ticket you listed), resale_bid_accepted, resale_sold, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid, emergency_alert, emergency_update. Two queries at most.
       parameters:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }

@@ -162,6 +162,16 @@ func TestResaleOffers(t *testing.T) {
 	if who, _ := bids[0].(map[string]any)["bidder"].(map[string]any); who["fullName"] != "Bidder" || who["id"] == "" {
 		t.Fatalf("who made the offer: %v", bids[0])
 	}
+	// The seller hears about each offer and a new amount, not a repeat of one.
+	a.Call("POST", "/resale/"+listingID+"/bids", other.Access, map[string]any{"amountKobo": 900000}).Expect(t, 201, "")
+	inbox := a.Call("GET", "/me/notifications", seller.Access, nil).Expect(t, 200, "").Data["items"].([]any)
+	if len(inbox) != 3 {
+		t.Fatalf("offers the seller was told about: %v", inbox)
+	}
+	if latest := inbox[0].(map[string]any); latest["kind"] != "resale_bid" || latest["body"] != "Other offered ₦9,000 for your ticket." ||
+		latest["data"].(map[string]any)["ticketId"] != ticket {
+		t.Fatalf("what the seller was told: %v", latest)
+	}
 
 	a.Call("POST", "/resale/"+listingID+"/bids/"+lowball+"/reject", seller.Access, nil).Expect(t, 200, "")
 	a.Call("POST", "/resale/"+listingID+"/bids/"+first.(string)+"/accept", other.Access, nil).Expect(t, 409, "BID_NOT_ACCEPTABLE")

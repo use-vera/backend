@@ -956,9 +956,10 @@ LIMIT 100;
 -- name: PlaceBid :one
 -- Makes an offer on a listed ticket: below or above the asking price, up to
 -- the most the organizer lets it be resold for. A second bid on the same
--- listing replaces the first while it's still open.
+-- listing replaces the first while it's still open. Also what the seller is
+-- told about it.
 WITH listing AS (
-    SELECT l.id, ((k.unit_base_kobo - k.unit_discount_kobo) * (100 + e.resale_max_markup_pct) / 100)::bigint AS max_price_kobo
+    SELECT l.id, l.ticket_id, l.seller_id, l.event_id, e.name AS event_name, ((k.unit_base_kobo - k.unit_discount_kobo) * (100 + e.resale_max_markup_pct) / 100)::bigint AS max_price_kobo
     FROM resale_listings l
     JOIN tickets k ON k.id = l.ticket_id
     JOIN events e ON e.id = l.event_id AND e.resale_enabled AND e.resale_allow_bids
@@ -975,7 +976,12 @@ WITH listing AS (
     RETURNING id
 )
 SELECT EXISTS (SELECT 1 FROM listing) AS listing_ok, COALESCE((SELECT max_price_kobo FROM listing), 0)::bigint AS max_price_kobo,
-    COALESCE((SELECT id::text FROM bid), '')::text AS bid_id;
+    COALESCE((SELECT id::text FROM bid), '')::text AS bid_id,
+    COALESCE((SELECT ticket_id::text FROM listing), '')::text AS ticket_id,
+    COALESCE((SELECT seller_id::text FROM listing), '')::text AS seller_id,
+    COALESCE((SELECT event_id::text FROM listing), '')::text AS event_id,
+    COALESCE((SELECT event_name FROM listing), '')::text AS event_name,
+    COALESCE((SELECT full_name FROM users WHERE id = sqlc.arg('bidder_id')::uuid), '')::text AS bidder_name;
 
 -- name: WithdrawBid :execrows
 UPDATE resale_bids SET status = 'withdrawn', updated_at = now()

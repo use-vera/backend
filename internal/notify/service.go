@@ -49,6 +49,7 @@ const (
 	KindWaitlistOpen      Kind = "waitlist_open"
 	KindWaitlistResale    Kind = "waitlist_resale"
 	KindSavedResale       Kind = "saved_resale"
+	KindResaleBid         Kind = "resale_bid"
 	KindResaleBidAccepted Kind = "resale_bid_accepted"
 	KindResaleSold        Kind = "resale_sold"
 	KindTicketReceived    Kind = "ticket_received"
@@ -83,6 +84,7 @@ var topics = map[Kind]Topic{
 	KindWaitlistOpen:      TopicWatches,
 	KindWaitlistResale:    TopicWatches,
 	KindSavedResale:       TopicWatches,
+	KindResaleBid:         TopicResale,
 	KindResaleBidAccepted: TopicResale,
 	// Their ticket isn't theirs any more, and money is coming: always tell them.
 	KindResaleSold:       TopicNone,

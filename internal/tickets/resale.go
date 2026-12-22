@@ -284,12 +284,18 @@ func (s *Service) AcceptedOffers(ctx context.Context, viewer auth.Principal) ([]
 	return out, nil
 }
 
-// Bid makes an offer, up to the most the ticket can be resold for.
+// Bid makes an offer, up to the most the ticket can be resold for, and tells
+// the seller.
 func (s *Service) Bid(ctx context.Context, bidder auth.Principal, listingID string, amountKobo int64) (string, error) {
 	if amountKobo <= 0 || amountKobo%100 != 0 {
 		return "", invalid("amountKobo", "Offer an amount in whole naira.")
 	}
-	row, err := s.queries.PlaceBid(ctx, ticketsdb.PlaceBidParams{ListingID: listingID, BidderID: bidder.UserID, AmountKobo: amountKobo})
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx)
+	row, err := s.queries.WithTx(tx).PlaceBid(ctx, ticketsdb.PlaceBidParams{ListingID: listingID, BidderID: bidder.UserID, AmountKobo: amountKobo})
 	if err != nil {
 		return "", err
 	}
@@ -301,6 +307,18 @@ func (s *Service) Bid(ctx context.Context, bidder auth.Principal, listingID stri
 			WithDetails(map[string]any{"field": "amountKobo", "maxPriceKobo": row.MaxPriceKobo})
 	case row.BidID == "":
 		return "", apierr.Conflict("BID_ACCEPTED", "Your offer was already accepted. Pay for the ticket, or withdraw.")
+	}
+	if err := s.notify(ctx, tx, notify.Notification{
+		UserID: row.SellerID, ActorID: bidder.UserID, EventID: row.EventID, Kind: notify.KindResaleBid,
+		Title: row.EventName, Body: row.BidderName + " offered " + mail.Naira(amountKobo) + " for your ticket.",
+		Data: map[string]string{"ticketId": row.TicketID},
+		// Sending the same offer again isn't news; a new amount is.
+		DedupeKey: fmt.Sprintf("resale_bid:%s:%d", row.BidID, amountKobo),
+	}); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
 	}
 	return row.BidID, nil
 }
