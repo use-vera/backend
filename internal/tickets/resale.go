@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"github.com/use-vera/backend/internal/notify"
 	"log/slog"
+	"net/http"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -22,8 +23,8 @@ import (
 
 // Resale: a ticket holder lists their ticket at a price up to the event's
 // cap above what it cost; buyers pay that price plus Vera's fee (5% + ₦100)
-// and the seller receives their whole asking price. Buyers can also offer
-// less; a seller who accepts sets the ticket aside for that bidder for the
+// and the seller receives their whole asking price. Buyers can also make
+// an offer, lower or higher, up to the same cap; a seller who accepts sets the ticket aside for that bidder for the
 // event's bid window. The seller's money waits in their wallet until the
 // date is over, like an organizer's.
 
@@ -37,6 +38,15 @@ type Bid struct {
 	AmountKobo int64     `json:"amountKobo"`
 	Status     string    `json:"status"`
 	CreatedAt  time.Time `json:"createdAt"`
+	Bidder     Bidder    `json:"bidder"`
+}
+
+// Bidder is who made an offer, shown to the seller alone.
+type Bidder struct {
+	ID        string  `json:"id"`
+	FullName  string  `json:"fullName"`
+	Handle    *string `json:"handle"`
+	AvatarURL string  `json:"avatarUrl"`
 }
 
 type Listing struct {
@@ -54,22 +64,42 @@ type Listing struct {
 type ResaleOptions struct {
 	CanList bool `json:"canList"`
 	// Reason says why not, when CanList is false.
-	Reason       string   `json:"reason,omitempty"`
-	MaxPriceKobo int64    `json:"maxPriceKobo"`
-	AllowsBids   bool     `json:"allowsBids"`
-	Currency     string   `json:"currency"`
-	Listing      *Listing `json:"listing"`
+	Reason       string `json:"reason,omitempty"`
+	MaxPriceKobo int64  `json:"maxPriceKobo"`
+	AllowsBids   bool   `json:"allowsBids"`
+	Currency     string `json:"currency"`
+	// FeeBps and FeeFlatKobo are Vera's fee, which buyers pay on top.
+	FeeBps      int32 `json:"feeBps"`
+	FeeFlatKobo int64 `json:"feeFlatKobo"`
+	// BidWindowHours is how long a buyer has to pay for an accepted offer.
+	BidWindowHours int32    `json:"bidWindowHours"`
+	Listing        *Listing `json:"listing"`
 }
 
 func resaleFee(priceKobo int64, bps int32, flat int64) int64 {
 	return priceItem(priceKobo, ticketFee(bps, flat), "passed_on", nil).FeeKobo
 }
 
+// notHolding is the answer for a ticket that isn't this person's: that it was
+// sold, with the sale, when it's one they listed; otherwise not found.
+func (s *Service) notHolding(ctx context.Context, who auth.Principal, ticketID string) error {
+	sale, err := s.queries.SoldResale(ctx, ticketsdb.SoldResaleParams{TicketID: ticketID, SellerID: who.UserID})
+	if errors.Is(err, pgx.ErrNoRows) {
+		return errTicketNotFound
+	}
+	if err != nil {
+		return err
+	}
+	return apierr.New(http.StatusNotFound, "TICKET_SOLD", "Your ticket has been sold.").WithDetails(map[string]any{
+		"eventId": sale.EventID, "eventName": sale.EventName, "buyerName": sale.BuyerName, "amountKobo": sale.AmountKobo, "soldAt": sale.PaidAt,
+	})
+}
+
 // ResaleOptions is a ticket's resale state for its holder. One query.
 func (s *Service) ResaleOptions(ctx context.Context, holder auth.Principal, ticketID string) (ResaleOptions, error) {
 	row, err := s.queries.ResaleOptions(ctx, ticketsdb.ResaleOptionsParams{TicketID: ticketID, HolderID: holder.UserID})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return ResaleOptions{}, errTicketNotFound
+		return ResaleOptions{}, s.notHolding(ctx, holder, ticketID)
 	}
 	if err != nil {
 		return ResaleOptions{}, err
@@ -77,6 +107,7 @@ func (s *Service) ResaleOptions(ctx context.Context, holder auth.Principal, tick
 	options := ResaleOptions{
 		MaxPriceKobo: row.FaceKobo * int64(100+row.ResaleMaxMarkupPct) / 100,
 		AllowsBids:   row.ResaleAllowBids, Currency: row.Currency,
+		FeeBps: row.PlatformFeeBps, FeeFlatKobo: row.PlatformFeeFlatKobo, BidWindowHours: int32(row.ResaleBidWindowHours),
 	}
 	switch {
 	case !row.ResaleEnabled:
@@ -143,6 +174,9 @@ func (s *Service) TakeDown(ctx context.Context, seller auth.Principal, ticketID 
 		return err
 	}
 	if n == 0 {
+		if _, err := s.ResaleOptions(ctx, seller, ticketID); err != nil {
+			return err
+		}
 		return apierr.Conflict("LISTING_BUSY", "It isn't for sale, or someone is paying for it right now.")
 	}
 	return nil
@@ -159,8 +193,14 @@ type MarketListing struct {
 	BuyerPaysKobo int64     `json:"buyerPaysKobo"`
 	Currency      string    `json:"currency"`
 	AllowsBids    bool      `json:"allowsBids"`
-	Mine          bool      `json:"mine"`
-	ListedAt      time.Time `json:"listedAt"`
+	// MaxPriceKobo is the most it can be resold for, so the most to offer.
+	MaxPriceKobo int64 `json:"maxPriceKobo"`
+	// FeeBps and FeeFlatKobo are Vera's fee on an offer, for showing its total
+	// before it's made. What's charged is worked out here again.
+	FeeBps      int32     `json:"feeBps"`
+	FeeFlatKobo int64     `json:"feeFlatKobo"`
+	Mine        bool      `json:"mine"`
+	ListedAt    time.Time `json:"listedAt"`
 	// MyBid is the viewer's latest offer on it; when accepted, the listing is
 	// set aside for them until ReservedUntil.
 	MyBid         *MarketBid `json:"myBid"`
@@ -194,6 +234,7 @@ func (s *Service) Market(ctx context.Context, viewer *auth.Principal, eventID, d
 			ID: row.ID, DateID: row.DateID, StartsAt: row.StartsAt, EndsAt: row.EndsAt, TierName: row.TierName,
 			PriceKobo: row.PriceKobo, FeeKobo: fee, BuyerPaysKobo: row.PriceKobo + fee, Currency: row.Currency,
 			AllowsBids: row.ResaleAllowBids, Mine: row.Mine, ListedAt: row.CreatedAt,
+			MaxPriceKobo: row.MaxPriceKobo, FeeBps: row.PlatformFeeBps, FeeFlatKobo: row.PlatformFeeFlatKobo,
 		}
 		if row.MyBidStatus != "" {
 			listing.MyBid = &MarketBid{AmountKobo: row.MyBidKobo, Status: row.MyBidStatus,
@@ -243,7 +284,7 @@ func (s *Service) AcceptedOffers(ctx context.Context, viewer auth.Principal) ([]
 	return out, nil
 }
 
-// Bid offers less than the asking price.
+// Bid makes an offer, up to the most the ticket can be resold for.
 func (s *Service) Bid(ctx context.Context, bidder auth.Principal, listingID string, amountKobo int64) (string, error) {
 	if amountKobo <= 0 || amountKobo%100 != 0 {
 		return "", invalid("amountKobo", "Offer an amount in whole naira.")
@@ -254,7 +295,10 @@ func (s *Service) Bid(ctx context.Context, bidder auth.Principal, listingID stri
 	}
 	switch {
 	case !row.ListingOk:
-		return "", apierr.Conflict("BID_NOT_ALLOWED", "You can't make that offer: it must be below the asking price, on a ticket that takes offers and isn't yours.")
+		return "", apierr.Conflict("BID_NOT_ALLOWED", "This ticket isn't taking offers from you: it may be sold, or yours.")
+	case amountKobo > row.MaxPriceKobo:
+		return "", apierr.Conflict("BID_TOO_HIGH", fmt.Sprintf("The most this ticket can be resold for is %s.", mail.Naira(row.MaxPriceKobo))).
+			WithDetails(map[string]any{"field": "amountKobo", "maxPriceKobo": row.MaxPriceKobo})
 	case row.BidID == "":
 		return "", apierr.Conflict("BID_ACCEPTED", "Your offer was already accepted. Pay for the ticket, or withdraw.")
 	}

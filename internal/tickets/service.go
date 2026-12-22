@@ -29,6 +29,8 @@ import (
 	"github.com/use-vera/backend/internal/cursor"
 	"github.com/use-vera/backend/internal/events"
 	"github.com/use-vera/backend/internal/identity"
+	"github.com/use-vera/backend/internal/mail"
+	"github.com/use-vera/backend/internal/notify"
 	"github.com/use-vera/backend/internal/payments"
 	"github.com/use-vera/backend/internal/paystack"
 	"github.com/use-vera/backend/internal/secure"
@@ -262,7 +264,15 @@ func (s *Service) fulfil(ctx context.Context, tx pgx.Tx, queries *ticketsdb.Quer
 		if codes, err = ticketCodes(1); err != nil {
 			return "", err
 		}
-		_, err = queries.CompleteResale(ctx, ticketsdb.CompleteResaleParams{OrderID: order.ID, PaidAt: paidAt, Code: codes[0]})
+		var sale ticketsdb.CompleteResaleRow
+		sale, err = queries.CompleteResale(ctx, ticketsdb.CompleteResaleParams{OrderID: order.ID, PaidAt: paidAt, Code: codes[0]})
+		if err == nil {
+			err = s.notify(ctx, tx, notify.Notification{
+				UserID: sale.SellerID, ActorID: order.BuyerID, EventID: sale.EventID, Kind: notify.KindResaleSold,
+				Title: "Your ticket sold for " + mail.Naira(sale.PriceKobo), Body: sale.BuyerName + " bought your ticket to " + sale.EventName + ".",
+				Data: map[string]string{"ticketId": sale.TicketID},
+			})
+		}
 	default:
 		var codes []string
 		if codes, err = ticketCodes(int(order.Quantity)); err != nil {

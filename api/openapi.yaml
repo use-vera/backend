@@ -1696,7 +1696,7 @@ paths:
     get:
       summary: Tickets for sale for an event, cheapest first
       description: >
-        Public. buyerPaysKobo is the price plus Vera's 5% + ₦100. Signed in,
+        Public. buyerPaysKobo is the price plus Vera's 5% + ₦100. maxPriceKobo is the most it can be resold for, so the most to offer; feeBps and feeFlatKobo work out the fee on an offer. Signed in,
         each listing carries myBid (your latest offer: amountKobo, buyerPaysKobo with the fee, status), and
         a listing set aside for your accepted offer is shown to you alone, with
         reservedUntil, so you can pay for it.
@@ -1712,7 +1712,8 @@ paths:
       parameters:
         - { name: ticketId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: "canList, reason, maxPriceKobo, allowsBids, listing (with bids)" }
+        "200": { description: "canList, reason, maxPriceKobo, allowsBids, feeBps and feeFlatKobo (what buyers pay on top), bidWindowHours, listing (with bids, each with its bidder: id, fullName, handle, avatarUrl)" }
+        "404": { description: "TICKET_NOT_FOUND, or TICKET_SOLD when it's one you listed and it sold (details: eventId, eventName, buyerName, amountKobo, soldAt). GET /v2/tickets/{ticketId} answers the same way." }
     put:
       summary: List a ticket, or change its price (holder)
       description: >
@@ -1747,9 +1748,9 @@ paths:
 
   /v2/resale/{listingId}/bids:
     post:
-      summary: Offer less than the asking price
+      summary: Make an offer on a resale ticket
       description: >
-        A second offer replaces the first.
+        Below or above the asking price, up to the listing's maxPriceKobo (409 BID_TOO_HIGH past it). A second offer replaces the first.
       parameters:
         - { name: listingId, in: path, required: true, schema: { type: string, format: uuid } }
       requestBody:
@@ -2127,7 +2128,7 @@ paths:
     get:
       summary: My notifications, newest first
       description: >
-        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, host_published (someone you follow put an event live), door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid_accepted, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid, emergency_alert, emergency_update. Two queries at most.
+        Everything that happened, read or not, for 90 days. Each item says what happened (kind), who did it (actor, when a person did), and where tapping it goes (data: ids only, such as userId, dateId, transferId, listingId). A push goes too unless the person turned that topic off in their preferences; tickets, money and safety always push. Kinds: followed, host_published (someone you follow put an event live), door_staff_added, event_reminder, event_update, waitlist_open, waitlist_resale, resale_bid_accepted, resale_sold, ticket_received, event_chat_mention, post_comment, together_invite, together_joined, together_nudge, together_paid, emergency_alert, emergency_update. Two queries at most.
       parameters:
         - { name: cursor, in: query, schema: { type: string } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
@@ -2713,7 +2714,7 @@ paths:
     get:
       summary: Vera's settings and today's allowance
       description: >
-        What she may use (sees: location, weather, following, calendar, budget), the weekly budget she plans around, whether she's on, and usage (used, limit, remaining) for today, a Lagos day. One query.
+        What she may use (sees: location, weather, following, calendar, budget), the weekly budget she plans around, whether she's on, and usage (used, limit, remaining, unlimited) for today, a Lagos day. Someone unlimited has no daily limit. One query.
       responses:
         "200": { description: "enabled, sees, weeklyBudgetKobo, usage" }
     patch:

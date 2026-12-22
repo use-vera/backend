@@ -52,6 +52,11 @@ type turn struct {
 	order    []string
 	picks    []Pick
 	reads    int
+	// budgetLeft is what's left this week, when they share a budget.
+	budgetLeft *int64
+	// awayFromEvents: nothing is on near them, so these came from elsewhere.
+	awayFromEvents bool
+	outlook        string
 }
 
 // context gathers what she knows for this reply, as lines for the model
@@ -64,6 +69,7 @@ func (t *turn) context(ctx context.Context, claimed assistantdb.ClaimAssistantMe
 		lines = append(lines, "The person shares their rough location: search results are near them, with distanceKm.")
 		if claimed.SeesWeather {
 			if outlook := t.service.weather.Outlook(ctx, t.near.Latitude, t.near.Longitude, t.now, t.zone); outlook != "" {
+				t.outlook = outlook
 				inputs = append(inputs, outlook)
 				lines = append(lines, "Weather near them: "+outlook+".")
 			}
@@ -73,8 +79,10 @@ func (t *turn) context(ctx context.Context, claimed assistantdb.ClaimAssistantMe
 	}
 	if claimed.SeesBudget && claimed.WeeklyBudgetKobo != nil {
 		left := max(0, *claimed.WeeklyBudgetKobo-claimed.SpentKobo)
+		t.budgetLeft = &left
 		inputs = append(inputs, mail.Naira(left)+" left this week")
-		lines = append(lines, fmt.Sprintf("Budget: %s left of %s this week. Prefer events within it, and say so if nothing fits.",
+		lines = append(lines, fmt.Sprintf("Budget: %s left of %s this week. Prefer events within it. Results mark the ones that cost more with overBudget. "+
+			"Only send maxPriceNaira when they name a price themselves.",
 			mail.Naira(left), mail.Naira(*claimed.WeeklyBudgetKobo)))
 	}
 	if t.busy != nil {
@@ -84,6 +92,21 @@ func (t *turn) context(ctx context.Context, claimed assistantdb.ClaimAssistantMe
 			"Search results mark events that overlap a busy time with clashesWithCalendar. Prefer ones that don't; if you pick one that does, say it clashes.")
 	}
 	return lines, inputs
+}
+
+// elsewhere corrects the chips when nothing was on near them: the events, and
+// so the answer, aren't about where they are or its weather.
+func (t *turn) elsewhere(inputs []string) []string {
+	out := []string{}
+	if t.city != "" {
+		out = append(out, "In "+t.city)
+	}
+	for _, input := range inputs {
+		if input != "Near you" && input != t.outlook {
+			out = append(out, input)
+		}
+	}
+	return out
 }
 
 // evenings is "Fri 12 Dec evening: busy 6pm to 9pm" for each of the next
@@ -146,6 +169,7 @@ Rules:
 - Whenever they ask about a specific event (when, where, price, tickets left, is it on, what to expect), call get_event_details and answer from it.
 - Events with status "live now" have already started. When they ask for future events, only suggest ones with status "upcoming".
 - Then call show_picks with up to 3 of the best events and a short reason for each.
+- When results come with a note, tell the person what it says. Never blame their budget unless a note says price was the reason.
 - Then reply in at most two short sentences. No lists, no markdown, no links, no ids.
 - You can't buy, hold, reserve or save tickets, or watch for anything. If they ask, say they can buy from the event's page, and that joining a sold-out date's waitlist tells them when tickets come back or go up for resale. Never say you've done any of these.
 - Prices are in naira (₦).
@@ -160,7 +184,8 @@ var tools = []Tool{
 			"properties": map[string]any{
 				"query": map[string]any{"type": "string", "description": "Optional words to match, like 'jazz', 'rooftop' or 'comedy'."},
 				"when": map[string]any{"type": "string", "enum": whenValues,
-					"description": "now (happening right now), tonight, tomorrow, weekend, week (next 7 days), next_week (Monday to Sunday after this one), month (next 30 days) or all."},
+					"description": "now (happening right now), tonight, tomorrow, weekend, week (next 7 days), next_week (Monday to Sunday after this one), " +
+						"month (next 30 days), next_month (the calendar month after this one) or all."},
 				"includeLive":   map[string]any{"type": "boolean", "description": "Also include events that have already started. Off by default."},
 				"maxPriceNaira": map[string]any{"type": "number", "description": "Optional highest ticket price in naira."},
 				"free":          map[string]any{"type": "boolean", "description": "Only free events."},
@@ -198,7 +223,7 @@ var tools = []Tool{
 						"type": "object",
 						"properties": map[string]any{
 							"eventId": map[string]any{"type": "string"},
-							"why":     map[string]any{"type": "string", "description": "Under 8 words, like 'Chidi and Ada are going'."},
+							"why":     map[string]any{"type": "string", "description": "Under 8 words, using only facts from the results."},
 						},
 						"required": []string{"eventId", "why"},
 					},
@@ -214,13 +239,14 @@ var tools = []Tool{
 func (t *turn) run(ctx context.Context, question string, contextLines []string) (string, []Pick, error) {
 	conversation := make([]Turn, 0, len(t.history)+8)
 	for _, past := range t.history {
-		conversation = append(conversation, Turn{Role: Role(past.Role), Content: cleanReply(past.Content)})
+		conversation = append(conversation, Turn{Role: Role(past.Role), Content: t.remembered(past)})
 	}
 	conversation = append(conversation, Turn{Role: RoleUser, Content: question})
 	req := ChatRequest{System: systemPrompt, Context: "Context:\n- " + strings.Join(contextLines, "\n- "), Tools: tools}
 
 	reply := ""
 	corrected := false
+	mustSearch := whenAsked(question) != "" || asksToFind.MatchString(question)
 	for range maxRounds {
 		req.Turns = conversation
 		out, err := t.service.model.Chat(ctx, req)
@@ -234,8 +260,15 @@ func (t *turn) run(ctx context.Context, question string, contextLines []string) 
 		conversation = append(conversation, out.Turn)
 		if len(out.Turn.ToolCalls) > 0 {
 			for _, call := range out.Turn.ToolCalls {
-				conversation = append(conversation, Turn{Role: RoleTool, ToolCallID: call.ID, ToolName: call.Name, Content: t.runTool(ctx, call)})
+				conversation = append(conversation, Turn{Role: RoleTool, ToolCallID: call.ID, ToolName: call.Name, Content: t.runTool(ctx, call, question)})
 			}
+			continue
+		}
+
+		// Asked to find something, she must look it up, not answer from the chat so far.
+		if mustSearch && t.reads == 0 && !corrected {
+			corrected = true
+			conversation = append(conversation, Turn{Role: RoleUser, Content: "Call search_events for that before you answer."})
 			continue
 		}
 
@@ -267,14 +300,34 @@ func (t *turn) run(ctx context.Context, question string, contextLines []string) 
 		reply = withoutClaims(reply)
 	}
 	cards := t.cards(reply)
+	if len(cards) > 0 {
+		reply = withoutList(reply)
+	}
 	if reply == "" {
 		if len(cards) > 0 {
 			reply = "Here's what I found."
 		} else {
-			reply = "I couldn't find anything for that. Try another day or a different budget."
+			reply = "I couldn't find anything for that. Try another day, or tell me what you're in the mood for."
 		}
 	}
 	return truncate(reply, maxReply), cards, nil
+}
+
+// remembered is an earlier message as the model sees it: with the events on
+// its cards, so "when is the second one?" still means something. cleanReply
+// strips the note if she copies it.
+func (t *turn) remembered(past assistantdb.AssistantMessagesPageRow) string {
+	text := cleanReply(past.Content)
+	var names []string
+	for _, pick := range message(past.ID, past.Role, past.Content, past.Picks, past.Inputs, past.CreatedAt).Picks {
+		if !t.hidden[pick.EventID] {
+			names = append(names, strings.NewReplacer("(", "", ")", "").Replace(pick.Name))
+		}
+	}
+	if len(names) == 0 {
+		return text
+	}
+	return text + " (Showed: " + strings.Join(names, "; ") + ")"
 }
 
 func unavailable() error {
@@ -291,7 +344,7 @@ func truncate(text string, limit int) string {
 
 // ---- tools ----
 
-func (t *turn) runTool(ctx context.Context, call ToolCall) string {
+func (t *turn) runTool(ctx context.Context, call ToolCall, question string) string {
 	switch call.Name {
 	case "search_events", "my_tickets", "get_event_details":
 		if t.reads >= maxToolReads {
@@ -303,7 +356,7 @@ func (t *turn) runTool(ctx context.Context, call ToolCall) string {
 	var out any
 	switch call.Name {
 	case "search_events":
-		out, err = t.search(ctx, call.Arguments)
+		out, err = t.search(ctx, call.Arguments, question)
 	case "my_tickets":
 		out, err = t.myTickets(ctx)
 	case "get_event_details":
@@ -369,7 +422,56 @@ func place(venue *string, address, city string) string {
 	return city
 }
 
-func (t *turn) search(ctx context.Context, raw json.RawMessage) (any, error) {
+// findEvents runs the search, and when nothing matches, tries again without
+// the friends, free and price filters, then away from where they are. The note
+// says what was loosened, so she gives the real reason instead of guessing one.
+func (t *turn) findEvents(ctx context.Context, asked assistantdb.AssistantSearchParams) ([]assistantdb.AssistantSearchRow, string, error) {
+	loosened, why := asked, ""
+	loosened.FriendsOnly, loosened.FreeOnly, loosened.PriceMax = false, false, nil
+	switch {
+	case asked.FriendsOnly:
+		why = "None of the people they follow have tickets for anything then, so this is what else is on."
+	case asked.FreeOnly:
+		why = "Nothing is free then, so these are paid."
+	case asked.PriceMax != nil:
+		why = "Nothing costs " + mail.Naira(*asked.PriceMax) + " or less then, so these cost more."
+	}
+
+	type attempt struct {
+		params assistantdb.AssistantSearchParams
+		note   string
+		away   bool
+	}
+	attempts := []attempt{{params: asked}}
+	if why != "" {
+		attempts = append(attempts, attempt{params: loosened, note: why})
+	}
+	if t.near != nil {
+		where := "Nothing is on near where they are now, so these are in other places."
+		var city *string
+		if t.city != "" {
+			city = &t.city
+			where = "Nothing is on near where they are now, so these are in " + t.city + ", their city."
+		}
+		for _, near := range attempts {
+			near.params.NearLat, near.params.NearLng, near.params.City = nil, nil, city
+			attempts = append(attempts, attempt{params: near.params, note: strings.TrimSpace(where + " " + near.note), away: true})
+		}
+	}
+	for _, try := range attempts {
+		rows, err := t.service.queries.AssistantSearch(ctx, try.params)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(rows) > 0 {
+			t.awayFromEvents = try.away
+			return rows, try.note, nil
+		}
+	}
+	return nil, "Nothing is on then. Offer to look at another day.", nil
+}
+
+func (t *turn) search(ctx context.Context, raw json.RawMessage, question string) (any, error) {
 	var args struct {
 		Query         string   `json:"query"`
 		When          string   `json:"when"`
@@ -380,6 +482,10 @@ func (t *turn) search(ctx context.Context, raw json.RawMessage) (any, error) {
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return nil, toolMessage("Those arguments weren't valid. Send when, and optionally query, maxPriceNaira, free, friendsGoing.")
+	}
+	// The person's own words win when the model picks another day.
+	if said := whenAsked(question); said != "" {
+		args.When = said
 	}
 	w := windowFor(args.When, t.now, t.zone)
 	params := assistantdb.AssistantSearchParams{
@@ -399,7 +505,7 @@ func (t *turn) search(ctx context.Context, raw json.RawMessage) (any, error) {
 	} else if t.city != "" {
 		params.City = &t.city
 	}
-	rows, err := t.service.queries.AssistantSearch(ctx, params)
+	rows, note, err := t.findEvents(ctx, params)
 	if err != nil {
 		return nil, err
 	}
@@ -436,6 +542,9 @@ func (t *turn) search(ctx context.Context, raw json.RawMessage) (any, error) {
 		if row.SoldOut {
 			event["soldOut"] = true
 		}
+		if t.budgetLeft != nil && row.IsPaid && row.PriceFromKobo > *t.budgetLeft {
+			event["overBudget"] = true
+		}
 		if pick.ClashesWithCalendar {
 			event["clashesWithCalendar"] = true
 		}
@@ -443,7 +552,10 @@ func (t *turn) search(ctx context.Context, raw json.RawMessage) (any, error) {
 	}
 	result := map[string]any{"events": events}
 	if params.Pattern != nil && !matchedAny && len(rows) > 0 {
-		result["note"] = "Nothing matched the words, so these are the best matches overall."
+		note = strings.TrimSpace(note + " Nothing matched the words, so these are the best matches overall.")
+	}
+	if note != "" {
+		result["note"] = note
 	}
 	return result, nil
 }

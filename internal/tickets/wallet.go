@@ -233,7 +233,7 @@ func (s *Service) Wallet(ctx context.Context, holder auth.Principal, upcoming bo
 func (s *Service) Ticket(ctx context.Context, holder auth.Principal, ticketID string) (WalletDate, error) {
 	row, err := s.queries.GetTicket(ctx, ticketsdb.GetTicketParams{ID: ticketID, HolderID: holder.UserID})
 	if errors.Is(err, pgx.ErrNoRows) {
-		return WalletDate{}, errTicketNotFound
+		return WalletDate{}, s.notHolding(ctx, holder, ticketID)
 	}
 	if err != nil {
 		return WalletDate{}, err

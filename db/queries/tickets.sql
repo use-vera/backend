@@ -866,14 +866,27 @@ SELECT k.id AS ticket_id, k.status AS ticket_status, (k.unit_base_kobo - k.unit_
     d.id AS date_id, d.status AS date_status, d.ends_at,
     EXISTS (SELECT 1 FROM ticket_transfers tr WHERE tr.ticket_id = k.id AND tr.status = 'pending' AND tr.expires_at > now()) AS being_sent,
     l.id AS listing_id, l.price_kobo AS listing_price_kobo, l.reserved_until, l.held_until, l.created_at AS listed_at,
-    COALESCE((SELECT jsonb_agg(jsonb_build_object('id', b.id, 'amountKobo', b.amount_kobo, 'status', b.status, 'createdAt', b.created_at)
+    COALESCE((SELECT jsonb_agg(jsonb_build_object('id', b.id, 'amountKobo', b.amount_kobo, 'status', b.status, 'createdAt', b.created_at,
+                                   'bidder', jsonb_build_object('id', bu.id, 'fullName', bu.full_name, 'handle', bu.handle, 'avatarUrl', bu.avatar_url))
                                ORDER BY b.amount_kobo DESC, b.created_at)
-              FROM resale_bids b WHERE b.listing_id = l.id AND b.status IN ('open', 'accepted')), '[]')::jsonb AS bids
+              FROM resale_bids b JOIN users bu ON bu.id = b.bidder_id WHERE b.listing_id = l.id AND b.status IN ('open', 'accepted')), '[]')::jsonb AS bids
 FROM tickets k
 JOIN events e ON e.id = k.event_id
 JOIN event_occurrences d ON d.id = k.date_id
 LEFT JOIN resale_listings l ON l.ticket_id = k.id AND l.status = 'listed'
 WHERE k.id = sqlc.arg('ticket_id')::uuid AND k.holder_id = sqlc.arg('holder_id')::uuid;
+
+-- name: SoldResale :one
+-- The sale of a ticket this person listed, once it isn't theirs any more.
+SELECT o.unit_base_kobo AS amount_kobo, o.paid_at, e.id AS event_id, e.name AS event_name, u.full_name AS buyer_name
+FROM resale_listings l
+JOIN orders o ON o.listing_id = l.id AND o.kind = 'resale' AND o.paid_at IS NOT NULL
+JOIN tickets k ON k.id = l.ticket_id AND k.holder_id <> l.seller_id
+JOIN events e ON e.id = l.event_id
+JOIN users u ON u.id = o.buyer_id
+WHERE l.ticket_id = sqlc.arg('ticket_id')::uuid AND l.seller_id = sqlc.arg('seller_id')::uuid AND l.status = 'sold'
+ORDER BY o.paid_at DESC
+LIMIT 1;
 
 -- name: ListForResale :one
 -- Puts a ticket up, or changes its price if it's up and nobody is paying
@@ -921,8 +934,10 @@ SELECT count(*)::integer AS taken_down FROM down;
 SELECT l.id, l.price_kobo, l.date_id, d.starts_at, d.ends_at, t.name AS tier_name, l.created_at,
     e.platform_fee_bps, e.platform_fee_flat_kobo, e.currency, e.resale_allow_bids,
     COALESCE(l.seller_id = sqlc.narg('viewer_id')::uuid, false)::boolean AS mine,
-    l.reserved_until, COALESCE(mb.amount_kobo, 0)::bigint AS my_bid_kobo, COALESCE(mb.status, '')::text AS my_bid_status
+    l.reserved_until, COALESCE(mb.amount_kobo, 0)::bigint AS my_bid_kobo, COALESCE(mb.status, '')::text AS my_bid_status,
+    ((k.unit_base_kobo - k.unit_discount_kobo) * (100 + e.resale_max_markup_pct) / 100)::bigint AS max_price_kobo
 FROM resale_listings l
+JOIN tickets k ON k.id = l.ticket_id
 JOIN events e ON e.id = l.event_id AND e.status = 'published' AND e.resale_enabled
 JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
 JOIN ticket_tiers t ON t.id = l.tier_id
@@ -939,24 +954,28 @@ ORDER BY l.price_kobo, l.created_at
 LIMIT 100;
 
 -- name: PlaceBid :one
--- Offers less than the asking price for a listed ticket. A second bid on
--- the same listing replaces the first while it's still open.
+-- Makes an offer on a listed ticket: below or above the asking price, up to
+-- the most the organizer lets it be resold for. A second bid on the same
+-- listing replaces the first while it's still open.
 WITH listing AS (
-    SELECT l.id, l.price_kobo FROM resale_listings l
+    SELECT l.id, ((k.unit_base_kobo - k.unit_discount_kobo) * (100 + e.resale_max_markup_pct) / 100)::bigint AS max_price_kobo
+    FROM resale_listings l
+    JOIN tickets k ON k.id = l.ticket_id
     JOIN events e ON e.id = l.event_id AND e.resale_enabled AND e.resale_allow_bids
     JOIN event_occurrences d ON d.id = l.date_id AND d.status = 'scheduled' AND d.ends_at > now()
     WHERE l.id = sqlc.arg('listing_id')::uuid AND l.status = 'listed' AND l.seller_id <> sqlc.arg('bidder_id')::uuid
-      AND sqlc.arg('amount_kobo')::bigint < l.price_kobo
       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE (b.blocker_id = l.seller_id AND b.blocked_id = sqlc.arg('bidder_id')::uuid)
                                               OR (b.blocker_id = sqlc.arg('bidder_id')::uuid AND b.blocked_id = l.seller_id))
 ), bid AS (
     INSERT INTO resale_bids (listing_id, bidder_id, amount_kobo)
     SELECT l.id, sqlc.arg('bidder_id')::uuid, sqlc.arg('amount_kobo')::bigint FROM listing l
+    WHERE sqlc.arg('amount_kobo')::bigint <= l.max_price_kobo
     ON CONFLICT (listing_id, bidder_id) WHERE status IN ('open', 'accepted')
     DO UPDATE SET amount_kobo = excluded.amount_kobo, updated_at = now() WHERE resale_bids.status = 'open'
     RETURNING id
 )
-SELECT EXISTS (SELECT 1 FROM listing) AS listing_ok, COALESCE((SELECT id::text FROM bid), '')::text AS bid_id;
+SELECT EXISTS (SELECT 1 FROM listing) AS listing_ok, COALESCE((SELECT max_price_kobo FROM listing), 0)::bigint AS max_price_kobo,
+    COALESCE((SELECT id::text FROM bid), '')::text AS bid_id;
 
 -- name: WithdrawBid :execrows
 UPDATE resale_bids SET status = 'withdrawn', updated_at = now()
@@ -1075,7 +1094,10 @@ WITH target AS (
     FROM target t WHERE o.id = t.id AND EXISTS (SELECT 1 FROM moved)
     RETURNING o.id
 )
-SELECT p.id, (SELECT m.id::text FROM moved m)::text AS ticket_id FROM paid p;
+SELECT p.id, (SELECT m.id::text FROM moved m)::text AS ticket_id, l.seller_id, t.unit_base_kobo AS price_kobo,
+    e.id AS event_id, e.name AS event_name, u.full_name AS buyer_name
+FROM paid p, target t, listing l, events e, users u
+WHERE e.id = t.event_id AND u.id = t.buyer_id;
 
 -- name: LapseResaleReservations :exec
 -- Accepted bids nobody paid for in time lapse; the ticket is back on sale.

@@ -96,6 +96,8 @@ type Usage struct {
 	Used      int `json:"used"`
 	Limit     int `json:"limit"`
 	Remaining int `json:"remaining"`
+	// Unlimited people have no daily limit; ignore Limit and Remaining.
+	Unlimited bool `json:"unlimited"`
 }
 
 type Settings struct {
@@ -105,8 +107,8 @@ type Settings struct {
 	Usage            Usage  `json:"usage"`
 }
 
-func (s *Service) usage(used int) Usage {
-	return Usage{Used: used, Limit: s.dailyLimit, Remaining: max(0, s.dailyLimit-used)}
+func (s *Service) usage(used int, unlimited bool) Usage {
+	return Usage{Used: used, Limit: s.dailyLimit, Remaining: max(0, s.dailyLimit-used), Unlimited: unlimited}
 }
 
 var errNoUser = apierr.Unauthorized("Sign in to continue.")
@@ -122,7 +124,7 @@ func (s *Service) Settings(ctx context.Context, viewer auth.Principal) (Settings
 	return Settings{
 		Enabled:          row.Enabled,
 		Sees:             Sees{Location: row.SeesLocation, Weather: row.SeesWeather, Following: row.SeesFollowing, Calendar: row.SeesCalendar, Budget: row.SeesBudget},
-		WeeklyBudgetKobo: row.WeeklyBudgetKobo, Usage: s.usage(int(row.UsedToday)),
+		WeeklyBudgetKobo: row.WeeklyBudgetKobo, Usage: s.usage(int(row.UsedToday), row.Unlimited),
 	}, nil
 }
 
@@ -157,7 +159,7 @@ func (s *Service) UpdateSettings(ctx context.Context, viewer auth.Principal, pat
 	return Settings{
 		Enabled:          row.Enabled,
 		Sees:             Sees{Location: row.SeesLocation, Weather: row.SeesWeather, Following: row.SeesFollowing, Calendar: row.SeesCalendar, Budget: row.SeesBudget},
-		WeeklyBudgetKobo: row.WeeklyBudgetKobo, Usage: s.usage(int(row.UsedToday)),
+		WeeklyBudgetKobo: row.WeeklyBudgetKobo, Usage: s.usage(int(row.UsedToday), row.Unlimited),
 	}, nil
 }
 
@@ -344,6 +346,9 @@ func (s *Service) Ask(ctx context.Context, viewer auth.Principal, q Question) (a
 	if err != nil {
 		return Answer{}, err
 	}
+	if t.awayFromEvents {
+		inputs = t.elsewhere(inputs)
+	}
 	if picks == nil {
 		picks = []Pick{}
 	}
@@ -365,7 +370,7 @@ func (s *Service) Ask(ctx context.Context, viewer auth.Principal, q Question) (a
 			answer.Message = m
 		}
 	}
-	answer.Usage = s.usage(int(claimed.UsageCount))
+	answer.Usage = s.usage(int(claimed.UsageCount), claimed.Unlimited)
 	return answer, nil
 }
 

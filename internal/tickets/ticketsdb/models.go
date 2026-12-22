@@ -100,6 +100,7 @@ type AssistantSetting struct {
 	UsageDay         *time.Time
 	UsageCount       int32
 	UpdatedAt        time.Time
+	Unlimited        bool
 }
 
 type AuditLog struct {
@@ -296,6 +297,7 @@ type Event struct {
 	EmergencyAutoAlerts   bool
 	EmergencyThreshold    int16
 	FollowersToldAt       *time.Time
+	Place                 string
 }
 
 type EventCategory struct {
@@ -1003,6 +1005,7 @@ type Vendor struct {
 	Instagram  string
 	CreatedAt  time.Time
 	UpdatedAt  time.Time
+	Place      string
 }
 
 type VendorItem struct {

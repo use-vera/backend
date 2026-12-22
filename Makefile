@@ -42,7 +42,7 @@ run: ## Run the API
 worker: ## Run the background worker
 	go run ./cmd/worker
 
-admin: ## Who may use the admin: make admin DO="grant ada@example.com" (or revoke, or list)
+admin: ## Who may use the admin: make admin DO="grant ada@example.com" (or revoke, unlimited, limited, or list)
 	go run ./cmd/admin $(or $(DO),list)
 
 test: ## Unit tests

@@ -18,7 +18,7 @@ JOIN events e ON e.id = o.event_id
 WHERE o.status = 'scheduled' AND e.status = 'published'
   AND o.starts_at >= $2::timestamptz AND o.starts_at < $3::timestamptz
   AND (NOT $4::boolean OR NOT e.is_paid)
-  AND ($5::text IS NULL OR lower(e.city) = lower($5::text))
+  AND ($5::text IS NULL OR e.place = place_key($5::text))
   AND ($6::text IS NULL OR EXISTS (
       SELECT 1 FROM event_categories ec JOIN categories c ON c.id = ec.category_id
       WHERE ec.event_id = e.id AND c.slug = $6::text))
@@ -84,7 +84,7 @@ WITH matching AS (
       AND (NOT $9::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
       AND (NOT $10::boolean OR NOT e.is_paid)
       AND ($11::bigint IS NULL OR e.price_from_kobo <= $11::bigint)
-      AND ($12::text IS NULL OR lower(e.city) = lower($12::text))
+      AND ($12::text IS NULL OR e.place = place_key($12::text))
       AND ($13::text IS NULL OR EXISTS (
           SELECT 1 FROM event_categories ec JOIN categories c ON c.id = ec.category_id
           WHERE ec.event_id = e.id AND c.slug = $13::text))
@@ -212,8 +212,8 @@ const discoverCities = `-- name: DiscoverCities :many
 SELECT (array_agg(e.city ORDER BY e.created_at))[1]::text AS city, count(*)::integer AS events
 FROM events e
 WHERE e.status = 'published' AND e.series_ends_at > now() AND btrim(e.city) <> ''
-GROUP BY lower(btrim(e.city))
-ORDER BY count(*) DESC, lower(btrim(e.city))
+GROUP BY e.place
+ORDER BY count(*) DESC, e.place
 LIMIT 50
 `
 
@@ -223,7 +223,7 @@ type DiscoverCitiesRow struct {
 }
 
 // Cities with published events still to come, busiest first, for the
-// location filter. Spelled as most of their events spell them.
+// location filter. One place however it's written, spelled as its first event has it.
 func (q *Queries) DiscoverCities(ctx context.Context) ([]DiscoverCitiesRow, error) {
 	rows, err := q.db.Query(ctx, discoverCities)
 	if err != nil {
@@ -258,7 +258,7 @@ CROSS JOIN LATERAL (SELECT d.id, d.starts_at, d.ends_at FROM event_occurrences d
 LEFT JOIN venues v ON v.id = e.venue_id
 LEFT JOIN ad_stats st ON st.day = fs.day AND st.booking_id = fs.booking_id AND st.format = 'featured'
 WHERE fs.format = 'featured' AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date
-  AND ($2::text IS NULL OR lower(e.city) = lower($2::text))
+  AND ($2::text IS NULL OR e.place = place_key($2::text))
   AND ($1::uuid IS NULL OR NOT EXISTS (
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)
@@ -376,7 +376,7 @@ JOIN events e ON e.id = o.event_id
 LEFT JOIN featured ft ON ft.event_id = e.id
 LEFT JOIN venues v ON v.id = e.venue_id
 WHERE e.status = 'published'
-  AND ($2::text IS NULL OR lower(e.city) = lower($2::text))
+  AND ($2::text IS NULL OR e.place = place_key($2::text))
   AND NOT EXISTS (
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = $1::uuid)

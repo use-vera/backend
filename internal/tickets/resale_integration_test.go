@@ -98,7 +98,18 @@ func TestReselling(t *testing.T) {
 	}
 	// The ticket is the buyer's now, with a new code and barcode.
 	a.Call("GET", "/tickets/"+ticket, buyer.Access, nil).Expect(t, 200, "")
-	a.Call("GET", "/tickets/"+ticket, seller.Access, nil).Expect(t, 404, "TICKET_NOT_FOUND")
+	// The seller's screens are told it sold, not that it's missing; nobody else is.
+	for _, call := range [][2]string{{"GET", ""}, {"GET", "/resale"}, {"DELETE", "/resale"}} {
+		sold := a.Call(call[0], "/tickets/"+ticket+call[1], seller.Access, nil).Expect(t, 404, "TICKET_SOLD").Details
+		if sold["amountKobo"] != float64(1200000) || sold["buyerName"] != "Buyer" || sold["eventId"] != e.id {
+			t.Fatalf("%s %s after the sale: %v", call[0], call[1], sold)
+		}
+	}
+	a.Call("GET", "/tickets/"+ticket, late.Access, nil).Expect(t, 404, "TICKET_NOT_FOUND")
+	inbox := a.Call("GET", "/me/notifications", seller.Access, nil).Expect(t, 200, "").Data["items"].([]any)
+	if len(inbox) != 1 || inbox[0].(map[string]any)["kind"] != "resale_sold" || inbox[0].(map[string]any)["data"].(map[string]any)["ticketId"] != ticket {
+		t.Fatalf("what the seller was told: %v", inbox)
+	}
 	var codeAfter string
 	var versionAfter int
 	a.Pool.QueryRow(context.Background(), "SELECT code, barcode_version FROM tickets WHERE id = $1", ticket).Scan(&codeAfter, &versionAfter)
@@ -131,8 +142,12 @@ func TestResaleOffers(t *testing.T) {
 	ticket := tickets[0]
 	listingID := a.Call("PUT", "/tickets/"+ticket+"/resale", seller.Access, map[string]any{"priceKobo": 1200000}).Expect(t, 200, "").Data["listing"].(map[string]any)["id"].(string)
 
-	// Offers are below the asking price, not on your own ticket.
-	a.Call("POST", "/resale/"+listingID+"/bids", bidder.Access, map[string]any{"amountKobo": 1200000}).Expect(t, 409, "BID_NOT_ALLOWED")
+	// Offers go up to the organizer's cap (₦12,500 here), past the asking
+	// price if they like, and aren't for your own ticket.
+	a.Call("POST", "/resale/"+listingID+"/bids", bidder.Access, map[string]any{"amountKobo": 1250100}).Expect(t, 409, "BID_TOO_HIGH")
+	if market := a.Call("GET", "/events/"+e.id+"/resale", bidder.Access, nil).Expect(t, 200, "").Data["items"].([]any); market[0].(map[string]any)["maxPriceKobo"] != float64(1250000) || market[0].(map[string]any)["myBid"] != nil {
+		t.Fatalf("the most to offer: %v", market)
+	}
 	a.Call("POST", "/resale/"+listingID+"/bids", seller.Access, map[string]any{"amountKobo": 1000000}).Expect(t, 409, "BID_NOT_ALLOWED")
 	first := a.Call("POST", "/resale/"+listingID+"/bids", bidder.Access, map[string]any{"amountKobo": 1000000}).Expect(t, 201, "").Data["bidId"]
 	// A second offer replaces the first.
@@ -143,6 +158,9 @@ func TestResaleOffers(t *testing.T) {
 	bids := a.Call("GET", "/tickets/"+ticket+"/resale", seller.Access, nil).Expect(t, 200, "").Data["listing"].(map[string]any)["bids"].([]any)
 	if len(bids) != 2 || bids[0].(map[string]any)["amountKobo"] != float64(1100000) {
 		t.Fatalf("bids, highest first: %v", bids)
+	}
+	if who, _ := bids[0].(map[string]any)["bidder"].(map[string]any); who["fullName"] != "Bidder" || who["id"] == "" {
+		t.Fatalf("who made the offer: %v", bids[0])
 	}
 
 	a.Call("POST", "/resale/"+listingID+"/bids/"+lowball+"/reject", seller.Access, nil).Expect(t, 200, "")
@@ -177,16 +195,16 @@ func TestResaleOffers(t *testing.T) {
 	if market := a.Call("GET", "/events/"+e.id+"/resale", "", nil).Expect(t, 200, "").Data["items"].([]any); len(market) != 1 {
 		t.Fatalf("after the window: %v", market)
 	}
-	// Offer again and pay at the offer's price: ₦11,000 + 5% + ₦100.
-	again := a.Call("POST", "/resale/"+listingID+"/bids", bidder.Access, map[string]any{"amountKobo": 1100000}).Expect(t, 201, "").Data["bidId"].(string)
+	// Offer more than the asking price and pay it: ₦12,500 + 5% + ₦100.
+	again := a.Call("POST", "/resale/"+listingID+"/bids", bidder.Access, map[string]any{"amountKobo": 1250000}).Expect(t, 201, "").Data["bidId"].(string)
 	a.Call("POST", "/resale/"+listingID+"/bids/"+again+"/accept", seller.Access, nil).Expect(t, 200, "")
 	bought := order(a.Call("POST", "/resale/"+listingID+"/checkout", bidder.Access, nil).Expect(t, 201, ""))
-	if bought["totalKobo"] != float64(1165000) {
+	if bought["totalKobo"] != float64(1322500) {
 		t.Fatalf("paying an accepted offer: %v", bought)
 	}
 	payFor(t, a, bidder, bought)
 	a.Call("GET", "/tickets/"+ticket, bidder.Access, nil).Expect(t, 200, "")
-	if pending := pendingOf(t, a, seller); pending != 1100000 {
+	if pending := pendingOf(t, a, seller); pending != 1250000 {
 		t.Fatalf("seller pending %v", pending)
 	}
 }

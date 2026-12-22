@@ -3,6 +3,7 @@
 package assistant_test
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -187,6 +188,33 @@ func TestVerasLimits(t *testing.T) {
 	a.Call("GET", "/me/assistant", "", nil).Expect(t, 401, "UNAUTHORIZED")
 }
 
+func TestVeraWithoutALimit(t *testing.T) {
+	a := testapp.New(t)
+	fan := a.SignUp("Fan")
+	usage := func(res map[string]any) map[string]any { return res["usage"].(map[string]any) }
+	if usage(a.Call("GET", "/me/assistant", fan.Access, nil).Expect(t, 200, "").Data)["unlimited"] != false {
+		t.Fatal("someone new has no daily limit")
+	}
+	// Nobody can give it to themselves.
+	a.Call("PATCH", "/me/assistant", fan.Access, map[string]any{"unlimited": true}).Expect(t, 400, "UNKNOWN_FIELD")
+
+	if _, err := a.Pool.Exec(context.Background(), `INSERT INTO assistant_settings (user_id, unlimited) VALUES ($1, true)
+		ON CONFLICT (user_id) DO UPDATE SET unlimited = true`, fan.UserID); err != nil {
+		t.Fatal(err)
+	}
+	for range testapp.AssistantDailyLimit + 2 {
+		a.Model.Script(testapp.Says("Hi!"))
+		if usage(ask(a, fan, map[string]any{"text": "Hello"}).Expect(t, 201, "").Data)["unlimited"] != true {
+			t.Fatal("the reply doesn't say they're unlimited")
+		}
+	}
+	// Changing a switch leaves it alone, and off is still off.
+	if usage(a.Call("PATCH", "/me/assistant", fan.Access, map[string]any{"enabled": false}).Expect(t, 200, "").Data)["unlimited"] != true {
+		t.Fatal("changing settings took it away")
+	}
+	ask(a, fan, map[string]any{"text": "Hello"}).Expect(t, 403, "ASSISTANT_OFF")
+}
+
 func TestVerasBudget(t *testing.T) {
 	a := testapp.New(t)
 	fan := a.SignUp("Fan")
@@ -224,5 +252,42 @@ func TestVeraRespectsBlocks(t *testing.T) {
 		if strings.Contains(testapp.LastToolResult(req), eventID) {
 			t.Fatalf("a blocked host's event reached her: %s", testapp.LastToolResult(req))
 		}
+	}
+}
+
+// Far from every event (a simulator, or someone travelling), she still finds
+// what's on in their city, says so, and doesn't blame their budget.
+func TestVeraLooksFurtherWhenNothingIsNear(t *testing.T) {
+	a := testapp.New(t)
+	host := a.SignUp("Host")
+	fan := a.SignUp("Fan")
+	a.Call("PATCH", "/me", fan.Access, map[string]any{"city": "Lagos"}).Expect(t, 200, "")
+	word := unique()
+	eventID, _ := newEvent(t, a, host, "Faraway "+word)
+	california := map[string]any{"latitude": 37.33, "longitude": -122.03}
+
+	search := testapp.Calls(t, "search_events", map[string]any{"when": "all", "query": word, "maxPriceNaira": 100000})
+	a.Model.Script(search, testapp.Says("Here you go."))
+	reply := ask(a, fan, map[string]any{"text": "What's on this week?", "location": california}).Expect(t, 201, "").Data["message"].(map[string]any)
+	result := testapp.LastToolResult(a.Model.Requests[1])
+	if !strings.Contains(result, eventID) || !strings.Contains(result, "in Lagos, their city") {
+		t.Fatalf("result: %s", result)
+	}
+	if inputs := reply["inputs"].([]any); len(inputs) != 1 || inputs[0] != "In Lagos" {
+		t.Fatalf("inputs: %v", inputs)
+	}
+
+	// A price nothing meets shows what there is, and says why.
+	a.Model.Script(testapp.Calls(t, "search_events", map[string]any{"when": "week", "query": word, "maxPriceNaira": 1}), testapp.Says("Here you go."))
+	ask(a, fan, map[string]any{"text": "Under 1 naira?"}).Expect(t, 201, "")
+	if result := testapp.LastToolResult(a.Model.Requests[1]); !strings.Contains(result, "Nothing costs") && !strings.Contains(result, `"free"`) {
+		t.Fatalf("result: %s", result)
+	}
+
+	// Asked about a day, she can't answer without looking.
+	a.Model.Script(testapp.Says("Nothing on."), testapp.Calls(t, "search_events", map[string]any{"when": "week"}), testapp.Says("Here you go."))
+	ask(a, fan, map[string]any{"text": "How about this week?"}).Expect(t, 201, "")
+	if len(a.Model.Requests) != 3 {
+		t.Fatalf("she answered without looking: %d requests", len(a.Model.Requests))
 	}
 }

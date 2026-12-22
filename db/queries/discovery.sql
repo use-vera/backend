@@ -63,7 +63,7 @@ JOIN events e ON e.id = o.event_id
 LEFT JOIN featured ft ON ft.event_id = e.id
 LEFT JOIN venues v ON v.id = e.venue_id
 WHERE e.status = 'published'
-  AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
+  AND (sqlc.narg('city')::text IS NULL OR e.place = place_key(sqlc.narg('city')::text))
   AND NOT EXISTS (
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)
@@ -96,7 +96,7 @@ CROSS JOIN LATERAL (SELECT d.id, d.starts_at, d.ends_at FROM event_occurrences d
 LEFT JOIN venues v ON v.id = e.venue_id
 LEFT JOIN ad_stats st ON st.day = fs.day AND st.booking_id = fs.booking_id AND st.format = 'featured'
 WHERE fs.format = 'featured' AND fs.day = (now() AT TIME ZONE 'Africa/Lagos')::date
-  AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
+  AND (sqlc.narg('city')::text IS NULL OR e.place = place_key(sqlc.narg('city')::text))
   AND (sqlc.narg('viewer_id')::uuid IS NULL OR NOT EXISTS (
       SELECT 1 FROM blocks b
       WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.narg('viewer_id')::uuid)
@@ -115,7 +115,7 @@ WITH matching AS (
       AND (NOT sqlc.arg('live_only')::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
       AND (NOT sqlc.arg('free_only')::boolean OR NOT e.is_paid)
       AND (sqlc.narg('price_max')::bigint IS NULL OR e.price_from_kobo <= sqlc.narg('price_max')::bigint)
-      AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
+      AND (sqlc.narg('city')::text IS NULL OR e.place = place_key(sqlc.narg('city')::text))
       AND (sqlc.narg('category')::text IS NULL OR EXISTS (
           SELECT 1 FROM event_categories ec JOIN categories c ON c.id = ec.category_id
           WHERE ec.event_id = e.id AND c.slug = sqlc.narg('category')::text))
@@ -195,7 +195,7 @@ JOIN events e ON e.id = o.event_id
 WHERE o.status = 'scheduled' AND e.status = 'published'
   AND o.starts_at >= sqlc.arg('month_from')::timestamptz AND o.starts_at < sqlc.arg('month_to')::timestamptz
   AND (NOT sqlc.arg('free_only')::boolean OR NOT e.is_paid)
-  AND (sqlc.narg('city')::text IS NULL OR lower(e.city) = lower(sqlc.narg('city')::text))
+  AND (sqlc.narg('city')::text IS NULL OR e.place = place_key(sqlc.narg('city')::text))
   AND (sqlc.narg('category')::text IS NULL OR EXISTS (
       SELECT 1 FROM event_categories ec JOIN categories c ON c.id = ec.category_id
       WHERE ec.event_id = e.id AND c.slug = sqlc.narg('category')::text))
@@ -254,10 +254,10 @@ LIMIT 1;
 
 -- name: DiscoverCities :many
 -- Cities with published events still to come, busiest first, for the
--- location filter. Spelled as most of their events spell them.
+-- location filter. One place however it's written, spelled as its first event has it.
 SELECT (array_agg(e.city ORDER BY e.created_at))[1]::text AS city, count(*)::integer AS events
 FROM events e
 WHERE e.status = 'published' AND e.series_ends_at > now() AND btrim(e.city) <> ''
-GROUP BY lower(btrim(e.city))
-ORDER BY count(*) DESC, lower(btrim(e.city))
+GROUP BY e.place
+ORDER BY count(*) DESC, e.place
 LIMIT 50;

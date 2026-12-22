@@ -1303,7 +1303,7 @@ func (q *Queries) MyStallOrders(ctx context.Context, arg MyStallOrdersParams) ([
 
 const myVendor = `-- name: MyVendor :one
 
-SELECT id, owner_id, name, bio, city, categories, logo_url, photos, instagram, created_at, updated_at FROM vendors WHERE owner_id = $1
+SELECT id, owner_id, name, bio, city, categories, logo_url, photos, instagram, created_at, updated_at, place FROM vendors WHERE owner_id = $1
 `
 
 // ---- Vendors and their catalogue ----
@@ -1322,6 +1322,7 @@ func (q *Queries) MyVendor(ctx context.Context, ownerID string) (Vendor, error) 
 		&i.Instagram,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Place,
 	)
 	return i, err
 }
@@ -1608,7 +1609,7 @@ SELECT v.id, v.name, v.city, v.categories, v.logo_url, v.photos,
 FROM vendors v
 WHERE ($2::text = '' OR v.name ILIKE '%' || $2::text || '%' OR similarity(v.name, $2::text) > 0.3)
   AND ($3::text = '' OR $3::text = ANY (v.categories))
-  AND ($4::text = '' OR v.city ILIKE $4::text)
+  AND ($4::text = '' OR v.place = place_key($4::text))
   AND (NOT $5::boolean
        OR EXISTS (SELECT 1 FROM vendor_shortlists l WHERE l.vendor_id = v.id AND l.organizer_id = $1::uuid))
 ORDER BY ($2::text <> '' AND lower(v.name) = lower($2::text)) DESC,
@@ -2526,7 +2527,7 @@ VALUES ($1, $2, $3, $4, $5::text[],
 ON CONFLICT (owner_id) DO UPDATE SET name = EXCLUDED.name, bio = EXCLUDED.bio, city = EXCLUDED.city,
     categories = EXCLUDED.categories, logo_url = EXCLUDED.logo_url, photos = EXCLUDED.photos,
     instagram = EXCLUDED.instagram, updated_at = now()
-RETURNING id, owner_id, name, bio, city, categories, logo_url, photos, instagram, created_at, updated_at
+RETURNING id, owner_id, name, bio, city, categories, logo_url, photos, instagram, created_at, updated_at, place
 `
 
 type UpsertVendorParams struct {
@@ -2564,6 +2565,7 @@ func (q *Queries) UpsertVendor(ctx context.Context, arg UpsertVendorParams) (Ven
 		&i.Instagram,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Place,
 	)
 	return i, err
 }
@@ -2620,7 +2622,7 @@ func (q *Queries) VendorItems(ctx context.Context, vendorID string) ([]VendorIte
 }
 
 const vendorProfile = `-- name: VendorProfile :one
-SELECT v.id, v.owner_id, v.name, v.bio, v.city, v.categories, v.logo_url, v.photos, v.instagram, v.created_at, v.updated_at,
+SELECT v.id, v.owner_id, v.name, v.bio, v.city, v.categories, v.logo_url, v.photos, v.instagram, v.created_at, v.updated_at, v.place,
     (SELECT count(*) FROM stalls s WHERE s.vendor_id = v.id AND s.status = 'confirmed')::integer AS stalls_count,
     EXISTS (SELECT 1 FROM vendor_shortlists l WHERE l.vendor_id = v.id AND l.organizer_id = $1::uuid) AS shortlisted
 FROM vendors v WHERE v.id = $2::uuid
@@ -2643,6 +2645,7 @@ type VendorProfileRow struct {
 	Instagram   string
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
+	Place       string
 	StallsCount int32
 	Shortlisted bool
 }
@@ -2664,6 +2667,7 @@ func (q *Queries) VendorProfile(ctx context.Context, arg VendorProfileParams) (V
 		&i.Instagram,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.Place,
 		&i.StallsCount,
 		&i.Shortlisted,
 	)

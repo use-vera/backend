@@ -77,7 +77,7 @@ SELECT v.id, v.name, v.city, v.categories, v.logo_url, v.photos,
 FROM vendors v
 WHERE (sqlc.arg('q')::text = '' OR v.name ILIKE '%' || sqlc.arg('q')::text || '%' OR similarity(v.name, sqlc.arg('q')::text) > 0.3)
   AND (sqlc.arg('category')::text = '' OR sqlc.arg('category')::text = ANY (v.categories))
-  AND (sqlc.arg('city')::text = '' OR v.city ILIKE sqlc.arg('city')::text)
+  AND (sqlc.arg('city')::text = '' OR v.place = place_key(sqlc.arg('city')::text))
   AND (NOT sqlc.arg('shortlisted_only')::boolean
        OR EXISTS (SELECT 1 FROM vendor_shortlists l WHERE l.vendor_id = v.id AND l.organizer_id = sqlc.arg('viewer_id')::uuid))
 ORDER BY (sqlc.arg('q')::text <> '' AND lower(v.name) = lower(sqlc.arg('q')::text)) DESC,

@@ -50,6 +50,7 @@ const (
 	KindWaitlistResale    Kind = "waitlist_resale"
 	KindSavedResale       Kind = "saved_resale"
 	KindResaleBidAccepted Kind = "resale_bid_accepted"
+	KindResaleSold        Kind = "resale_sold"
 	KindTicketReceived    Kind = "ticket_received"
 	KindDirectMessage     Kind = "direct_message"
 	KindEventChatMention  Kind = "event_chat_mention"
@@ -83,10 +84,12 @@ var topics = map[Kind]Topic{
 	KindWaitlistResale:    TopicWatches,
 	KindSavedResale:       TopicWatches,
 	KindResaleBidAccepted: TopicResale,
-	KindTicketReceived:    TopicNone,
-	KindDirectMessage:     TopicSocial,
-	KindEventChatMention:  TopicEventChat,
-	KindPostComment:       TopicEventChat,
+	// Their ticket isn't theirs any more, and money is coming: always tell them.
+	KindResaleSold:       TopicNone,
+	KindTicketReceived:   TopicNone,
+	KindDirectMessage:    TopicSocial,
+	KindEventChatMention: TopicEventChat,
+	KindPostComment:      TopicEventChat,
 	// Going together is about tickets and money between friends: it
 	// always pushes, as in v1.
 	KindTogetherInvite: TopicNone,

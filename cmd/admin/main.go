@@ -1,9 +1,11 @@
-// Command admin says who may use Vera's admin. The person needs a Vera
-// account first.
+// Command admin says who may use Vera's admin, and who has the assistant
+// without a daily limit. The person needs a Vera account first.
 //
 //	admin list
 //	admin grant ada@example.com
 //	admin revoke ada@example.com
+//	admin unlimited ada@example.com
+//	admin limited ada@example.com
 package main
 
 import (
@@ -47,8 +49,10 @@ func run(args []string) error {
 		return list(ctx, pool)
 	case len(args) == 2 && (args[0] == "grant" || args[0] == "revoke"):
 		return set(ctx, pool, strings.TrimSpace(args[1]), args[0] == "grant")
+	case len(args) == 2 && (args[0] == "unlimited" || args[0] == "limited"):
+		return setUnlimited(ctx, pool, strings.TrimSpace(args[1]), args[0] == "unlimited")
 	}
-	return errors.New("use: admin list | admin grant <email> | admin revoke <email>")
+	return errors.New("use: admin list | admin grant <email> | admin revoke <email> | admin unlimited <email> | admin limited <email>")
 }
 
 func list(ctx context.Context, pool *pgxpool.Pool) error {
@@ -95,6 +99,47 @@ func set(ctx context.Context, pool *pgxpool.Pool, email string, on bool) error {
 		fmt.Printf("%s can use the admin.\n", name)
 	} else {
 		fmt.Printf("%s can't use the admin any more.\n", name)
+	}
+	return nil
+}
+
+// setUnlimited gives someone the assistant without the daily limit, or puts
+// the limit back.
+func setUnlimited(ctx context.Context, pool *pgxpool.Pool, email string, on bool) error {
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	var id, name string
+	err = tx.QueryRow(ctx, `
+		WITH person AS (SELECT id, full_name FROM users WHERE email = $1 AND deleted_at IS NULL),
+		saved AS (
+			INSERT INTO assistant_settings (user_id, unlimited) SELECT id, $2 FROM person
+			ON CONFLICT (user_id) DO UPDATE SET unlimited = EXCLUDED.unlimited, updated_at = now()
+			RETURNING user_id
+		)
+		SELECT person.id, person.full_name FROM person JOIN saved ON saved.user_id = person.id`, email, on).Scan(&id, &name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return fmt.Errorf("nobody has a Vera account with %s yet: they sign up first", email)
+	}
+	if err != nil {
+		return err
+	}
+	action := "assistant.limited"
+	if on {
+		action = "assistant.unlimited"
+	}
+	if err := audit.Record(ctx, tx, audit.Event{Action: action, SubjectType: "user", SubjectID: id}); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if on {
+		fmt.Printf("%s has no daily limit with Vera.\n", name)
+	} else {
+		fmt.Printf("%s is back on the daily limit with Vera.\n", name)
 	}
 	return nil
 }

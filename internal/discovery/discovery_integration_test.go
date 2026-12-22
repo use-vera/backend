@@ -330,3 +330,44 @@ func TestNearerEventsComeFirst(t *testing.T) {
 		t.Fatalf("for you: %s", got)
 	}
 }
+
+// People pick a state; events say a city, or the same place another way.
+func TestOnePlaceWhateverItsCalled(t *testing.T) {
+	w := newWorld(t)
+	same := func(a, b string) bool {
+		var yes bool
+		if err := w.a.Pool.QueryRow(context.Background(), "SELECT place_key($1) = place_key($2)", a, b).Scan(&yes); err != nil {
+			t.Fatal(err)
+		}
+		return yes
+	}
+	for _, pair := range [][2]string{{"FCT (Abuja)", "Abuja"}, {"Federal Capital Territory", " abuja "}, {"Rivers", "Port Harcourt"}, {"Oyo", "Ibadan"},
+		{"Imo", "Owerri"}, {"Lagos State", "Lagos"}, {"Edo", "Benin City"}, {"Akwa Ibom", "UYO"}, {"Accra", "accra"}} {
+		if !same(pair[0], pair[1]) {
+			t.Errorf("%q and %q should be one place", pair[0], pair[1])
+		}
+	}
+	for _, pair := range [][2]string{{"Lagos", "Abuja"}, {"Ogun", "Osun"}, {"Rivers", "Cross River"}, {"Niger", "Nigeria"}, {"", "Lagos"}} {
+		if same(pair[0], pair[1]) {
+			t.Errorf("%q and %q are different places", pair[0], pair[1])
+		}
+	}
+
+	// Someone whose city is FCT (Abuja) sees what's saved as Abuja.
+	host, fan := w.a.SignUp("Host"), w.a.SignUp("Fan")
+	id, _ := w.event(host, spec{name: "Capital Night " + w.city, start: time.Now().Add(26 * time.Hour), price: 0, categories: []string{"music"}})
+	if _, err := w.a.Pool.Exec(context.Background(), "UPDATE events SET city = 'Abuja' WHERE id = $1", id); err != nil {
+		t.Fatal(err)
+	}
+	w.a.Call("PATCH", "/me", fan.Access, map[string]any{"city": "FCT (Abuja)"}).Expect(t, 200, "")
+	w.a.Call("PATCH", "/me/preferences", fan.Access, map[string]any{"preferredCategories": []string{"music"}}).Expect(t, 200, "")
+	w.a.Call("POST", "/people/"+host.UserID+"/follow", fan.Access, nil).Expect(t, 200, "")
+	home := w.a.Call("GET", "/home", fan.Access, nil).Expect(t, 200, "")
+	if got := names(home.Data["forYou"].([]any)); !strings.Contains(got, "Capital Night "+w.city) {
+		t.Fatalf("home in FCT (Abuja): %s", got)
+	}
+	found := w.a.Call("GET", "/discover?city=FCT+%28Abuja%29&limit=50", "", nil).Expect(t, 200, "")
+	if got := names(found.Data["items"].([]any)); !strings.Contains(got, "Capital Night "+w.city) {
+		t.Fatalf("discover in FCT (Abuja): %s", got)
+	}
+}

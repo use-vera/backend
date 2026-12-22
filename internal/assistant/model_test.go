@@ -176,14 +176,33 @@ func TestRepliesAreCleaned(t *testing.T) {
 	}
 }
 
+func TestWhatWasAsked(t *testing.T) {
+	for question, want := range map[string]string{
+		"I need an event for this week": "week", "Okay how about this weekend?": "weekend", "How about NEXT week": "next_week",
+		"How about next month": "next_month", "anything tonight": "tonight", "Something next weekend?": "",
+		"not this weekend, next week": "", "Can you find something cheaper?": "",
+	} {
+		if got := whenAsked(question); got != want {
+			t.Errorf("%q: got %q, want %q", question, got, want)
+		}
+	}
+	if got := withoutList("Here are some events for this week:\nJazz Night - great\nComedy - fun\n\nEnjoy!"); got != "Here are some events for this week." {
+		t.Errorf("list kept: %q", got)
+	}
+	if got := withoutList("Jazz Night is on Friday.\nIt's ₦5,000."); got != "Jazz Night is on Friday.\nIt's ₦5,000." {
+		t.Errorf("a short reply was cut: %q", got)
+	}
+}
+
 func TestWindows(t *testing.T) {
 	// Wednesday 10 December 2026, 9pm in Lagos.
 	now := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
 	cases := map[string][2]string{
-		"tonight":   {"2026-12-10 21:00", "2026-12-11 06:00"},
-		"tomorrow":  {"2026-12-11 00:00", "2026-12-12 06:00"},
-		"weekend":   {"2026-12-11 00:00", "2026-12-14 06:00"},
-		"next_week": {"2026-12-14 00:00", "2026-12-21 00:00"},
+		"tonight":    {"2026-12-10 21:00", "2026-12-11 06:00"},
+		"tomorrow":   {"2026-12-11 00:00", "2026-12-12 06:00"},
+		"weekend":    {"2026-12-11 00:00", "2026-12-14 06:00"},
+		"next_week":  {"2026-12-14 00:00", "2026-12-21 00:00"},
+		"next_month": {"2027-01-01 00:00", "2027-02-01 00:00"},
 	}
 	for when, want := range cases {
 		w := windowFor(when, now, lagos)

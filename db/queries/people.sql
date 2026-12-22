@@ -204,7 +204,7 @@ LIMIT sqlc.arg('row_limit');
 WITH me AS (SELECT u.id, u.city FROM users u WHERE u.id = sqlc.arg('viewer_id')::uuid)
 SELECT h.id, h.full_name, h.handle, h.avatar_url, h.followers_count,
     count(*)::integer AS upcoming_events,
-    bool_or(me.city <> '' AND lower(e.city) = lower(me.city))::boolean AS in_my_city
+    bool_or(me.city <> '' AND e.place = place_key(me.city))::boolean AS in_my_city
 FROM events e
 JOIN users h ON h.id = e.organizer_id AND h.deleted_at IS NULL
 CROSS JOIN me

@@ -13,7 +13,8 @@ SELECT COALESCE(s.enabled, true)::boolean AS enabled,
     COALESCE(s.sees_calendar, false)::boolean AS sees_calendar,
     COALESCE(s.sees_budget, false)::boolean AS sees_budget,
     s.weekly_budget_kobo,
-    (CASE WHEN s.usage_day = sqlc.arg('day')::date THEN s.usage_count ELSE 0 END)::integer AS used_today
+    (CASE WHEN s.usage_day = sqlc.arg('day')::date THEN s.usage_count ELSE 0 END)::integer AS used_today,
+    COALESCE(s.unlimited, false)::boolean AS unlimited
 FROM users u
 LEFT JOIN assistant_settings s ON s.user_id = u.id
 WHERE u.id = sqlc.arg('user_id') AND u.deleted_at IS NULL;
@@ -41,21 +42,22 @@ ON CONFLICT (user_id) DO UPDATE SET
     weekly_budget_kobo = CASE WHEN sqlc.arg('set_budget')::boolean THEN sqlc.narg('weekly_budget_kobo')::bigint ELSE s.weekly_budget_kobo END,
     updated_at     = now()
 RETURNING s.enabled, s.sees_location, s.sees_weather, s.sees_following, s.sees_calendar, s.sees_budget, s.weekly_budget_kobo,
-    (CASE WHEN s.usage_day = sqlc.arg('day')::date THEN s.usage_count ELSE 0 END)::integer AS used_today;
+    (CASE WHEN s.usage_day = sqlc.arg('day')::date THEN s.usage_count ELSE 0 END)::integer AS used_today, s.unlimited;
 
 -- name: ClaimAssistantMessage :one
 -- Takes one message from today's allowance, in one statement so two quick
 -- sends can't both slip past the limit, and returns everything the reply
 -- needs to know about the person: their switches, their city, and what
 -- they've spent on tickets this week (only when they've shared a budget).
--- No row: they've turned the assistant off, or used today's messages.
+-- No row: they've turned the assistant off, or used today's messages
+-- (which someone unlimited never does).
 INSERT INTO assistant_settings AS s (user_id, usage_day, usage_count)
 SELECT u.id, sqlc.arg('day')::date, 1 FROM users u WHERE u.id = sqlc.arg('user_id') AND u.deleted_at IS NULL
 ON CONFLICT (user_id) DO UPDATE SET
     usage_count = CASE WHEN s.usage_day = EXCLUDED.usage_day THEN s.usage_count + 1 ELSE 1 END,
     usage_day   = EXCLUDED.usage_day
-WHERE s.enabled AND (s.usage_day IS DISTINCT FROM EXCLUDED.usage_day OR s.usage_count < sqlc.arg('daily_limit')::integer)
-RETURNING s.sees_location, s.sees_weather, s.sees_following, s.sees_calendar, s.sees_budget, s.weekly_budget_kobo, s.usage_count,
+WHERE s.enabled AND (s.unlimited OR s.usage_day IS DISTINCT FROM EXCLUDED.usage_day OR s.usage_count < sqlc.arg('daily_limit')::integer)
+RETURNING s.sees_location, s.sees_weather, s.sees_following, s.sees_calendar, s.sees_budget, s.weekly_budget_kobo, s.usage_count, s.unlimited,
     COALESCE((SELECT u.city FROM users u WHERE u.id = s.user_id), '')::text AS city,
     COALESCE(CASE WHEN s.sees_budget AND s.weekly_budget_kobo IS NOT NULL THEN
         (SELECT sum(o.total_kobo) FROM orders o
@@ -100,14 +102,14 @@ WITH matching AS (
     WHERE o.status = 'scheduled' AND e.status = 'published'
       AND o.ends_at > sqlc.arg('window_from')::timestamptz AND o.starts_at < sqlc.arg('window_to')::timestamptz
       AND (NOT sqlc.arg('live_only')::boolean OR (o.starts_at <= now() AND o.ends_at > now()))
-      AND (sqlc.arg('include_live')::boolean OR o.starts_at > now())
+      AND (sqlc.arg('include_live')::boolean OR o.starts_at > GREATEST(now(), sqlc.arg('window_from')::timestamptz))
       AND (NOT sqlc.arg('free_only')::boolean OR NOT e.is_paid)
       AND (sqlc.narg('price_max')::bigint IS NULL OR e.price_from_kobo <= sqlc.narg('price_max')::bigint)
       AND (sqlc.narg('near_lat')::float8 IS NULL OR ST_DWithin(e.location,
           ST_SetSRID(ST_MakePoint(sqlc.narg('near_lng')::float8, sqlc.narg('near_lat')::float8), 4326)::geography,
           sqlc.arg('radius_m')::float8))
       AND (sqlc.narg('near_lat')::float8 IS NOT NULL OR sqlc.narg('city')::text IS NULL
-           OR lower(e.city) = lower(sqlc.narg('city')::text))
+           OR e.place = place_key(sqlc.narg('city')::text))
       AND NOT EXISTS (
           SELECT 1 FROM blocks b
           WHERE (b.blocker_id = e.organizer_id AND b.blocked_id = sqlc.arg('viewer_id')::uuid)

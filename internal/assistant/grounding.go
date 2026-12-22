@@ -21,7 +21,7 @@ func isNoRows(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 
 // ---- when ----
 
-var whenValues = []string{"now", "tonight", "tomorrow", "weekend", "week", "next_week", "month", "all"}
+var whenValues = []string{"now", "tonight", "tomorrow", "weekend", "week", "next_week", "month", "next_month", "all"}
 
 type window struct {
 	from, to time.Time
@@ -72,8 +72,42 @@ func windowFor(when string, now time.Time, zone *time.Location) window {
 		return window{from: monday, to: monday.AddDate(0, 0, 7)}
 	case "month":
 		return window{from: now, to: now.AddDate(0, 0, 30)}
+	case "next_month":
+		first := time.Date(local.Year(), local.Month()+1, 1, 0, 0, 0, 0, local.Location())
+		return window{from: first, to: first.AddDate(0, 1, 0)}
 	default:
 		return window{from: now, to: now.Add(yearAhead)}
+	}
+}
+
+// saidWhen are the plain phrases for a window. Longer ones come first, so
+// "next weekend" (which no window covers) isn't read as "next week".
+var saidWhen = regexp.MustCompile(`(?i)\b(?:next weekend|(right now|tonight|tomorrow|this weekend|the weekend|this week|next week|next month))\b`)
+
+// whenAsked is the window a question names outright, or "" when it names
+// none, or more than one ("not this weekend, next week").
+func whenAsked(question string) string {
+	said := saidWhen.FindAllStringSubmatch(question, -1)
+	if len(said) != 1 {
+		return ""
+	}
+	switch strings.ToLower(said[0][1]) {
+	case "right now":
+		return "now"
+	case "tonight":
+		return "tonight"
+	case "tomorrow":
+		return "tomorrow"
+	case "this weekend", "the weekend":
+		return "weekend"
+	case "this week":
+		return "week"
+	case "next week":
+		return "next_week"
+	case "next month":
+		return "next_month"
+	default:
+		return ""
 	}
 }
 
@@ -118,6 +152,23 @@ func cleanReply(text string) string {
 	text = spaceDot.ReplaceAllString(text, "$1")
 	text = spaces.ReplaceAllString(text, " ")
 	return strings.TrimSpace(text)
+}
+
+// asksToFind is a request for events, which needs a search every time.
+var asksToFind = regexp.MustCompile(`(?i)\b(?:find|search|look(?:ing)? for|recommend|suggest)\b`)
+
+// withoutList keeps the opening line of a reply that goes on to list events:
+// the cards under it already show them, with their real details.
+func withoutList(text string) string {
+	first, rest, _ := strings.Cut(text, "\n")
+	if strings.Count(strings.TrimSpace(rest), "\n") == 0 {
+		return text
+	}
+	first = strings.TrimSpace(first)
+	if strings.HasSuffix(first, ":") {
+		first = strings.TrimSuffix(first, ":") + "."
+	}
+	return first
 }
 
 func claimsDone(text string) bool { return claim.MatchString(text) }
