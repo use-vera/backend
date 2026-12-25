@@ -1,6 +1,6 @@
 # Deploying Vera v2: the full walkthrough
 
-This takes you from nothing to Vera running on the internet: the API and worker, the web, and mobile builds on testers' phones. It's written to be followed top to bottom, one platform at a time. Do it all for **staging** first; [Part 14](#part-14--production) repeats it for **production**.
+This takes you from nothing to Vera running on the internet: the API and worker, the web, and mobile builds on testers' phones. It's written to be followed top to bottom, one platform at a time. Do it all for **staging** first; [Part 14](#part-14--production) turns the same server into **production**.
 
 Menu names are as they were in late 2026. Dashboards move things around: if a menu isn't where the guide says, look for the thing described (for example "API keys") in the dashboard's search or settings.
 
@@ -8,11 +8,13 @@ Menu names are as they were in late 2026. Dashboards move things around: if a me
 
 | | Staging | Production, launch to a few thousand users |
 | --- | --- | --- |
-| Server (API, worker, Redis, web) | Oracle Cloud Always Free: **$0** | Hetzner Cloud, Germany: **~€6/month**, flat |
+| Server (API, worker, Redis, web, admin) | OVHcloud VPS-1: **about €6.49/month** before tax, flat | The same server: nothing extra |
 | Postgres | Supabase Free: **$0** | Supabase Pro: **$25/month**, flat with its spend cap on |
 | Email, payments, pictures, push, builds | Free tiers | Free tiers, each capped ([Part 16](#part-16--keeping-the-bill-flat)) |
 | Vera's assistant | Prepaid Anthropic credit you choose | Prepaid credit, with a monthly limit |
-| **Total** | **$0** + any assistant credit | **≈ $32/month** + assistant credit |
+| **Total** | **≈ €6.49/month** + any assistant credit | **≈ $33/month** + assistant credit |
+
+**Don't pay before you need to.** Stay on the staging column while only testers use Vera. Move to the production column just before real tickets go on sale: from then on the database holds other people's money and tickets, and Supabase Free keeps no backups.
 
 Plus your domain (yearly), Apple's developer program ($99/year, for iPhones) and Google Play ($25 once).
 
@@ -25,7 +27,7 @@ Plus your domain (yearly), Apple's developer program ($99/year, for iPhones) and
 | 1 | Your computer | The tools and an SSH key |
 | 2 | Your domain's DNS | Addresses you can point at the server |
 | 3 | Supabase | The database connection string |
-| 4 | Oracle Cloud | The staging server and its IP address |
+| 4 | OVHcloud | The server and its IP address |
 | 5 | DNS again | `api-staging` and `staging` pointing at the server |
 | 6 | The server | Docker installed, the code cloned |
 | 7 | Resend | An email API key and a verified domain |
@@ -35,7 +37,7 @@ Plus your domain (yearly), Apple's developer program ($99/year, for iPhones) and
 | 11 | Your computer | The three signing keys |
 | 12 | The server | Vera running on HTTPS |
 | 13 | Expo, Apple, Google | App builds on testers' phones |
-| 14 | Hetzner + Supabase Pro | Production |
+| 14 | The same server + Supabase Pro | Production |
 | 15 | The server | Releasing new versions |
 | 16 | Every platform | Caps that keep the bill flat |
 | 17 | v1 | Switched off safely |
@@ -58,7 +60,7 @@ You need:
   ```bash
   ssh-keygen -t ed25519 -C "vera-servers"
   ```
-  Print the public half; you'll paste it into Oracle and Hetzner:
+  Print the public half; you'll put it on the server in Part 6:
   ```bash
   cat ~/.ssh/id_ed25519.pub
   ```
@@ -118,53 +120,31 @@ The free plan pauses a project after a week without activity. If staging sits un
 
 ---
 
-## Part 4 — Oracle Cloud (the free staging server)
+## Part 4 — OVHcloud (the server)
 
-### 4.1 Sign up
+One **VPS-1** (4 CPUs, 8 GB of memory, 75 GB disk) runs everything. Nothing in Vera depends on OVHcloud: if it turns down your card, any plain Ubuntu 24.04 server with 4 GB of memory or more works the same way (Contabo's VPS 10 is the next cheapest; check its one-time setup fee).
 
-1. Go to **oracle.com/cloud/free** → **Start for free**.
-2. Fill in your details. Oracle asks for a card to confirm your identity; Always Free resources aren't charged.
-3. **Home region: choose "Germany Central (Frankfurt)".** This can't be changed later, and Always Free servers only run in your home region.
-4. Finish and wait for the "your account is ready" email (minutes to a few hours), then sign in at **cloud.oracle.com**.
+1. Go to **ovhcloud.com** → **VPS** and choose **VPS-1**.
+2. **Location:** Germany if it's offered, otherwise France. Close to the Frankfurt database keeps Vera quick.
+3. **Operating system:** plain **Ubuntu 24.04**, with no control panel or ready-made app.
+4. **Billing:** monthly with no commitment, so you can leave at any time.
+5. Leave paid extras off (extra backups, snapshots, more disk). The server holds nothing you can't rebuild: the data is in Supabase and the code is on GitHub.
+6. If the form offers an **SSH key**, paste the line from Part 1. Otherwise you'll add it in Part 6.
+7. Check the total **and the renewal price**, then pay.
 
-### 4.2 Create the server
-
-1. Open the menu (☰, top left) → **Compute** → **Instances** → **Create instance**.
-2. **Name:** `vera-staging`.
-3. **Image and shape** → **Edit**:
-   - **Change image** → **Canonical Ubuntu** → **24.04** (choose the plain one, not "Minimal") → **Select image**.
-   - **Change shape** → **Ampere** → **VM.Standard.A1.Flex**. Set **OCPUs: 2** and **Memory: 12 GB** → **Select shape**. Look for the **Always Free-eligible** label.
-4. **Networking:** keep **Create new virtual cloud network** and **Create new public subnet**, and make sure **Automatically assign public IPv4 address** is on.
-5. **Add SSH keys:** choose **Paste public keys** and paste the line from Part 1 (`cat ~/.ssh/id_ed25519.pub`).
-6. **Boot volume:** leave the default (50 GB; up to 200 GB is free).
-7. Click **Create**.
-
-If you see **"Out of capacity for shape VM.Standard.A1.Flex"**, Oracle has no free Arm machines in that data centre right now. Pick another **Availability domain** at the top of the form, or try again in a few hours.
-
-When it shows **Running**, copy the **Public IP address** into your note as **staging server IP**.
-
-### 4.3 Open the web ports in Oracle's network
-
-Oracle blocks everything except SSH by default.
-
-1. On the instance page, click the **Subnet** link (under Primary VNIC).
-2. Click the **Default Security List** → **Add Ingress Rules**.
-3. Add a rule: **Source CIDR** `0.0.0.0/0`, **IP Protocol** TCP, **Destination Port Range** `80,443`. Click **Add Ingress Rules**.
-
-You'll also open them on the server itself in Part 6.
-
-> Oracle may reclaim Always Free machines that sit nearly idle for long stretches. That's fine for staging. Production goes on a paid box.
+When it's ready, copy its **IPv4 address** into your note as **server IP**. OVHcloud also gives you a username (`ubuntu`) and, if you didn't add an SSH key, a temporary password. If you can't find them, open the VPS in the **OVHcloud Control Panel**.
 
 ---
 
 ## Part 5 — Point the addresses at the server
 
-Back in your DNS records (Part 2), add two **A** records pointing at the **staging server IP**:
+Back in your DNS records (Part 2), add two **A** records pointing at the **server IP**:
 
 | Type | Name / Host | Value | TTL |
 | --- | --- | --- | --- |
-| A | `api-staging` | staging server IP | Auto / 300 |
-| A | `staging` | staging server IP | Auto / 300 |
+| A | `api-staging` | server IP | Auto / 300 |
+| A | `staging` | server IP | Auto / 300 |
+| A | `admin-staging` | server IP | Auto / 300 (only if you'll run [the admin](#the-admin)) |
 
 (Some providers want the full name, `api-staging.vera.app`; others just the part before your domain.)
 
@@ -182,10 +162,31 @@ dig +short staging.vera.app
 ### 6.1 Log in
 
 ```bash
-ssh ubuntu@<staging server IP>
+ssh ubuntu@<server IP>
 ```
 
-Type `yes` the first time. (On Hetzner, in Part 14, the user is `root`.)
+Type `yes` the first time. If it asks for a password, use the temporary one. The server may make you choose a new one and then close the connection: log in again with the new one.
+
+If you had to use a password, add your SSH key now. **On your computer:**
+
+```bash
+ssh-copy-id -i ~/.ssh/id_ed25519.pub ubuntu@<server IP>
+```
+
+Then make sure the key works by itself. This must log you in **without** asking for the server's password (your key's own passphrase is fine):
+
+```bash
+ssh -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no ubuntu@<server IP>
+```
+
+Only once that works, turn password logins off, since bots guess passwords all day. On the server:
+
+```bash
+printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\n' | sudo tee /etc/ssh/sshd_config.d/01-vera.conf
+sudo sshd -t && sudo systemctl restart ssh
+```
+
+Keep that window open and check you can still log in from a second one before you close it.
 
 ### 6.2 Update it and install Docker
 
@@ -202,17 +203,27 @@ Log back in (`ssh ubuntu@<IP>`) so the Docker permission takes effect, then chec
 docker run --rm hello-world
 ```
 
-### 6.3 Open ports 80 and 443 on the server
-
-**On Oracle**, Ubuntu ships with firewall rules that reject web traffic. Allow it and save:
+Add 4 GB of swap, in case building a new version while Vera runs needs more memory than the server has. Without it, a build could be killed or take Vera down with it.
 
 ```bash
-sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 80 -j ACCEPT
-sudo iptables -I INPUT 6 -m state --state NEW -p tcp --dport 443 -j ACCEPT
-sudo netfilter-persistent save
+sudo fallocate -l 4G /swapfile && sudo chmod 600 /swapfile
+sudo mkswap /swapfile && sudo swapon /swapfile
+echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
 ```
 
-**On Hetzner** (Part 14) you'll use Hetzner's firewall instead; skip this.
+### 6.3 The firewall
+
+Allow only SSH and web traffic. The order matters: allow SSH **before** turning the firewall on, or you'll lock yourself out.
+
+```bash
+sudo ufw allow OpenSSH
+sudo ufw allow 80/tcp
+sudo ufw allow 443
+sudo ufw enable
+sudo ufw status
+```
+
+Docker opens the ports it publishes by itself, whatever this firewall says. Here that's only Caddy's 80 and 443: Redis, the API and the worker are never published, so keep it that way if you edit `compose.yaml`.
 
 ### 6.4 Give the server read access to the code
 
@@ -227,7 +238,7 @@ cat ~/.ssh/vera_backend.pub
 ```
 
 On GitHub, open the **backend** repo → **Settings** → **Deploy keys** → **Add deploy key**:
-- **Title:** `staging server`
+- **Title:** `vera server`
 - **Key:** paste the output of `cat ~/.ssh/vera_backend.pub`
 - Leave **Allow write access** unticked → **Add key**.
 
@@ -344,7 +355,7 @@ It prints three lines (`ACCESS_TOKEN_PRIVATE_KEY=…`, `TICKET_SIGNING_PRIVATE_K
 ### 12.1 Settings
 
 ```bash
-ssh ubuntu@<staging server IP>
+ssh ubuntu@<server IP>
 cd ~/backend-v2/deploy
 cp .env.example .env
 cp backend.env.example backend.env
@@ -366,7 +377,7 @@ Save (`Ctrl+O`, `Enter`, `Ctrl+X`). Then `nano backend.env` and fill in, from yo
 | --- | --- |
 | `APP_ENV` | `staging` |
 | `DATABASE_URL` | staging DATABASE_URL (Part 3.4) |
-| `DB_MAX_CONNS` | leave `8` |
+| `DB_MAX_CONNS` | leave `5`. The API and worker each open this many plus one, and Supabase's session pooler allows 15 in total by default |
 | the three keys | staging keys (Part 11) |
 | `CORS_ORIGINS` | `https://staging.vera.app` |
 | `CHECKOUT_RETURN_URLS` | `vera://checkout/done,https://staging.vera.app/checkout/done` |
@@ -410,6 +421,8 @@ See [Troubleshooting](#troubleshooting) for the usual causes.
 Back in Paystack, **Settings → API Keys & Webhooks** (Test Mode):
 
 - **Test Webhook URL:** `https://api-staging.vera.app/v2/webhooks/paystack` → **Save**.
+
+Then let Vera pay organizers out by itself. In Paystack's transfer approval settings, turn off **Confirm transfers before sending** (Paystack asks for a one-time code to confirm). With it on, every withdrawal fails, because Paystack waits for a code nobody types in. This lets anyone holding your secret key send money from your Paystack balance, so keep the key only in `backend.env` and your password manager.
 
 ### 12.5 Try it end to end
 
@@ -505,36 +518,50 @@ The same steps, with paid or production resources. Do this when staging has been
 3. Create the project **vera-production** in **Frankfurt** inside this organization, then repeat **Parts 3.2–3.4** for it.
 4. Later, when you want restores to any minute: **Project Settings → Add-ons → Point in time recovery** (extra cost).
 
-### 14.2 Hetzner server
+### 14.2 Get the live keys
 
-1. Sign up at **hetzner.com/cloud** (Hetzner may ask for ID verification).
-2. **New project** → `vera`.
-3. **Security → SSH keys → Add SSH key**: paste `cat ~/.ssh/id_ed25519.pub`.
-4. **Firewalls → Create firewall** → name `web`:
-   - Inbound rules: **TCP 22**, **TCP 80**, **TCP 443** (and **UDP 443**), each from any IPv4 and IPv6.
-   - Create it.
-5. **Servers → Add server**:
-   - **Location:** Falkenstein or Nuremberg (Germany).
-   - **Image:** Ubuntu 24.04.
-   - **Type:** shared vCPU, about **2 vCPU / 4 GB**: an Arm **CAX11**, or an x86 **CX22** if CAX isn't available. Either works.
-   - **Networking:** Public IPv4 and IPv6 on.
-   - **SSH keys:** tick yours. **Firewalls:** tick `web`.
-   - **Name:** `vera-production` → **Create & Buy now**.
-6. Copy its IPv4 address as **production server IP**.
-
-### 14.3 The rest, for production
+You keep the same server, so there's nothing new to buy here. Collect these into your note first:
 
 | Repeat | Changes for production |
 | --- | --- |
-| Part 5 (DNS) | `api` and `@` (the bare domain, or `www`) → production server IP |
-| Part 6 (server) | Log in as `root@<IP>`; skip 6.3 (the Hetzner firewall covers it); add the two deploy keys again, titled `production server` |
 | Part 7 (Resend) | A second API key, `vera-production`; the same verified domain |
 | Part 8 (Paystack) | Once verified, switch to **Live Mode** and copy the **Live Secret Key** (`sk_live_`) |
 | Part 9 (Cloudinary) | Same keys, or a separate free account to keep the credits apart |
 | Part 10 (Anthropic) | A second key, `vera-production`, and a monthly limit you're comfortable with |
 | Part 11 (keys) | A **fresh** set: run `go run ./cmd/keygen` again |
-| Part 12 (start) | `.env`: `API_DOMAIN=api.vera.app`, `WEB_DOMAIN=vera.app`. `backend.env`: `APP_ENV=production`, production `DATABASE_URL`, live Paystack key, `https://vera.app` in `CORS_ORIGINS` and `CHECKOUT_RETURN_URLS`. Live webhook: `https://api.vera.app/v2/webhooks/paystack` in **Live Mode** |
-| Part 13 (mobile) | `eas build --profile production` (already points at `https://api.vera.app/v2`) |
+
+### 14.3 Switch the server over
+
+The server runs one Vera at a time, so from here the staging addresses stop working and testers need the production build. Vera starts again on the empty production database; staging's test events and accounts stay behind.
+
+1. **DNS (Part 5):** add `api` and `@` (the bare domain) → server IP, and `admin` if you run the admin. Wait until `dig +short` shows the server's IP for each.
+2. On the server, keep a copy of the staging settings:
+
+```bash
+cd ~/backend-v2/deploy
+cp .env .env.staging && cp backend.env backend.env.staging
+chmod 600 .env.staging backend.env.staging
+```
+
+3. In `.env`: `API_DOMAIN=api.vera.app`, `WEB_DOMAIN=vera.app`, and `ADMIN_DOMAIN=admin.vera.app` if you run the admin.
+4. In `backend.env`: `APP_ENV=production`, the production `DATABASE_URL`, the fresh signing keys, the live Paystack key, the new Resend and Anthropic keys, `https://vera.app` in `CORS_ORIGINS`, `vera://checkout/done,https://vera.app/checkout/done` in `CHECKOUT_RETURN_URLS`, and `ADMIN_URL=https://admin.vera.app` if you run the admin.
+5. Restart on the new settings:
+
+```bash
+docker compose down
+docker compose build
+docker compose run --rm migrate
+docker compose up -d
+```
+
+6. Check it as in [12.3](#123-check-it), with the new addresses.
+7. In Paystack's **Live Mode**, set the webhook to `https://api.vera.app/v2/webhooks/paystack`, and turn off **Confirm transfers before sending** as in [12.4](#124-point-paystacks-webhook-at-the-api).
+8. **Mobile (Part 13):** `eas build --profile production` (already points at `https://api.vera.app/v2`).
+9. Let the admin team in again: the list of who may enter lives in the database, and this one is new.
+
+Then buy one real, cheap ticket and withdraw the money before you tell anyone.
+
+If you later want staging running alongside production, that takes a second small server (about €6.49 a month more), set up from Part 4 with the staging copies above. It isn't needed to launch.
 
 ---
 
@@ -542,16 +569,16 @@ The same steps, with paid or production resources. Do this when staging has been
 
 The team approves banners and sets ad prices in a separate site, from the **admin** repo. To add it:
 
-1. Point a DNS record such as `admin.vera.app` at the server, as in the web's.
-2. Give the **admin** repo a deploy key the way you did for the web (Part 6.4), and clone it next to the others: `git clone git@github-admin:<owner>/admin.git ~/admin`.
+1. Point a DNS record at the server, as in Part 5: `admin-staging.vera.app` for now, `admin.vera.app` in production. Use that address in the steps below.
+2. Give the **admin** repo a deploy key the way you did for the web (Part 6.4): make `~/.ssh/vera_admin`, add its `.pub` half on GitHub, and add a `github-admin` entry to `~/.ssh/config`. Then clone it next to the others: `git clone git@github-admin:<owner>/admin.git ~/admin`.
 3. In `deploy/.env`, add:
 
 ```text
-ADMIN_DOMAIN=admin.vera.app
+ADMIN_DOMAIN=admin-staging.vera.app
 COMPOSE_PROFILES=admin
 ```
 
-4. In `backend.env`, set `ADMIN_URL=https://admin.vera.app`, then `docker compose build && docker compose up -d`.
+4. In `backend.env`, set `ADMIN_URL=https://admin-staging.vera.app`, then `docker compose build && docker compose up -d`.
 5. Let each person in. They need a Vera account first:
 
 ```bash
@@ -574,9 +601,12 @@ cd ~/backend-v2/deploy
 docker compose build
 docker compose run --rm migrate
 docker compose up -d
+docker image prune -f        # old builds would slowly fill the disk
 ```
 
-There are a few seconds of restart; the apps reconnect on their own. Always release to staging first.
+If the admin runs here too, `cd ~/admin && git pull` before building.
+
+There are a few seconds of restart; the apps reconnect on their own. Once the server is production there's no staging in front of it, so try each release on your computer first, and release at a quiet hour rather than during an event.
 
 ---
 
@@ -585,7 +615,7 @@ There are a few seconds of restart; the apps reconnect on their own. Always rele
 | Platform | Free allowance | At the limit | What to do |
 | --- | --- | --- | --- |
 | Supabase | Free: 500 MB, pauses when idle. Pro: 8 GB | The Pro **spend cap** blocks extra charges | Leave the cap on; watch **Reports → Database size** |
-| Oracle / Hetzner | Free / flat monthly | Nothing to exceed but the machine's size | Resize only when CPU or memory stays high (`docker stats`) |
+| OVHcloud | None; flat monthly price | Nothing to exceed but the machine's size | Resize only when CPU or memory stays high (`docker stats`) |
 | Resend | 100 emails a day, 3,000 a month | **Sending stops for the day**: sign-in codes don't arrive | Move to Pro ($20/month flat) before ~80 sign-ins a day: **Resend → Usage** |
 | Cloudinary | 25 credits a month (≈1 GB each of storage, bandwidth or resizing) | Free plan is limited, not billed | Watch **Dashboard → Usage**; resized images would stretch it (follow-up below) |
 | Anthropic | None; prepaid credit | Assistant pauses when credit or the monthly limit runs out | Top up by hand; keep auto-reload off |
@@ -617,11 +647,13 @@ v1's dependencies have known security advisories, so don't leave it running.
 | `DATABASE_URL: sslmode must be require…` | `?sslmode=require` missing | Add it to the end of the URL |
 | Database connection refused or `prepared statement … does not exist` | Transaction pooler (port 6543) | Use the **Session pooler** URL, port 5432 |
 | `/ready` shows postgres down after a quiet week (staging) | Supabase Free paused the project | Supabase → the project → **Restore** |
-| Browser warns about the certificate; Caddy logs `challenge failed` | DNS not pointing at the server yet, or ports 80/443 closed | Check `dig +short`; Oracle: security list (4.3) and iptables (6.3); Hetzner: firewall attached |
+| Browser warns about the certificate; Caddy logs `challenge failed` | DNS not pointing at the server yet, or ports 80/443 closed | Check `dig +short`, then `sudo ufw status` (6.3) |
 | Sign-in codes don't arrive | Domain not verified in Resend, or the free 100-a-day cap hit | **Resend → Domains** shows Verified; **Usage** shows the count |
+| Logs say `MaxClientsInSessionMode` or `max clients reached` | More database connections than the pooler allows | Keep `DB_MAX_CONNS=5`, or raise **Pool Size** in Supabase's database settings |
+| Withdrawals fail; the worker logs `Paystack wants an OTP for transfers` | Transfer confirmation is still on | Turn it off in Paystack (12.4) |
 | Paid tickets stay pending | Paystack webhook not set, or test/live mismatch | Webhook URL in the same mode as the key (12.4) |
 | `PAYSTACK_SECRET_KEY is a live key; use a test key` | Live key on staging | Use `sk_test_` outside production |
-| Oracle: "Out of capacity" | No free Arm machines right now | Another availability domain, or try later |
+| `Permission denied (publickey)` logging in to the server | Your SSH key isn't on it | Use the console or rescue mode in OVHcloud's Control Panel to add it (6.1) |
 | App can't reach the API | Build made without `EXPO_PUBLIC_API_BASE_URL`, or it doesn't end in `/v2` | Fix `eas.json` (13.3) and rebuild |
 
 ---

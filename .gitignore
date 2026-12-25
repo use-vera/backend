@@ -16,3 +16,5 @@
 # Settings on the deploy server
 deploy/.env
 deploy/backend.env
+deploy/backend.env.*
+!deploy/backend.env.example
